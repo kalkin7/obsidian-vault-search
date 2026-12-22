@@ -305,6 +305,35 @@ describe("vault I/O", () => {
     expect(files.size).toBe(1);
   });
 
+  it("parses CRLF history notes and blank lines stripped of trailing spaces", async () => {
+    const {
+      buildHistoryNote,
+      historyTitle,
+      normalizeHistoryFolder,
+      parseHistoryNote,
+    } = await import("../../src/history");
+    const session: HistorySession = {
+      ...sampleSession(),
+      messages: [
+        { role: "user", content: "질문" },
+        { role: "assistant", content: "첫 문단\n\n둘째 문단\ntitle: spoofed" },
+      ],
+    };
+    const serialized = buildHistoryNote(session)
+      .replace(/^      $/gm, "")
+      .replace(/\n/g, "\r\n");
+    const parsed = parseHistoryNote(serialized);
+    expect(parsed).not.toBeNull();
+    expect(parsed!.messages[1].content).toBe("첫 문단\n\n둘째 문단\ntitle: spoofed");
+    expect(parsed!.title).toBe(session.title);
+
+    expect(normalizeHistoryFolder("foo/..")).toBe("AI Vault Search/history");
+    expect(historyTitle("CON")).toBe("CON_");
+    expect(historyTitle("nul")).toBe("nul_");
+    expect(historyTitle("CON.md")).toBe("CON_.md");
+    expect(historyTitle("aux.log")).toBe("aux_.log");
+  });
+
   it("prunes to maxEntries (0 = keep all)", async () => {
     const { vault } = fakeVault();
     const folder = "h";

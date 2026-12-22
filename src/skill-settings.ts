@@ -127,43 +127,63 @@ function renderRoots(
   owner: VaultSearchPlugin,
   draft: VaultSearchPlugin["draftSettings"],
 ): void {
+  const suggestionIds = new Set(PROJECT_ROOT_SUGGESTIONS.map((s) => s.id));
   for (const suggestion of PROJECT_ROOT_SUGGESTIONS) {
-    const present = (draft.skillRoots || []).some(
-      (root) => root.path === suggestion.path && root.enabled,
+    const existing = (draft.skillRoots || []).find(
+      (root) => root.id === suggestion.id || root.path === suggestion.path,
     );
-    new Setting(container)
+    const setting = new Setting(container)
       .setName(suggestion.label)
-      .setDesc(present ? "사용 중" : "발견된 프로젝트 스킬 루트")
-      .addButton((button) =>
-        button
-          .setButtonText(present ? "사용 중" : "프로젝트 스킬 사용")
-          .setDisabled(present)
-          .onClick(() => {
-            draft.skillRoots = [
-              ...(draft.skillRoots || []),
-              {
-                id: suggestion.id,
-                path: suggestion.path,
-                enabled: true,
-              } satisfies SkillRootSettings,
-            ];
+      .setDesc(
+        existing
+          ? existing.enabled
+            ? "사용 중"
+            : "비활성"
+          : "발견된 프로젝트 스킬 루트",
+      );
+    if (existing) {
+      setting
+        .addToggle((toggle) =>
+          toggle.setValue(existing.enabled).onChange((value) => {
+            existing.enabled = value;
+            draft.skillRoots = [...(draft.skillRoots || [])];
             owner.settingTab?.display();
           }),
+        )
+        .addButton((button) =>
+          button.setButtonText("제거").onClick(() => {
+            draft.skillRoots = (draft.skillRoots || []).filter(
+              (entry) => entry.id !== existing.id,
+            );
+            owner.settingTab?.display();
+          }),
+        );
+    } else {
+      setting.addButton((button) =>
+        button.setButtonText("프로젝트 스킬 사용").onClick(() => {
+          draft.skillRoots = [
+            ...(draft.skillRoots || []),
+            {
+              id: suggestion.id,
+              path: suggestion.path,
+              enabled: true,
+            } satisfies SkillRootSettings,
+          ];
+          owner.settingTab?.display();
+        }),
       );
+    }
   }
   for (const root of draft.skillRoots || []) {
-    if (root.path.startsWith(".claude/skills") && root.id === "project:.claude")
-      continue;
-    if (root.path.startsWith(".agents/skills") && root.id === "project:.agents")
-      continue;
-    if (root.path.startsWith(".opencode/skills") && root.id === "project:.opencode")
-      continue;
+    if (suggestionIds.has(root.id)) continue;
+    if (PROJECT_ROOT_SUGGESTIONS.some((s) => s.path === root.path)) continue;
     new Setting(container)
       .setName(root.path)
       .setDesc(root.enabled ? "활성" : "비활성")
       .addToggle((toggle) =>
         toggle.setValue(root.enabled).onChange((value) => {
           root.enabled = value;
+          draft.skillRoots = [...(draft.skillRoots || [])];
         }),
       )
       .addButton((button) =>

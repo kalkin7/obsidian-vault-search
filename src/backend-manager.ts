@@ -1,8 +1,10 @@
 import {
+  type ChildProcess,
   type ChildProcessWithoutNullStreams,
   execFile,
   spawn,
 } from "child_process";
+import { StringDecoder } from "string_decoder";
 import { createWriteStream, existsSync } from "fs";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "fs/promises";
 import * as path from "path";
@@ -11,12 +13,13 @@ import { requestUrl } from "obsidian";
 
 /** Sidecar environment names for the LLM provider keys. They must come
  *  exclusively from Obsidian secret storage — a stale OPENAI_API_KEY /
- *  OPENCODE_GO_API_KEY / DEEPSEEK_API_KEY inherited from the host process
- *  would otherwise reach the sidecar and surface as a confusing "Provider
- *  authentication failed". */
+ *  OPENCODE_GO_API_KEY / COMMAND_CODE_API_KEY / DEEPSEEK_API_KEY inherited
+ *  from the host process would otherwise reach the sidecar and surface as a
+ *  confusing "Provider authentication failed". */
 const PROVIDER_ENV_VARS = [
   "OPENAI_API_KEY",
   "OPENCODE_GO_API_KEY",
+  "COMMAND_CODE_API_KEY",
   "DEEPSEEK_API_KEY",
 ] as const;
 import type {
@@ -60,6 +63,7 @@ export class BackendManager {
   private stopping = false;
   private runtimeInstall: Promise<PythonRuntimeInfo> | null = null;
   private runtimeInstaller: ChildProcessWithoutNullStreams | null = null;
+  private mcpSdkInstaller: ChildProcess | null = null;
   private machineWrite: Promise<void> = Promise.resolve();
   private startPromise: Promise<void> | null = null;
   private backendProvision: Promise<boolean> | null = null;
@@ -349,6 +353,10 @@ export class BackendManager {
           MCP_SDK_SPEC,
         ],
         300_000,
+        undefined,
+        (proc) => {
+          this.mcpSdkInstaller = proc;
+        },
       );
       await this.execFileText(
         python,
@@ -361,6 +369,8 @@ export class BackendManager {
           error instanceof Error ? error.message : String(error)
         }`,
       );
+    } finally {
+      this.mcpSdkInstaller = null;
     }
   }
 
@@ -369,9 +379,10 @@ export class BackendManager {
     args: string[],
     timeout: number,
     extraEnv?: Record<string, string>,
+    onSpawn?: (proc: ChildProcess) => void,
   ): Promise<string> {
     return new Promise((resolve, reject) => {
-      execFile(
+      const proc = execFile(
         executable,
         args,
         {
@@ -382,6 +393,7 @@ export class BackendManager {
         },
         (error, stdout) => (error ? reject(error) : resolve(stdout)),
       );
+      if (onSpawn) onSpawn(proc);
     });
   }
 
@@ -515,7 +527,15 @@ export class BackendManager {
         const rel = norm.slice("backend/".length);
         const dest = path.resolve(tempBackend, rel);
         const inside = path.relative(tempBackend, dest);
-        if (path.isAbsolute(rel) || inside === "" || inside.startsWith("..")) {
+        if (
+          path.isAbsolute(rel) ||
+          path.isAbsolute(inside) ||
+          /^[A-Za-z]:/.test(rel) ||
+          rel.includes(":") ||
+          inside === "" ||
+          inside === ".." ||
+          inside.startsWith(".." + path.sep)
+        ) {
           throw new Error(
             `안전하지 않은 zip 항목이 감지되어 중단합니다: ${entry.entryName}`,
           );
@@ -596,7 +616,7 @@ export class BackendManager {
       throw new Error(`Python backend is missing: ${this.backendRoot}`);
     }
     try {
-      await this.writeServiceConfig(lazyOverride);
+      await this.persistServiceConfig(lazyOverride);
     } catch {
       this.setStatus({
         state: "error",
@@ -615,11 +635,13 @@ export class BackendManager {
       explicit && explicit !== "python"
         ? explicit
         : ((await this.resolveDefaultPython()) ?? "python");
+    if (generation !== this.startGeneration || this.stopping) return;
     if (settings.mcpEnabled) {
       // Venvs provisioned before 0.1.57 lack the mcp SDK (or hold an
       // incompatible 2.0.0 distro). Heal once per start so MCP servers get a
       // real connection instead of a permanent error state (plan §12.3).
       await this.ensureMcpSdk(python);
+      if (generation !== this.startGeneration || this.stopping) return;
     }
     const args = [
       "-X",
@@ -664,9 +686,10 @@ export class BackendManager {
     const log = createWriteStream(path.join(this.dataDir, "backend.log"), {
       flags: "a",
     });
+    const stdoutDecoder = new StringDecoder("utf8");
     let stdoutBuffer = "";
-    child.stdout.on("data", (chunk) => {
-      const text = chunk.toString("utf8");
+    child.stdout.on("data", (chunk: Buffer) => {
+      const text = stdoutDecoder.write(chunk);
       stdoutBuffer += text;
       let newline = stdoutBuffer.indexOf("\n");
       while (newline >= 0) {
@@ -746,22 +769,48 @@ export class BackendManager {
     }
   }
 
+  private async terminateProcessTree(
+    proc: ChildProcess,
+    extraPid?: number,
+  ): Promise<void> {
+    if (process.platform === "win32") {
+      // Kill descendants while the parent PID is still alive so taskkill /T
+      // can enumerate the full process tree (child.kill() first orphans them).
+      const pids = new Set<number>();
+      if (proc.pid) pids.add(proc.pid);
+      if (extraPid && extraPid > 0) pids.add(extraPid);
+      for (const pid of pids) {
+        await new Promise<void>((resolve) => {
+          execFile(
+            "taskkill.exe",
+            ["/PID", String(pid), "/T", "/F"],
+            { windowsHide: true, timeout: 5000 },
+            () => resolve(),
+          );
+        });
+      }
+    }
+    if (proc.exitCode === null) {
+      try {
+        proc.kill();
+      } catch {
+        /* already exited */
+      }
+    }
+  }
+
   async stop(preserveAttached = false): Promise<void> {
     this.stopping = true;
     ++this.startGeneration;
     const installer = this.runtimeInstaller;
     if (installer && installer.exitCode === null) {
-      installer.kill();
-      if (process.platform === "win32" && installer.pid) {
-        await new Promise<void>((resolve) => {
-          execFile(
-            "taskkill.exe",
-            ["/PID", String(installer.pid), "/T", "/F"],
-            () => resolve(),
-          );
-        });
-      }
+      await this.terminateProcessTree(installer);
       this.runtimeInstaller = null;
+    }
+    const mcpInstaller = this.mcpSdkInstaller;
+    if (mcpInstaller && mcpInstaller.exitCode === null) {
+      await this.terminateProcessTree(mcpInstaller);
+      this.mcpSdkInstaller = null;
     }
     const starting = this.startPromise;
     if (starting) await starting.catch(() => undefined);
@@ -801,16 +850,7 @@ export class BackendManager {
     if (child && child.exitCode === null) {
       const exited = await this.waitForExit(child, 5000);
       if (!exited) {
-        child.kill();
-        if (process.platform === "win32" && child.pid) {
-          await new Promise<void>((resolve) => {
-            execFile(
-              "taskkill.exe",
-              ["/PID", String(child.pid), "/T", "/F"],
-              () => resolve(),
-            );
-          });
-        }
+        await this.terminateProcessTree(child, runtime?.pid);
       }
     }
     try {
@@ -830,6 +870,19 @@ export class BackendManager {
     await this.stop();
     await this.start(false);
     await this.waitUntilReady();
+  }
+
+  /** Push LLM provider API keys to the sidecar over authenticated loopback
+   *  IPC (required when attaching to a standalone CLI daemon spawned without
+   *  Obsidian secretStorage). Values are never logged or written to disk. */
+  async sendLlmSecrets(): Promise<void> {
+    if (!this.runtime) return;
+    const providerEnv = this.getEnvironment();
+    const keys: Record<string, string> = {};
+    for (const name of PROVIDER_ENV_VARS) {
+      keys[name] = providerEnv[name] ?? "";
+    }
+    await this.call("set_llm_secrets", { keys }, 10_000);
   }
 
   /** Push MCP env values to the sidecar over the authenticated protocol.
@@ -950,8 +1003,10 @@ export class BackendManager {
   /** Rewrite service-config.json from the current settings so a sidecar
    *  restart keeps hot (in-memory) model/effort changes instead of reloading
    *  a stale file. Called on every settings save. */
-  persistServiceConfig(): Promise<void> {
-    const write = this.configWriteChain.then(() => this.writeServiceConfig());
+  persistServiceConfig(lazyOverride?: boolean): Promise<void> {
+    const write = this.configWriteChain.then(() =>
+      this.writeServiceConfig(lazyOverride),
+    );
     this.configWriteChain = write.catch(() => undefined);
     return write;
   }
@@ -1025,26 +1080,52 @@ export class BackendManager {
     }
     if (!event.event || !event.data) return;
     if (event.event === "listening") {
-      // SAFETY: sidecar listening event is the runtime identity (pid/port/state/model_id).
-      this.runtime = event.data as unknown as RuntimeInfo;
-      this.setStatus({
-        state:
-          String(event.data.state || "loading_model") === "idle"
-            ? "idle"
-            : "loading_model",
-        pid: Number(event.data.pid),
-        port: Number(event.data.port),
-        model_id: String(event.data.model_id || ""),
-      });
-      // The server redacts the token from the listening event; read the full
-      // runtime (including the token) from disk for authenticated requests.
-      void this.readRuntime().then((runtime) => {
-        if (runtime) this.runtime = runtime;
+      // The server redacts the token from the listening event; read the real
+      // token from runtime.json BEFORE exposing this.runtime or transitioning
+      // status so callers never fire authenticated RPCs with "<redacted>".
+      const spawnedChild = this.child;
+      const eventState =
+        String(event.data.state || "loading_model") === "idle"
+          ? "idle"
+          : "loading_model";
+      const eventPid = Number(event.data.pid);
+      const eventPort = Number(event.data.port);
+      const eventModelId = String(event.data.model_id || "");
+      void (async () => {
+        let runtime: RuntimeInfo | null = null;
+        for (let attempt = 0; attempt < 10; attempt++) {
+          if (this.stopping || this.child !== spawnedChild) return;
+          runtime = await this.readRuntime();
+          if (
+            runtime &&
+            runtime.token &&
+            runtime.token !== "<redacted>" &&
+            runtime.pid === eventPid
+          ) {
+            break;
+          }
+          runtime = null;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        if (this.stopping || this.child !== spawnedChild || !runtime) return;
+        this.runtime = runtime;
+        // Only apply eventState if the backend has not already progressed
+        // (e.g. idle/ready/error arrived synchronously while reading runtime.json).
+        const patch: Partial<BackendStatus> = {
+          pid: eventPid,
+          port: eventPort,
+          model_id: eventModelId,
+        };
+        if (this.statusValue.state === "starting") {
+          patch.state = eventState;
+        }
+        this.setStatus(patch);
         this.startHeartbeat();
+        void this.sendLlmSecrets().catch(() => undefined);
         // MCP env values travel over the authenticated loopback only, right
         // after the sidecar is reachable (plan §6.2).
         void this.sendMcpSecrets().catch(() => undefined);
-      });
+      })();
       return;
     }
     if (event.event === "idle") {
@@ -1181,6 +1262,7 @@ export class BackendManager {
     this.ownership = "attached";
     this.setStatus({ ...statusData, pid: runtime.pid, port: runtime.port });
     this.startHeartbeat();
+    await this.sendLlmSecrets().catch(() => undefined);
     void this.sendMcpSecrets().catch(() => undefined);
     return true;
   }

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import os
 import threading
 import time
@@ -900,6 +901,21 @@ class McpHost:
             except Exception:
                 pass
         return len(keys)
+
+    def cancel_all(self) -> int:
+        """Cancel every active MCP tool task across all runs (shutdown path)."""
+        with self._tasks_lock:
+            tasks = list(self._active_tasks.values())
+
+        def do_cancel_all() -> None:
+            for task in tasks:
+                if task is not None and not task.done():
+                    task.cancel()
+
+        if self._loop is not None and tasks:
+            with contextlib.suppress(RuntimeError):
+                self._loop.call_soon_threadsafe(do_cancel_all)
+        return len(tasks)
 
     # ------------------------------------------------------------------
     # Status

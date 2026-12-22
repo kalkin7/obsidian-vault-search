@@ -38,6 +38,7 @@ export interface AnswerTransport {
     conversation: AnswerConversationMessage[];
     max_context_chars?: number;
     session_allowed_tools?: string[];
+    client_conversation_id?: string;
     run_id?: string;
   }): Promise<AnswerStartResponse>;
   continue(
@@ -59,6 +60,7 @@ export class AnswerSession {
   private disposed = false;
   private history: AnswerConversationMessage[] = [];
   private activeRunId: string | null = null;
+  private conversationId = randomUUID();
   private pendingCalls: PendingToolCall[] = [];
   private sessionAllowed = new Set<string>();
   private lastQuery = "";
@@ -108,6 +110,7 @@ export class AnswerSession {
     this.generation++;
     this.resetRecovery();
     this.history = messages.map((message) => ({ ...message }));
+    this.conversationId = randomUUID();
     this.sessionAllowed.clear();
     this.clearStartDelivered();
     if (!this.disposed) this.stateChanged({ kind: "idle" });
@@ -123,7 +126,9 @@ export class AnswerSession {
     this.resetRecovery();
     const generation = ++this.generation;
     this.lastQuery = query;
-    const conversation = this.history.slice(-8).map((m) => ({ ...m }));
+    const conversation = this.history
+      .slice(-8)
+      .map((m) => ({ ...m, content: m.content.slice(0, 8000) }));
     this.stateChanged({ kind: "retrieving" });
     void this.resolveStart(generation, query, conversation).catch(() => {
       // Prevent unhandled rejection from submit background task
@@ -219,6 +224,11 @@ export class AnswerSession {
         this.activeRunId = null;
         this.pendingCalls = [];
         this.clearStartDelivered(runId);
+        // Best-effort cancel so an unrecoverable decision error (e.g.
+        // DECISION_MISMATCH) does not orphan the backend run slot for 10 min.
+        if (!this.isRunExpired(error)) {
+          void this.transport.cancel(runId).catch(() => undefined);
+        }
         this.stateChanged(this.unavailableState(error));
       }
     })().catch(() => {
@@ -246,6 +256,7 @@ export class AnswerSession {
     this.generation++;
     this.resetRecovery();
     this.history = [];
+    this.conversationId = randomUUID();
     this.sessionAllowed.clear();
     this.clearStartDelivered();
     if (!this.disposed) this.stateChanged({ kind: "idle" });
@@ -364,6 +375,7 @@ export class AnswerSession {
       query,
       conversation,
       session_allowed_tools: [...this.sessionAllowed],
+      client_conversation_id: this.conversationId,
       run_id: runId,
     };
     try {

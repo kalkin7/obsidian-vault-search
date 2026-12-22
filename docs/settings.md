@@ -44,10 +44,17 @@ a mismatch instead of being hidden.
 
 ## Agent integration (P2-1)
 
-Settings tab → **에이전트 통합** installs, on explicit user action, a search
-wrapper, a marker-guarded `AGENTS.md` section, and a skill. It never runs
-automatically and never overwrites user-authored search guidance. See
-[Agent integration](agent-integration.md).
+Settings tab → **에이전트 통합** offers:
+
+- **래퍼 설치/갱신** — installs/updates only `search.ps1` without modifying rule
+  files (`AGENTS.md`, `CLAUDE.md`) or skills.
+- **규칙 복사** — copies the clean Vault Search rule markdown (without marker
+  comments) to the clipboard for users who manage rule files through an
+  external system.
+- **직접 설치** — installs, on explicit user action, the search wrapper,
+  marker-guarded `AGENTS.md`/`CLAUDE.md` sections, and skills. It never runs
+  automatically and never overwrites user-authored search guidance. See
+  [Agent integration](agent-integration.md).
 
 ## Settings
 
@@ -88,11 +95,11 @@ Paths are vault-relative POSIX-style globs. Absolute paths and traversal are rej
 ## AI Vault 답변
 
 The AI Vault Search panel answers from the local hybrid search results. Choose
-`openai`, `opencode-go`, or `deepseek`, enter the API key in the settings tab,
-and use **모델 최신화** to fetch the provider's current model list. The key is
-stored through Obsidian's `secretStorage` (never in plugin data or the vault)
-and reaches the sidecar process only as an environment variable it sets at
-startup; a host-process key can never leak in (provider env vars are
+`openai`, `opencode-go`, `command-code`, or `deepseek`, enter the API key in the
+settings tab, and use **모델 최신화** to fetch the provider's current model
+list. The key is stored through Obsidian's `secretStorage` (never in plugin data
+or the vault) and reaches the sidecar process only as an environment variable it
+sets at startup; a host-process key can never leak in (provider env vars are
 unconditionally overwritten from the stored secrets).
 
 - **OpenCode Go** — the Go gateway moved to
@@ -103,6 +110,14 @@ unconditionally overwritten from the stored secrets).
   migrates the retired model id on load. DeepSeek V4.x models also require
   **Settings › Privacy › Regions › Global** in the OpenCode console; otherwise
   the gateway answers `Model is unavailable`.
+- **Command Code** — calls the OpenAI-compatible Provider API at
+  `https://api.commandcode.ai/provider/v1` (default model:
+  `deepseek/deepseek-v4.1-flash`) with API key env var `COMMAND_CODE_API_KEY`.
+  Every Provider API request includes the required `CommandCode-Session-Id`
+  header (stable per conversation, falling back to a generated UUID when
+  missing/invalid) to avoid HTTP 400 `session_id_required`. Model refresh
+  filters out entries whose `supported_endpoints` do not include
+  `/chat/completions`.
 - **Key test** — the settings **테스트** button calls the real chat endpoint
   with a one-token prompt. A 401/403 reports a rejected key; a 400/404/422
   reports a gateway refusal (retired model, region block) with the provider

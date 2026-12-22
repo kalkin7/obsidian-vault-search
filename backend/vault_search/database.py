@@ -240,28 +240,58 @@ def upsert_file_fields(connection: sqlite3.Connection, file_path: str,
         " tag_tokens, property_tokens) VALUES (?, ?, ?, ?, ?, ?)", (row_id, *values))
 
 
+_SQLITE_IN_CHUNK = 500
+
+
+def _chunks(values: list[Any], size: int = _SQLITE_IN_CHUNK):
+    for i in range(0, len(values), size):
+        yield values[i : i + size]
+
+
 def delete_files(connection: sqlite3.Connection, file_paths: list[str]) -> list[int]:
     if not file_paths:
         return []
-    placeholders = ",".join("?" for _ in file_paths)
-    rows = connection.execute(
-        f"SELECT id, lexical_only FROM chunks WHERE file_path IN ({placeholders})", file_paths
-    ).fetchall()
-    all_ids = [int(row[0]) for row in rows]
-    vector_ids = [int(row[0]) for row in rows if not bool(row[1])]
-    if all_ids:
-        ids = ",".join("?" for _ in all_ids)
-        connection.execute(f"DELETE FROM chunks_fts WHERE rowid IN ({ids})", all_ids)
-        connection.execute(f"DELETE FROM chunk_headings_fts WHERE rowid IN ({ids})", all_ids)
-        connection.execute(f"DELETE FROM chunks WHERE id IN ({ids})", all_ids)
-    field_rows = connection.execute(
-        f"SELECT rowid FROM file_fields WHERE file_path IN ({placeholders})", file_paths).fetchall()
-    field_ids = [int(row[0]) for row in field_rows]
-    if field_ids:
-        ids = ",".join("?" for _ in field_ids)
-        connection.execute(f"DELETE FROM file_fields_fts WHERE rowid IN ({ids})", field_ids)
-    connection.execute(f"DELETE FROM file_fields WHERE file_path IN ({placeholders})", file_paths)
-    connection.execute(f"DELETE FROM file_state WHERE file_path IN ({placeholders})", file_paths)
+    all_ids: list[int] = []
+    vector_ids: list[int] = []
+    for batch in _chunks(file_paths):
+        placeholders = ",".join("?" for _ in batch)
+        rows = connection.execute(
+            f"SELECT id, lexical_only FROM chunks WHERE file_path IN ({placeholders})",
+            batch,
+        ).fetchall()
+        for row in rows:
+            cid = int(row[0])
+            all_ids.append(cid)
+            if not bool(row[1]):
+                vector_ids.append(cid)
+    for batch in _chunks(all_ids):
+        ids = ",".join("?" for _ in batch)
+        connection.execute(f"DELETE FROM chunks_fts WHERE rowid IN ({ids})", batch)
+        connection.execute(
+            f"DELETE FROM chunk_headings_fts WHERE rowid IN ({ids})", batch
+        )
+        connection.execute(f"DELETE FROM chunks WHERE id IN ({ids})", batch)
+    field_ids: list[int] = []
+    for batch in _chunks(file_paths):
+        placeholders = ",".join("?" for _ in batch)
+        field_rows = connection.execute(
+            f"SELECT rowid FROM file_fields WHERE file_path IN ({placeholders})",
+            batch,
+        ).fetchall()
+        field_ids.extend(int(row[0]) for row in field_rows)
+    for batch in _chunks(field_ids):
+        ids = ",".join("?" for _ in batch)
+        connection.execute(
+            f"DELETE FROM file_fields_fts WHERE rowid IN ({ids})", batch
+        )
+    for batch in _chunks(file_paths):
+        placeholders = ",".join("?" for _ in batch)
+        connection.execute(
+            f"DELETE FROM file_fields WHERE file_path IN ({placeholders})", batch
+        )
+        connection.execute(
+            f"DELETE FROM file_state WHERE file_path IN ({placeholders})", batch
+        )
     return vector_ids
 
 

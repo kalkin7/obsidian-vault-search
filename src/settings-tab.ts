@@ -1,8 +1,15 @@
 import { Notice, PluginSettingTab, Setting } from "obsidian";
 import type VaultSearchPlugin from "./main";
-import { LLM_PROVIDER_DEFAULTS, MODEL_PROFILES } from "./constants";
+import {
+  LLM_PROVIDER_DEFAULTS,
+  MODEL_PROFILES,
+  reasoningEffortLevels,
+} from "./constants";
 import { defaultLoadPolicy, isAutoPython } from "./settings";
-import { agentIntegrationNotice } from "./agent-integration";
+import {
+  agentIntegrationNotice,
+  wrapperInstallNotice,
+} from "./agent-integration";
 import type { AgentIntegrationStatus } from "./agent-integration";
 import { validateProviderApiKey } from "./llm-secrets";
 import type { BackendStatus, LLMProviderId } from "./types";
@@ -211,6 +218,15 @@ export class VaultSearchSettingTab extends PluginSettingTab {
           );
           this.providerModelSelections[draft.answerProvider] =
             draft.answerModel;
+          if (
+            draft.answerReasoningEffort !== "auto" &&
+            !reasoningEffortLevels(
+              draft.answerProvider,
+              draft.answerModel,
+            ).includes(draft.answerReasoningEffort)
+          ) {
+            draft.answerReasoningEffort = "auto";
+          }
           this.display();
         });
       });
@@ -621,19 +637,49 @@ export class VaultSearchSettingTab extends PluginSettingTab {
     new Setting(parent)
       .setName("에이전트 통합")
       .setDesc(
-        "AI 에이전트(Claude Code, Codex, Gemini CLI 등)가 이 볼트에서 vault-search를 사용하도록 지시 파일과 검색 래퍼를 설치합니다. " +
-          "볼트 루트 파일은 명시적으로 설치할 때만 수정되며, 기존 검색 지시가 있으면 자동으로 건너뜁니다. " +
+        "AI 에이전트(Claude Code, Codex, Antigravity, OpenCode 등)가 이 볼트에서 vault-search를 사용하도록 돕습니다. " +
+          "규칙 파일을 별도 시스템으로 관리한다면 '래퍼 설치/갱신'으로 search.ps1만 설치하고, '규칙 복사'로 규칙 내용을 클립보드에 복사해 직접 추가하세요. " +
+          "'직접 설치'는 볼트의 AGENTS.md, CLAUDE.md, 스킬, 래퍼를 한 번에 설치합니다(기존 검색 지시가 있으면 자동으로 건너뜀). " +
           (agent ? this.agentStatusText(agent) : "상태 확인 중…"),
       )
       .addButton((button) =>
         button
-          .setButtonText("설치/갱신")
+          .setButtonText("래퍼 설치/갱신")
+          .setTooltip("규칙 파일은 건드리지 않고 search.ps1만 설치/갱신합니다.")
           .setCta()
+          .onClick(async () => {
+            try {
+              const result = await this.owner.runSearchWrapperInstall();
+              new Notice(wrapperInstallNotice(result), 8000);
+            } catch (error) {
+              this.showError(error);
+            }
+          }),
+      )
+      .addButton((button) =>
+        button
+          .setButtonText("규칙 복사")
+          .setTooltip(
+            "AGENTS.md/CLAUDE.md에 수동으로 넣을 수 있도록 마커 없는 규칙 마크다운을 복사합니다.",
+          )
+          .onClick(async () => {
+            try {
+              await this.owner.copyAgentIntegrationRules();
+            } catch (error) {
+              this.showError(error);
+            }
+          }),
+      )
+      .addButton((button) =>
+        button
+          .setButtonText("직접 설치")
+          .setTooltip(
+            "AGENTS.md, CLAUDE.md, 스킬, 래퍼를 볼트에 직접 설치/갱신합니다.",
+          )
           .onClick(async () => {
             try {
               const result = await this.owner.runAgentIntegrationInstall();
               new Notice(agentIntegrationNotice(result), 8000);
-              this.display();
             } catch (error) {
               this.showError(error);
             }

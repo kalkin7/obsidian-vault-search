@@ -52,6 +52,33 @@ describe("answer model catalog", () => {
     ]);
   });
 
+  it("filters Command Code models to chat/completions-compatible endpoints", () => {
+    const data = [
+      {
+        id: "deepseek/deepseek-v4.1-flash",
+        created: 30,
+        supported_endpoints: [
+          "/v1/chat/completions",
+          "/v1/responses",
+          "/v1/messages",
+        ],
+      },
+      {
+        id: "anthropic/claude-sonnet-5",
+        created: 40,
+        supported_endpoints: ["/v1/messages"],
+      },
+      {
+        id: "deepseek/deepseek-v4-flash",
+        created: 20,
+      },
+    ];
+    expect(normalizeProviderModels("command-code", data)).toEqual([
+      "deepseek/deepseek-v4.1-flash",
+      "deepseek/deepseek-v4-flash",
+    ]);
+  });
+
   it("does not carry a provider's model into another provider", () => {
     expect(
       chooseProviderModel(

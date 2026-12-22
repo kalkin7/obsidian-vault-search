@@ -3,6 +3,8 @@ export class VaultEventQueue {
   private deleted = new Set<string>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private flushing = false;
+  private disposed = false;
+  private consecutiveFailures = 0;
 
   constructor(
     private readonly debounceMs: () => number,
@@ -11,21 +13,21 @@ export class VaultEventQueue {
   ) {}
 
   markChanged(path: string): void {
-    if (!path.toLowerCase().endsWith(".md")) return;
+    if (this.disposed || !path.toLowerCase().endsWith(".md")) return;
     this.deleted.delete(path);
     this.changed.add(path);
     this.schedule();
   }
 
   markDeleted(path: string): void {
-    if (!path.toLowerCase().endsWith(".md")) return;
+    if (this.disposed || !path.toLowerCase().endsWith(".md")) return;
     this.changed.delete(path);
     this.deleted.add(path);
     this.schedule();
   }
 
   async flush(): Promise<void> {
-    if (this.flushing) return;
+    if (this.disposed || this.flushing) return;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     if (this.changed.size === 0 && this.deleted.size === 0) return;
@@ -37,18 +39,31 @@ export class VaultEventQueue {
     for (const path of changed) this.changed.delete(path);
     for (const path of deleted) this.deleted.delete(path);
 
+    const requeue = () => {
+      if (this.disposed) return;
+      for (const path of changed) {
+        if (!this.deleted.has(path)) this.changed.add(path);
+      }
+      for (const path of deleted) {
+        if (!this.changed.has(path)) this.deleted.add(path);
+      }
+      this.consecutiveFailures += 1;
+    };
+
     try {
       const accepted = await this.flushCallback(changed, deleted);
       if (!accepted) {
-        for (const path of changed) this.changed.add(path);
-        for (const path of deleted) this.deleted.add(path);
+        requeue();
+      } else {
+        this.consecutiveFailures = 0;
       }
     } catch {
-      for (const path of changed) this.changed.add(path);
-      for (const path of deleted) this.deleted.add(path);
+      requeue();
     } finally {
       this.flushing = false;
-      if (this.changed.size || this.deleted.size) this.schedule();
+      if (!this.disposed && (this.changed.size || this.deleted.size)) {
+        this.schedule();
+      }
     }
   }
 
@@ -57,10 +72,22 @@ export class VaultEventQueue {
     this.timer = null;
     this.changed.clear();
     this.deleted.clear();
+    this.consecutiveFailures = 0;
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.clear();
   }
 
   private schedule(): void {
+    if (this.disposed) return;
     if (this.timer) clearTimeout(this.timer);
-    this.timer = setTimeout(() => void this.flush(), Math.max(100, this.debounceMs()));
+    const base = Math.max(100, this.debounceMs());
+    const delay =
+      this.consecutiveFailures > 1
+        ? Math.min(30_000, base * 2 ** Math.min(this.consecutiveFailures - 1, 5))
+        : base;
+    this.timer = setTimeout(() => void this.flush(), delay);
   }
 }

@@ -20,9 +20,11 @@ const TASK_RE = /^\s*[-*]\s+\[([ xX])\]\s+(.+)$/;
 const NUMBERED_RE = /^\s*(\d+)[.)]\s+(.+)$/;
 const QUOTE_RE = /^\s*>\s?(.+)$/;
 const HR_RE = /^\s*(?:---+|\*\*\*+)\s*$/;
+const FENCE_RE = /^\s*```/;
 
 function isBlockStart(line: string): boolean {
   return (
+    FENCE_RE.test(line) ||
     HEADING_RE.test(line) ||
     BULLET_RE.test(line) ||
     NUMBERED_RE.test(line) ||
@@ -154,6 +156,20 @@ export class AnswerRenderer {
       const line = lines[index].trimEnd();
       if (!line.trim()) {
         index++;
+        continue;
+      }
+      if (FENCE_RE.test(line)) {
+        const codeLines: string[] = [];
+        index++;
+        while (index < lines.length && !FENCE_RE.test(lines[index])) {
+          codeLines.push(lines[index]);
+          index++;
+        }
+        if (index < lines.length && FENCE_RE.test(lines[index])) {
+          index++;
+        }
+        const pre = container.createEl("pre", { cls: "vault-answer-code" });
+        pre.createEl("code", { text: codeLines.join("\n") });
         continue;
       }
       const heading = HEADING_RE.exec(line);
@@ -381,7 +397,13 @@ export class AnswerRenderer {
         parent.createSpan({ text: text.slice(cursor, index) });
       const token = match[0];
       if (token.startsWith("**")) {
-        parent.createEl("strong", { text: token.slice(2, -2) });
+        const inner = token.slice(2, -2);
+        if (/`[^`]+`|\[S\d+\]/.test(inner)) {
+          const strong = parent.createEl("strong");
+          this.renderInline(strong, inner, byId, counts);
+        } else {
+          parent.createEl("strong", { text: inner });
+        }
       } else if (token.startsWith("`")) {
         parent.createEl("code", { text: token.slice(1, -1) });
       } else {

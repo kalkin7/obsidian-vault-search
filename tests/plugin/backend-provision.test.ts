@@ -200,6 +200,27 @@ describe("backend provisioning", () => {
     }
   });
 
+  it("rejects Windows cross-drive zip-slip entries", async () => {
+    const tmp = await fs.mkdtemp(
+      path.join(import.meta.dirname, ".provision-test-"),
+    );
+    try {
+      requestUrlMock.mockResolvedValue({
+        status: 200,
+        arrayBuffer: buildRawZip([
+          ["backend/vault_search/__init__.py", `__version__ = "${VERSION}"`],
+          ["backend/D:evil.txt", "evil"],
+        ]),
+      });
+      const manager = await makeManager(tmp);
+      await expect(manager.ensureBackendProvisioned()).rejects.toThrow(
+        /안전하지 않은 zip/,
+      );
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("fails when the zip has no backend/ folder", async () => {
     const tmp = await fs.mkdtemp(
       path.join(import.meta.dirname, ".provision-test-"),

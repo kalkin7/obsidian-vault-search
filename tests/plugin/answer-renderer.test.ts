@@ -418,6 +418,30 @@ describe("AnswerRenderer", () => {
 		expect(copied).toBe(answer);
 	});
 
+	it("renders citations inside bold spans and preserves fenced code blocks", () => {
+		const container = makeEl();
+		const renderer = new AnswerRenderer(container as unknown as HTMLElement, {
+			openCitation: async () => undefined,
+		});
+		const citation: Citation = {
+			id: "S1",
+			file_path: "Notes/a.md",
+			start_line: 1,
+			heading_path: [],
+			rank: 1,
+			score: 0.9,
+		};
+		const answer = "**핵심 [S1]**\n\n```\n# not a heading\n```";
+		renderer.render(answer, [citation]);
+		expect(
+			find(container, (node) => node.cls.includes("vault-answer-citation")),
+		).toHaveLength(1);
+		expect(
+			find(container, (node) => node.cls.includes("vault-answer-code")),
+		).toHaveLength(1);
+		expect(find(container, (node) => node.tag === "h3")).toHaveLength(0);
+	});
+
 	it("renders action buttons when AnswerToolbarActions are provided", () => {
 		const container = makeEl();
 		const renderer = new AnswerRenderer(container as unknown as HTMLElement, {

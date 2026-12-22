@@ -7,7 +7,9 @@ import {
   AGENTS_MARKER_START,
   agentIntegrationStatus,
   buildAgentsBlock,
+  buildAgentsRuleMarkdown,
   installAgentIntegration,
+  installSearchWrapper,
   searchWrapperSource,
   skillSource,
   updateAgentsFile,
@@ -22,6 +24,16 @@ describe("buildAgentsBlock", () => {
   });
 });
 
+describe("buildAgentsRuleMarkdown", () => {
+  it("returns clean rule markdown without marker comments", () => {
+    const rule = buildAgentsRuleMarkdown();
+    expect(rule).toContain("## Vault Search");
+    expect(rule).toContain("search.ps1 -Top 40 -Json");
+    expect(rule).not.toContain(AGENTS_MARKER_START);
+    expect(rule).not.toContain(AGENTS_MARKER_END);
+  });
+});
+
 describe("searchWrapperSource", () => {
   it("derives the vault from the script location, never hardcoding paths", () => {
     const source = searchWrapperSource();
@@ -30,6 +42,10 @@ describe("searchWrapperSource", () => {
     expect(source).toContain("vault_search.cli");
     // No machine-specific absolute path must leak into the wrapper.
     expect(source).not.toMatch(/[A-Z]:\\/);
+    // Must work with hyphen-prefixed queries, custom configDir, and managed runtimes.
+    expect(source).toContain('Join-Path $PSScriptRoot "backend"');
+    expect(source).toContain('"--", $Query');
+    expect(source).toContain("$Machine.runtimes.cuda");
   });
 });
 
@@ -210,6 +226,37 @@ describe("installAgentIntegration (filesystem)", () => {
       expect(after).toBe(handWritten);
       const status = await agentIntegrationStatus(vault, pluginDir);
       expect(status.agentsFile).toBe("conflict");
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("installSearchWrapper installs only search.ps1 without touching rule or skill files", async () => {
+    const tmp = await mkdtemp(path.join(tmpdir(), "vault-search-wrapper-"));
+    const vault = path.join(tmp, "vault");
+    const pluginDir = path.join(
+      vault,
+      ".obsidian",
+      "plugins",
+      "obsidian-vault-search",
+    );
+    await mkdir(pluginDir, { recursive: true });
+    try {
+      const first = await installSearchWrapper(pluginDir);
+      expect(first.wrapper).toBe("written");
+      expect(first.wrapperPath).toBe(
+        path.join(".obsidian", "plugins", "obsidian-vault-search", "search.ps1"),
+      );
+
+      const second = await installSearchWrapper(pluginDir);
+      expect(second.wrapper).toBe("unchanged");
+
+      const status = await agentIntegrationStatus(vault, pluginDir);
+      expect(status.wrapper).toBe(true);
+      expect(status.agentsFile).toBe("absent");
+      expect(status.claudeFile).toBe("absent");
+      expect(status.skill).toBe("absent");
+      expect(status.agentsSkill).toBe(false);
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }

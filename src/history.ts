@@ -43,6 +43,9 @@ export interface HistoryMeta {
   messageCount: number;
 }
 
+const WINDOWS_RESERVED_NAME_RE =
+  /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+
 /** Derive a readable file-name fragment from the first question. */
 export function historyTitle(query: string): string {
   const words = query.trim().split(/\s+/).filter(Boolean);
@@ -50,10 +53,14 @@ export function historyTitle(query: string): string {
   const rest = words.slice(1, 10).join(" ");
   const raw = rest ? `${first} ${rest}` : first;
   const safe = raw
-    .replace(/[\\/:*?"<>|#^[\]]/g, " ")
+    .replace(/[\x00-\x1f\x7f\\/:*?"<>|#^[\]]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-  return (safe || "대화").slice(0, 60);
+  const clipped = (safe || "대화").slice(0, 60).replace(/[ .]+$/g, "");
+  const name = clipped || "대화";
+  return WINDOWS_RESERVED_NAME_RE.test(name)
+    ? name.replace(/^([^.]+)/, "$1_")
+    : name;
 }
 
 /** Normalize a user-configured folder into a vault-relative path. Root-like
@@ -66,9 +73,7 @@ export function normalizeHistoryFolder(folder: string): string {
   if (
     cleaned === "" ||
     cleaned === "." ||
-    cleaned === ".." ||
-    cleaned.startsWith("../") ||
-    cleaned.includes("/../")
+    cleaned.split("/").includes("..")
   ) {
     return DEFAULT_HISTORY_FOLDER;
   }
@@ -185,7 +190,8 @@ export function buildHistoryNote(session: HistorySession): string {
  *  carries the history schema marker — unmarked notes in the folder are
  *  never treated as history (so pruning can never touch them). */
 export function parseHistoryNote(text: string): HistorySession | null {
-  const match = /^---\n([\s\S]*?)\n---\n?/.exec(text);
+  const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const match = /^---\n([\s\S]*?)\n---\n?/.exec(normalized);
   if (!match) return null;
   if (!/^ai_vault_search_history:\s*1\s*$/m.test(match[1])) return null;
   const session: HistorySession = {
@@ -202,11 +208,24 @@ export function parseHistoryNote(text: string): HistorySession | null {
   let toolEntry: Partial<ToolActivityEntry> | null = null;
   let block: string[] | null = null;
   let blockTarget: HistoryMessage | null = null;
-  for (const line of match[1].split("\n")) {
+  const fmLines = match[1].split("\n");
+  for (let i = 0; i < fmLines.length; i++) {
+    const line = fmLines[i];
     if (block) {
       if (/^ {6}/.test(line)) {
         block.push(line.slice(6));
         continue;
+      }
+      // Standard YAML editors / Git may strip trailing spaces from blank
+      // lines inside a `|-` block scalar; keep blank lines when the next
+      // non-blank line is still indented 6+ spaces.
+      if (line === "") {
+        let next = i + 1;
+        while (next < fmLines.length && fmLines[next] === "") next++;
+        if (next < fmLines.length && /^ {6}/.test(fmLines[next])) {
+          block.push("");
+          continue;
+        }
       }
       blockTarget!.content = block.join("\n");
       block = null;

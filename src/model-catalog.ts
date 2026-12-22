@@ -46,9 +46,25 @@ export function normalizeProviderModels(
   const models = data
     .map((item: unknown): RawProviderModel | null => {
       if (!item || typeof item !== "object") return null;
-      const value = item as { id?: unknown; created?: unknown };
+      const value = item as {
+        id?: unknown;
+        created?: unknown;
+        supported_endpoints?: unknown;
+      };
       const id = typeof value.id === "string" ? value.id.trim() : "";
       if (!id || !isSelectableAnswerModel(provider, id)) return null;
+      if (
+        provider === "command-code" &&
+        Array.isArray(value.supported_endpoints) &&
+        value.supported_endpoints.length > 0
+      ) {
+        const supportsChatCompletions = value.supported_endpoints.some(
+          (endpoint) =>
+            typeof endpoint === "string" &&
+            endpoint.trim().toLowerCase().endsWith("/chat/completions"),
+        );
+        if (!supportsChatCompletions) return null;
+      }
       return {
         id,
         created: typeof value.created === "number" ? value.created : 0,

@@ -53,14 +53,24 @@ export function renderToolApprovalCard(
   });
   pre.setText(formatArguments(call.arguments));
 
+  const statusNote = card.createDiv({
+    cls: "vault-tool-approval-description vault-tool-approval-status",
+  });
   const actions = card.createDiv({ cls: "vault-tool-approval-actions" });
   let settled = false;
-  const guard = (button: HTMLButtonElement, decision: AnswerDecision) => {
+  const guard = (_button: HTMLButtonElement, decision: AnswerDecision) => {
     if (settled) return;
     settled = true;
     for (const child of Array.from(actions.querySelectorAll("button"))) {
       (child as HTMLButtonElement).disabled = true;
     }
+    const label =
+      decision.decision === "allow_once"
+        ? "선택됨: 한 번 허용"
+        : decision.decision === "allow_session"
+          ? "선택됨: 이 대화에서 허용"
+          : "선택됨: 거부";
+    statusNote.setText(label);
     callbacks.onDecide(decision);
   };
   const once = actions.createEl("button", {
@@ -194,7 +204,9 @@ export function renderTurnBudgetCard(
 
 /** True when a pending call is the deep-answer turn-budget prompt. */
 export function isTurnBudgetCall(call: PendingToolCall): boolean {
-  return call.call_id === "turn_budget" || call.annotations?.kind === "turn_budget";
+  return (
+    call.call_id === "turn_budget" && call.annotations?.kind === "turn_budget"
+  );
 }
 
 /** Running state with cancel — shown between approval and completion. */

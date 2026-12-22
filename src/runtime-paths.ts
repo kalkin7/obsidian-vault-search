@@ -1,8 +1,15 @@
 import { createHash } from "crypto";
+import * as fs from "fs";
 import * as path from "path";
 
 export function canonicalVaultPath(vaultPath: string): string {
-  const normalized = path.resolve(vaultPath).replace(/\\/g, "/");
+  let resolved: string;
+  try {
+    resolved = fs.realpathSync(vaultPath);
+  } catch {
+    resolved = path.resolve(vaultPath);
+  }
+  const normalized = resolved.replace(/\\/g, "/");
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 

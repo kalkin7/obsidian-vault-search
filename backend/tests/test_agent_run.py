@@ -729,3 +729,44 @@ def test_responses_payload_pairs_every_function_call():
     ]
     for call_id in function_calls:
         assert function_outputs.count(call_id) == 1
+
+
+def test_cancelled_multi_call_batch_stops_before_second_mcp_call():
+    from vault_search.agent_run import PendingCall
+
+    run = build_run([])
+    executed: list[str] = []
+
+    def fake_mcp(pending: PendingCall):
+        executed.append(pending.call_id)
+        # Simulate user clicking Cancel while call 1 is in flight.
+        run.state.cancelled = True
+        return NormalizedToolResult(ok=True, text="ok")
+
+    run._execute_mcp = fake_mcp  # type: ignore[method-assign]
+    p1 = PendingCall(
+        call_id="c1", alias="mcp__s__t1", server_id="s", server_name="s",
+        display_name="t1", arguments={}, annotations={},
+    )
+    p2 = PendingCall(
+        call_id="c2", alias="mcp__s__t2", server_id="s", server_name="s",
+        display_name="t2", arguments={}, annotations={},
+    )
+    prepared = [("c1", "allow_once", p1, False), ("c2", "allow_once", p2, False)]
+    with pytest.raises(AgentRunError) as exc:
+        run._execute_prepared_tool_decisions(prepared)
+    assert exc.value.code == "ANSWER_CANCELLED"
+    assert executed == ["c1"]
+
+
+def test_run_registry_active_count_sweeps_expired():
+    from types import SimpleNamespace
+    from vault_search.agent_run import APPROVAL_TTL_SECONDS
+
+    reg = AgentRunRegistry()
+    state = new_run_state("q")
+    run = SimpleNamespace(state=state)
+    reg.add(run)  # type: ignore[arg-type]
+    assert reg.active_count() == 1
+    reg._runs[state.run_id] = (run, time.monotonic() - APPROVAL_TTL_SECONDS - 5)  # type: ignore[assignment]
+    assert reg.active_count() == 0

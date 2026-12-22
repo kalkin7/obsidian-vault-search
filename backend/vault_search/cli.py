@@ -39,7 +39,17 @@ def discover_vault(explicit: str | None) -> Path:
     raise ValueError("Could not find an Obsidian vault; use --vault")
 
 
+_PROVIDER_ENV_VARS = (
+    "OPENAI_API_KEY",
+    "OPENCODE_GO_API_KEY",
+    "COMMAND_CODE_API_KEY",
+    "DEEPSEEK_API_KEY",
+)
+
+
 def _pid_is_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
     if os.name != "nt":
         try:
             os.kill(pid, 0)
@@ -49,11 +59,27 @@ def _pid_is_running(pid: int) -> bool:
     try:
         import ctypes
 
-        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.GetExitCodeProcess.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        kernel32.GetExitCodeProcess.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+
+        handle = kernel32.OpenProcess(0x1000, False, pid)
         if not handle:
             return False
-        ctypes.windll.kernel32.CloseHandle(handle)
-        return True
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == 259
+        finally:
+            kernel32.CloseHandle(handle)
     except Exception:
         return False
 
@@ -200,6 +226,8 @@ def _spawn_standalone(
         )
     backend_root = _backend_root_for(vault)
     env = dict(os.environ)
+    for var_name in _PROVIDER_ENV_VARS:
+        env.pop(var_name, None)
     env["PYTHONUTF8"] = "1"
     env["PYTHONPATH"] = str(backend_root) + (
         os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
@@ -270,9 +298,10 @@ def _spawn_standalone(
             # authenticated health probe, is sufficient to adopt the runtime.
             return _read_runtime(vault)
         if process.poll() is not None:
-            raise ServiceUnavailable(
-                f"Standalone backend exited during startup (code {process.returncode}); see {log_path}"
-            )
+            message = f"Standalone backend exited during startup (code {process.returncode}); see {log_path}"
+            if process.returncode == 2:
+                raise _LockContentionError(message)
+            raise ServiceUnavailable(message)
         time.sleep(0.1)
     _terminate_startup_process(process)
     raise ServiceUnavailable("Standalone backend did not start listening in time")
@@ -289,9 +318,9 @@ def _ensure_search_runtime(
         )
     try:
         _spawn_standalone(vault, timeout, idle_exit_seconds)
-    except ServiceUnavailable:
-        # A concurrent spawner may have won the ServiceLock. Poll for its
-        # runtime file until the winner becomes reachable.
+    except _LockContentionError:
+        # A concurrent spawner may have won the ServiceLock (exit code 2).
+        # Poll for its runtime file until the winner becomes reachable.
         deadline = time.monotonic() + max(1.0, timeout)
         while time.monotonic() < deadline:
             time.sleep(0.25)
@@ -494,6 +523,10 @@ def _print_error(error: dict[str, Any]) -> None:
 
 
 class ServiceUnavailable(RuntimeError):
+    pass
+
+
+class _LockContentionError(ServiceUnavailable):
     pass
 
 

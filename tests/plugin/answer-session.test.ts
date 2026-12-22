@@ -338,4 +338,48 @@ describe("AnswerSession client run id (fix §3)", () => {
     const last = harness.states.at(-1);
     expect(last?.kind).not.toBe("answer");
   });
+
+  it("sends a stable client_conversation_id per conversation and rotates on clear/restore", async () => {
+    const harness = makeHarness();
+    harness.session.submit("첫 질문");
+    harness.settleStart(complete("첫 답변"));
+    await flush();
+    const firstConvId = harness.starts[0]?.client_conversation_id;
+    expect(typeof firstConvId).toBe("string");
+    expect(String(firstConvId).length).toBeGreaterThanOrEqual(8);
+
+    harness.session.submit("후속 질문");
+    harness.settleStart(complete("후속 답변"));
+    await flush();
+    expect(harness.starts[1]?.client_conversation_id).toBe(firstConvId);
+
+    harness.session.clear();
+    harness.session.submit("새 대화 질문");
+    harness.settleStart(complete("새 대화 답변"));
+    await flush();
+    const clearedConvId = harness.starts[2]?.client_conversation_id;
+    expect(clearedConvId).toBeTruthy();
+    expect(clearedConvId).not.toBe(firstConvId);
+
+    harness.session.restore([{ role: "user", content: "복원 질문" }]);
+    harness.session.submit("복원 후 질문");
+    harness.settleStart(complete("복원 후 답변"));
+    await flush();
+    const restoredConvId = harness.starts[3]?.client_conversation_id;
+    expect(restoredConvId).toBeTruthy();
+    expect(restoredConvId).not.toBe(clearedConvId);
+  });
+
+  it("caps follow-up conversation messages to 8000 characters", async () => {
+    const harness = makeHarness();
+    harness.session.submit("긴 답변 요청");
+    harness.settleStart(complete("가".repeat(12000)));
+    await flush();
+    harness.session.submit("후속 질문");
+    const conv = harness.starts[1]?.conversation as Array<{
+      role: string;
+      content: string;
+    }>;
+    expect(conv[1].content).toHaveLength(8000);
+  });
 });

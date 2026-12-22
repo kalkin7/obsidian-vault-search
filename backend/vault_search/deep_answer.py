@@ -11,8 +11,9 @@ model text, so no native function-calling API is required.
 from __future__ import annotations
 
 import contextlib
-import fnmatch
+import os
 import re
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from .agent_run import (
 )
 from .grounding import GroundingSource, _source_block
 from .llm import ProviderResponse
+from .scope import glob_match
 
 MAX_TURNS = 10
 MAX_TOOL_CALLS_PER_TURN = 6
@@ -116,6 +118,76 @@ def strip_tool_lines(text: str) -> str:
     return TOOL_CALL.sub("", text).strip()
 
 
+def _has_nested_quantifier(pattern: str) -> bool:
+    """Detect nested repeating quantifiers (e.g. ``(a+)+``, ``((a+))+``) using
+    Python's own regex AST parser so constructs like ``(?P=...)``, ``(?#...)``,
+    and ``(?x)`` verbose mode cannot bypass the check, while non-capturing
+    groups such as ``(?:foo|bar)?`` and ``(?:abc)+`` remain allowed."""
+    import re._parser as sre_parse  # Python 3.11+ stdlib AST parser
+
+    try:
+        parsed = sre_parse.parse(pattern)
+    except (re.error, OverflowError):
+        # Let re.compile() / caller raise ValueError on invalid regex.
+        return False
+
+    repeat_ops = (
+        sre_parse.MAX_REPEAT,
+        sre_parse.MIN_REPEAT,
+        sre_parse.POSSESSIVE_REPEAT,
+    )
+
+    def walk(subpattern: Any, inside_repeat: bool) -> bool:
+        for op, av in subpattern:
+            if op in repeat_ops:
+                _min_count, max_count, body = av
+                is_repeating = max_count == sre_parse.MAXREPEAT or max_count > 1
+                if is_repeating and inside_repeat:
+                    return True
+                if walk(body, inside_repeat or is_repeating):
+                    return True
+            elif op == sre_parse.SUBPATTERN:
+                _gid, _add_flags, _del_flags, body = av
+                if walk(body, inside_repeat):
+                    return True
+            elif op == sre_parse.BRANCH:
+                _none, branches = av
+                for branch in branches:
+                    if walk(branch, inside_repeat):
+                        return True
+            elif op in (sre_parse.ASSERT, sre_parse.ASSERT_NOT):
+                _dir, body = av
+                if walk(body, inside_repeat):
+                    return True
+            elif op == sre_parse.ATOMIC_GROUP:
+                if walk(av, inside_repeat):
+                    return True
+            elif op == sre_parse.GROUPREF_EXISTS:
+                _gid, yes_branch, no_branch = av
+                if walk(yes_branch, inside_repeat):
+                    return True
+                if no_branch is not None and walk(no_branch, inside_repeat):
+                    return True
+        return False
+
+    return walk(parsed, False)
+
+
+def _is_excluded_dir(dir_rel: str, exclude_globs: list[str]) -> bool:
+    """Return True when every file under ``dir_rel`` is excluded."""
+    for g in exclude_globs:
+        norm = g.replace("\\", "/").strip("/")
+        if norm.endswith("/**"):
+            root = norm[:-3].rstrip("/")
+            if root and (
+                glob_match(dir_rel, root) or glob_match(dir_rel, f"{root}/**")
+            ):
+                return True
+        elif glob_match(dir_rel, norm):
+            return True
+    return False
+
+
 def grep_vault(
     root: Path,
     pattern: str,
@@ -128,62 +200,104 @@ def grep_vault(
     per_file: int = 10,
     max_file_bytes: int = 512 * 1024,
     max_pattern_chars: int = 200,
+    max_line_chars: int = 4000,
+    max_walk_entries: int = 20_000,
+    max_seconds: float = 5.0,
 ) -> list[dict[str, Any]]:
     """Scoped regex scan over vault files — a portable stand-in for `rg`.
     Returns [{file_path, start_line, content}]; raises ValueError on a bad or
     oversized pattern. Honor the config include/exclude globs plus the
-    explicit tool glob, stay within hard bounds, and never follow a symlink
-    that resolves outside the vault."""
+    explicit tool glob, stay within hard bounds, prune excluded directories,
+    and never follow a symlink that resolves outside the vault."""
     if not pattern or len(pattern) > max_pattern_chars:
         raise ValueError("regex must be 1-200 characters")
+    if _has_nested_quantifier(pattern):
+        raise ValueError("regex pattern is too complex (nested quantifiers)")
     try:
         regex = re.compile(pattern)
-    except re.error as exc:
+    except (re.error, OverflowError) as exc:
         raise ValueError(f"invalid regex: {exc}") from exc
     tool_globs = [g.strip() for g in glob_pattern.split(",") if g.strip()] or [
         "**/*.md"
     ]
     matches: list[dict[str, Any]] = []
     scanned = 0
+    walked = 0
+    deadline = time.monotonic() + max_seconds
     root_resolved = root.resolve()
-    for path in root.rglob("*"):
-        if not path.is_file():
-            continue
-        resolved = path.resolve()
-        if not resolved.is_relative_to(root_resolved):
-            # A symlink under the vault pointing outside must not be read.
-            continue
-        if scanned >= max_files:
+    for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
+        if time.monotonic() >= deadline or scanned >= max_files or walked >= max_walk_entries:
             break
-        rel = path.relative_to(root).as_posix()
-        if any(fnmatch.fnmatch(rel, g) for g in exclude_globs):
-            continue
-        if include_globs and not any(fnmatch.fnmatch(rel, g) for g in include_globs):
-            continue
-        if not any(fnmatch.fnmatch(rel, g) for g in tool_globs):
-            continue
-        scanned += 1
-        if path.stat().st_size > max_file_bytes:
-            continue
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        per = 0
-        for lineno, line in enumerate(text.splitlines(), 1):
-            if per >= per_file:
+        dir_path = Path(dirpath)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            walked += 1
+            if walked >= max_walk_entries:
                 break
-            if regex.search(line):
-                matches.append(
-                    {
-                        "file_path": rel,
-                        "start_line": lineno,
-                        "content": line.strip()[:300],
-                    }
-                )
-                per += 1
-                if len(matches) >= max_matches:
-                    return matches
+            sub = dir_path / d
+            if sub.is_symlink() or (hasattr(sub, "is_junction") and sub.is_junction()):
+                continue
+            try:
+                sub_rel = sub.relative_to(root_resolved).as_posix()
+            except ValueError:
+                continue
+            if _is_excluded_dir(sub_rel, exclude_globs):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            if time.monotonic() >= deadline or scanned >= max_files or walked >= max_walk_entries:
+                break
+            walked += 1
+            path = dir_path / fname
+            if not path.is_file():
+                continue
+            try:
+                resolved = path.resolve()
+                if not resolved.is_relative_to(root_resolved):
+                    # A symlink under the vault pointing outside must not be read.
+                    continue
+                rel = path.relative_to(root_resolved).as_posix()
+                resolved_rel = resolved.relative_to(root_resolved).as_posix()
+            except (OSError, ValueError):
+                continue
+            if any(
+                glob_match(rel, g) or glob_match(resolved_rel, g)
+                for g in exclude_globs
+            ):
+                continue
+            if include_globs and not (
+                any(glob_match(rel, g) for g in include_globs)
+                and any(glob_match(resolved_rel, g) for g in include_globs)
+            ):
+                continue
+            if not any(
+                glob_match(rel, g) and glob_match(resolved_rel, g) for g in tool_globs
+            ):
+                continue
+            scanned += 1
+            try:
+                if path.stat().st_size > max_file_bytes:
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            per = 0
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if per >= per_file or time.monotonic() >= deadline:
+                    break
+                if regex.search(line[:max_line_chars]):
+                    matches.append(
+                        {
+                            "file_path": rel,
+                            "start_line": lineno,
+                            "content": line.strip()[:300],
+                        }
+                    )
+                    per += 1
+                    if len(matches) >= max_matches:
+                        return matches
     return matches
 
 

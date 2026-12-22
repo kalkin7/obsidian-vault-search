@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { reasoningEffortLevels } from "../../src/constants";
+import { migrateModelId, reasoningEffortLevels } from "../../src/constants";
 
 describe("reasoningEffortLevels", () => {
   it("returns curated levels for known models (official model catalogs)", () => {
@@ -51,5 +51,20 @@ describe("reasoningEffortLevels", () => {
       "high",
       "max",
     ]);
+    expect(
+      reasoningEffortLevels("command-code", "deepseek/deepseek-v4.1-flash"),
+    ).toEqual(["none", "low", "high", "max"]);
+    expect(
+      reasoningEffortLevels("command-code", "brand-new-model"),
+    ).toEqual(["none", "low", "medium", "high", "max"]);
+  });
+
+  it("scopes retired model migration to opencode-go only", () => {
+    expect(migrateModelId("deepseek-v4-flash", "opencode-go")).toBe(
+      "deepseek-v4.1-flash",
+    );
+    expect(migrateModelId("deepseek-v4-flash", "deepseek")).toBe(
+      "deepseek-v4-flash",
+    );
   });
 });

@@ -582,6 +582,41 @@ describe("VaultSearchSettingTab operational vs one-time placement", () => {
       ]),
     );
   });
+
+  it("exposes wrapper install, rule copy, and direct install buttons in 에이전트 통합", async () => {
+    const plugin = createMockPlugin();
+    (plugin as any).runSearchWrapperInstall = vi.fn(async () => ({
+      wrapper: "written",
+      wrapperPath: ".obsidian/plugins/obsidian-vault-search/search.ps1",
+    }));
+    (plugin as any).copyAgentIntegrationRules = vi.fn(async () => true);
+    (plugin as any).runAgentIntegrationInstall = vi.fn(async () => ({
+      agentsFile: "created",
+      claudeFile: "created",
+      wrapper: "written",
+      skill: "written",
+      wrapperPath: ".obsidian/plugins/obsidian-vault-search/search.ps1",
+    }));
+
+    const tab = new VaultSearchSettingTab(plugin);
+    tab.display();
+
+    const wrapperBtn = h.buttons.find((b) => b.text === "래퍼 설치/갱신");
+    const copyBtn = h.buttons.find((b) => b.text === "규칙 복사");
+    const directBtn = h.buttons.find((b) => b.text === "직접 설치");
+    expect(wrapperBtn).toBeDefined();
+    expect(copyBtn).toBeDefined();
+    expect(directBtn).toBeDefined();
+
+    await wrapperBtn.click();
+    expect((plugin as any).runSearchWrapperInstall).toHaveBeenCalledTimes(1);
+
+    await copyBtn.click();
+    expect((plugin as any).copyAgentIntegrationRules).toHaveBeenCalledTimes(1);
+
+    await directBtn.click();
+    expect((plugin as any).runAgentIntegrationInstall).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("VaultSearchPlugin production mutation helpers rollback and sidecar sync invariants", () => {

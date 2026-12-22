@@ -87,11 +87,16 @@ chunks per file are included. Provider output citations not present in the sourc
 set are removed.
 
 The response contains `answer`, `citations`, safe `evidence`, `provider`, `model`,
-`grounded`, and diagnostics. Supported providers are `openai`, `opencode-go`, and
-`deepseek`. Their keys are stored by the Obsidian plugin in `secretStorage` and
-injected into the sidecar as `OPENAI_API_KEY`, `OPENCODE_GO_API_KEY`, or
-`DEEPSEEK_API_KEY`; keys are never part of plugin data, runtime configuration,
-protocol responses, or backend logs. HTTP 429/5xx are retried once after 500 ms;
+`grounded`, and diagnostics. Supported providers are `openai`, `opencode-go`,
+`command-code`, and `deepseek`. Their keys are stored by the Obsidian plugin in
+`secretStorage` and injected into the sidecar as `OPENAI_API_KEY`,
+`OPENCODE_GO_API_KEY`, `COMMAND_CODE_API_KEY`, or `DEEPSEEK_API_KEY` (via spawn
+env for plugin-owned sidecars, or via `set_llm_secrets` over authenticated
+loopback IPC when attached to a standalone CLI daemon); keys are never part of
+plugin data, runtime configuration, protocol responses, or backend logs.
+`opencode-go` sends `x-opencode-session` and `command-code` sends
+`CommandCode-Session-Id` on every request (derived from `client_conversation_id`
+or a generated UUID). HTTP 408/429/5xx are retried within the request deadline;
 auth and other 4xx errors are not retried. The provider is never silently switched.
 
 Answer-specific errors are coded as `ANSWER_INVALID_PARAMS`, `GROUNDING_EMPTY`,
@@ -189,6 +194,10 @@ across duplicate continues.
 
 ## MCP / skills management methods
 
+- `set_llm_secrets` — idempotent handoff of LLM provider API keys over the
+  authenticated loopback: `{ "keys": { "OPENAI_API_KEY": "...", "OPENCODE_GO_API_KEY": "...", "COMMAND_CODE_API_KEY": "...", "DEEPSEEK_API_KEY": "..." } }`.
+  Held in memory only; the response lists configured key names only (values are
+  never echoed back or logged).
 - `set_mcp_secrets` — one-shot handoff of per-server env values and HTTP URLs over the
   authenticated loopback: `{ "servers": { "<server-uuid>": { "NAME": "value" } }, "http_urls": { "<server-uuid>": "<full-secret-url>" } }`.
   Bounds: 32 KiB total payload, name ≤128 chars, env value ≤8 KiB, URL ≤2048 chars. Values are
@@ -202,8 +211,8 @@ across duplicate continues.
   `has_url_secret` is a boolean indicating whether a valid secret URL is currently held in sidecar memory (available even when disabled or awaiting_secret).
 - `mcp_refresh` — reconnect changed servers and re-list their tools.
 - `skills_status` / `skills_refresh` — skill registry scan state: roots with
-  `{state, skills}` counts, discovered catalog entries, conflicts, problems,
-  active count, and estimated catalog size.
+  `{state, skills}` counts, all discovered catalog entries (with `enabled`),
+  conflicts, problems, active count, and estimated catalog size.
 
 New error codes: `MCP_INVALID_SECRETS` (invalid handoff shape),
 `RUN_NOT_FOUND`, `RUN_EXPIRED`, `RUN_CANCELLED`, `RUN_NOT_WAITING`,

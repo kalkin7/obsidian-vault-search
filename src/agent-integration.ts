@@ -90,8 +90,7 @@ export interface AgentIntegrationResult {
   wrapperPath: string;
 }
 
-const AGENTS_BLOCK = [
-  AGENTS_MARKER_START,
+const AGENTS_RULE_LINES = [
   "## Vault Search",
   "",
   "This vault runs the **Vault Search Service** (hybrid lexical + semantic search).",
@@ -108,6 +107,13 @@ const AGENTS_BLOCK = [
   "- The plugin manages the index and service lifecycle; do not start a separate search daemon.",
   "- If `INDEX_REBUILD_REQUIRED` is returned, follow the reported recovery path (`rebuild-vectors` or `rebuild-all`).",
   "- Use `rg`/grep only to verify an exact known string or to debug search coverage — not as the normal search path.",
+];
+
+const AGENTS_RULE_MARKDOWN = AGENTS_RULE_LINES.join("\n");
+
+const AGENTS_BLOCK = [
+  AGENTS_MARKER_START,
+  ...AGENTS_RULE_LINES,
   AGENTS_MARKER_END,
 ].join("\n");
 
@@ -135,15 +141,23 @@ $DataDir = Join-Path $env:LOCALAPPDATA ("ObsidianVaultSearch\\vaults\\" + $Hash.
 $MachinePath = Join-Path $DataDir "machine.json"
 if (-not (Test-Path $MachinePath)) { throw "Vault Search backend is not installed for this PC." }
 $Machine = Get-Content -Raw -Encoding UTF8 $MachinePath | ConvertFrom-Json
-$Python = $Machine.pythonExecutable
+$Python = [string]$Machine.pythonExecutable
+if ([string]::IsNullOrWhiteSpace($Python) -or $Python -eq "python") {
+    $Candidate = $null
+    if ($Machine.runtimes) {
+        if ($Machine.runtimes.cuda -and (Test-Path $Machine.runtimes.cuda)) { $Candidate = $Machine.runtimes.cuda }
+        elseif ($Machine.runtimes.cpu -and (Test-Path $Machine.runtimes.cpu)) { $Candidate = $Machine.runtimes.cpu }
+    }
+    if ($Candidate) { $Python = [string]$Candidate }
+    else { $Python = "python" }
+}
 if (-not (Test-Path $Python)) {
     # The configured value may be a bare command (e.g. "python"); resolve it.
     $Resolved = Get-Command $Python -ErrorAction SilentlyContinue
     if ($Resolved -and $Resolved.Source) { $Python = $Resolved.Source }
     else { throw "Configured Python does not exist: $Python" }
 }
-$Backend = Join-Path $Vault ".obsidian\\plugins\\obsidian-vault-search\\backend"
-if (-not (Test-Path $Python)) { throw "Configured Python does not exist: $Python" }
+$Backend = Join-Path $PSScriptRoot "backend"
 if (-not (Test-Path $Backend)) { throw "Vault Search plugin backend is not installed." }
 $env:PYTHONUTF8 = "1"
 $env:PYTHONPATH = $Backend
@@ -154,7 +168,7 @@ if ($Status) {
     if (-not $Query) { throw "Query is required unless -Status is used." }
     $Arguments += @("search", "--top", [string]$Top)
     if ($Json) { $Arguments += "--json" }
-    $Arguments += $Query
+    $Arguments += @("--", $Query)
 }
 & $Python @Arguments
 exit $LASTEXITCODE
@@ -213,9 +227,19 @@ Use \`-Top 40\` as the default candidate size and read the source files of key r
 Do not treat grep snippets alone as fact.
 `;
 
+export interface WrapperInstallResult {
+  wrapper: "written" | "unchanged";
+  wrapperPath: string;
+}
+
 /** Build the managed AGENTS.md block. */
 export function buildAgentsBlock(): string {
   return AGENTS_BLOCK;
+}
+
+/** Build clean Vault Search rule markdown without marker comments (for manual copy). */
+export function buildAgentsRuleMarkdown(): string {
+  return AGENTS_RULE_MARKDOWN;
 }
 
 /** Build the PowerShell search wrapper source. */
@@ -327,18 +351,14 @@ async function installSkills(
   vaultPath: string,
 ): Promise<AgentIntegrationResult["skill"]> {
   let anyWritten = false;
-  let anySkipped = false;
-  let anyTargets = 0;
+  let skippedCount = 0;
   for (const rel of SKILL_TARGETS) {
     const result = await installSkill(path.join(vaultPath, ...rel));
-    anyTargets += 1;
     if (result === "written") anyWritten = true;
-    if (result === "skipped") anySkipped = true;
+    if (result === "skipped") skippedCount += 1;
   }
   if (anyWritten) return "written";
-  return anySkipped && anyTargets === SKILL_TARGETS.length
-    ? "skipped"
-    : "unchanged";
+  return skippedCount === SKILL_TARGETS.length ? "skipped" : "unchanged";
 }
 
 /** Human-readable install summary for Notices. */
@@ -366,6 +386,31 @@ export function agentIntegrationNotice(result: AgentIntegrationResult): string {
         ? "기존 스킬 유지(건너뜀)"
         : "스킬 동일";
   return `에이전트 통합: ${agents} / ${claude} / 래퍼 ${result.wrapper === "written" ? "설치" : "동일"} / ${skill} (Claude/Codex/Antigravity/OpenCode)`;
+}
+
+/** Human-readable wrapper-only install summary for Notices. */
+export function wrapperInstallNotice(result: WrapperInstallResult): string {
+  const status =
+    result.wrapper === "written" ? "설치/갱신 완료" : "이미 최신입니다";
+  return `검색 래퍼(${result.wrapperPath}): ${status} (규칙 파일은 변경하지 않음)`;
+}
+
+function relativeWrapperPath(pluginDir: string): string {
+  const vaultRoot = path.resolve(pluginDir, "..", "..", "..");
+  return path.relative(vaultRoot, path.join(pluginDir, WRAPPER_REL));
+}
+
+/** Install (or refresh) only the PowerShell search wrapper without touching
+ *  AGENTS.md, CLAUDE.md, or skill files. */
+export async function installSearchWrapper(
+  pluginDir: string,
+): Promise<WrapperInstallResult> {
+  const wrapperPath = path.join(pluginDir, WRAPPER_REL);
+  const wrapperChanged = await writeIfChanged(wrapperPath, SEARCH_PS1);
+  return {
+    wrapper: wrapperChanged ? "written" : "unchanged",
+    wrapperPath: relativeWrapperPath(pluginDir),
+  };
 }
 
 /** Install (or refresh) all three artifacts. Returns a summary for the UI. */
@@ -402,12 +447,7 @@ export async function installAgentIntegration(
     claudeFile: fileStatus[CLAUDE_FILE] ?? "unchanged",
     wrapper,
     skill,
-    wrapperPath: path.join(
-      ".obsidian",
-      "plugins",
-      path.basename(pluginDir),
-      WRAPPER_REL,
-    ),
+    wrapperPath: relativeWrapperPath(pluginDir),
   };
 }
 
