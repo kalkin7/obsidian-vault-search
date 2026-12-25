@@ -333,3 +333,44 @@ def test_unknown_transport_rejected(tmp_path: Path):
     )
     assert config.mcp_servers == []
     assert any("transport" in p for p in config.config_problems)
+
+
+def test_command_code_provider_accepted_by_load_config(tmp_path: Path):
+    data_dir = tmp_path / "data"
+    config = load_config(
+        write_config(
+            tmp_path,
+            {
+                "vaultPath": str(tmp_path),
+                "dataDir": str(data_dir),
+                "answerProvider": "command-code",
+                "answerModel": "deepseek/deepseek-v4.1-flash",
+            },
+        )
+    )
+    assert config.llm_provider == "command-code"
+    assert config.llm_model == "deepseek/deepseek-v4.1-flash"
+
+
+def test_http_mcp_server_ignores_nonexistent_cwd(tmp_path: Path):
+    data_dir = tmp_path / "data"
+    config = load_config(
+        write_config(
+            tmp_path,
+            {
+                "vaultPath": str(tmp_path),
+                "dataDir": str(data_dir),
+                "mcpServers": [
+                    {
+                        "id": "http-1",
+                        "name": "Remote MCP",
+                        "transport": "http",
+                        "url": "https://mcp.example.com/mcp",
+                        "cwd": str(tmp_path / "deleted-dir"),
+                    }
+                ],
+            },
+        )
+    )
+    assert len(config.mcp_servers) == 1
+    assert config.mcp_servers[0].cwd == "vault"

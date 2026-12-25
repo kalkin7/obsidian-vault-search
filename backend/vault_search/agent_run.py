@@ -642,8 +642,9 @@ class StructuredAgentRun:
                 # Hold every already-executed auto result plus the pending
                 # approvals; nothing ask-classified has run yet.
                 self._append_assistant_and_results(turn, [*auto, *overflow_results])
-                for pending in asks:
-                    self.state.pending[pending.call_id] = pending
+                with self.state.lock:
+                    for pending in asks:
+                        self.state.pending[pending.call_id] = pending
                 return {
                     "status": "approval_required",
                     "calls": [self._call_descriptor(p) for p in asks],
@@ -653,6 +654,7 @@ class StructuredAgentRun:
     def resume(self, decisions: list[dict[str, Any]]) -> dict[str, Any]:
         """Apply approval decisions then continue the loop."""
         budget_choice: str | None = None
+        prepared_tools: list[tuple[str, str, PendingCall, bool]] = []
         with self.state.lock:
             if self.state.cancelled:
                 raise AgentRunError("RUN_CANCELLED", "run is cancelled")
@@ -691,7 +693,26 @@ class StructuredAgentRun:
                     )
                 self.state.pending.clear()
             else:
-                self._apply_tool_decisions(decisions)
+                # Validate EVERY decision choice up front before executing any
+                # side effect or mutating pending/executed state.
+                for decision in decisions:
+                    choice = str(decision.get("decision"))
+                    if choice not in {"allow_once", "allow_session", "reject"}:
+                        raise AgentRunError(
+                            "INVALID_DECISION",
+                            "decision must be allow_once, allow_session, or reject",
+                        )
+                for decision in decisions:
+                    call_id = str(decision["call_id"])
+                    choice = str(decision.get("decision"))
+                    pending = self.state.pending[call_id]
+                    already = pending.call_id in self.state.executed_call_ids
+                    if not already:
+                        self.state.executed_call_ids.add(call_id)
+                    prepared_tools.append((call_id, choice, pending, already))
+                # Clear pending before executing MCP calls so answer_status
+                # reports "running" (not stale "approval_required").
+                self.state.pending.clear()
         if budget_choice is not None:
             # At the hard ceiling an extend request degrades to answering from
             # the evidence already gathered.
@@ -699,21 +720,41 @@ class StructuredAgentRun:
                 self.extend_budget()
                 return self.advance()
             return self._finalize_forced()
+        self._execute_prepared_tool_decisions(prepared_tools)
         return self.advance()
 
     def _apply_tool_decisions(self, decisions: list[dict[str, Any]]) -> None:
-        """Execute approved MCP calls (or their rejection) for a tool boundary.
-
-        Caller holds ``state.lock`` and has already validated the decision ids.
-        """
-        results: list[tuple[ProviderToolCall, NormalizedToolResult]] = []
-        session_grants: list[str] = []
+        """Legacy helper for callers holding ``state.lock``: validate upfront,
+        clear pending, and execute the approved/rejected MCP calls."""
+        for decision in decisions:
+            choice = str(decision.get("decision"))
+            if choice not in {"allow_once", "allow_session", "reject"}:
+                raise AgentRunError(
+                    "INVALID_DECISION",
+                    "decision must be allow_once, allow_session, or reject",
+                )
+        prepared: list[tuple[str, str, PendingCall, bool]] = []
         for decision in decisions:
             call_id = str(decision["call_id"])
             choice = str(decision.get("decision"))
             pending = self.state.pending[call_id]
-            if pending.call_id in self.state.executed_call_ids:
-                # Idempotency guard: never double-execute a side effect.
+            already = pending.call_id in self.state.executed_call_ids
+            if not already:
+                self.state.executed_call_ids.add(call_id)
+            prepared.append((call_id, choice, pending, already))
+        self.state.pending.clear()
+        self._execute_prepared_tool_decisions_unlocked(prepared)
+
+    def _execute_prepared_tool_decisions(
+        self, prepared: list[tuple[str, str, PendingCall, bool]]
+    ) -> None:
+        results: list[tuple[ProviderToolCall, NormalizedToolResult]] = []
+        activities: list[ActivityEntry] = []
+        session_grants: list[str] = []
+        for call_id, choice, pending, already in prepared:
+            if self.state.cancelled:
+                raise AgentRunError("ANSWER_CANCELLED", "run was cancelled")
+            if already:
                 results.append(
                     (
                         ProviderToolCall(id=call_id, name=pending.alias),
@@ -724,7 +765,76 @@ class StructuredAgentRun:
                     )
                 )
                 continue
-            self.state.executed_call_ids.add(call_id)
+            call = ProviderToolCall(
+                id=call_id,
+                name=pending.alias,
+                arguments=pending.arguments,
+            )
+            if choice == "reject":
+                activities.append(
+                    ActivityEntry(
+                        tool_name=pending.alias,
+                        server_name=pending.server_name,
+                        status="rejected",
+                        duration_ms=0,
+                    )
+                )
+                results.append(
+                    (
+                        call,
+                        tool_error_result(
+                            "USER_REJECTED_TOOL_CALL",
+                            "the user declined this tool call",
+                        ),
+                    )
+                )
+            else:
+                if choice == "allow_session":
+                    session_grants.append(pending.alias)
+                with self.state.lock:
+                    if self.state.cancelled:
+                        raise AgentRunError("ANSWER_CANCELLED", "run was cancelled")
+                    over_budget = self.state.tool_call_count >= MAX_TOTAL_TOOL_CALLS
+                    if not over_budget:
+                        self.state.tool_call_count += 1
+                if over_budget:
+                    results.append(
+                        (
+                            call,
+                            tool_error_result(
+                                "TOOL_BUDGET_EXHAUSTED",
+                                "tool budget reached",
+                            ),
+                        )
+                    )
+                    continue
+                results.append((call, self._execute_mcp(pending)))
+        with self.state.lock:
+            self.state.activity.extend(activities)
+            for call, result in results:
+                self.state.messages.append(self._result_message(call, result))
+            for grant in session_grants:
+                self.session_allowed.add(grant)
+
+    def _execute_prepared_tool_decisions_unlocked(
+        self, prepared: list[tuple[str, str, PendingCall, bool]]
+    ) -> None:
+        results: list[tuple[ProviderToolCall, NormalizedToolResult]] = []
+        session_grants: list[str] = []
+        for call_id, choice, pending, already in prepared:
+            if self.state.cancelled:
+                raise AgentRunError("ANSWER_CANCELLED", "run was cancelled")
+            if already:
+                results.append(
+                    (
+                        ProviderToolCall(id=call_id, name=pending.alias),
+                        tool_error_result(
+                            "CALL_ALREADY_EXECUTED",
+                            "this call was already processed",
+                        ),
+                    )
+                )
+                continue
             call = ProviderToolCall(
                 id=call_id,
                 name=pending.alias,
@@ -748,7 +858,7 @@ class StructuredAgentRun:
                         ),
                     )
                 )
-            elif choice in {"allow_once", "allow_session"}:
+            else:
                 if choice == "allow_session":
                     session_grants.append(pending.alias)
                 if self.state.tool_call_count >= MAX_TOTAL_TOOL_CALLS:
@@ -762,18 +872,12 @@ class StructuredAgentRun:
                         )
                     )
                     continue
+                if self.state.cancelled:
+                    raise AgentRunError("ANSWER_CANCELLED", "run was cancelled")
                 self.state.tool_call_count += 1
                 results.append((call, self._execute_mcp(pending)))
-            else:
-                raise AgentRunError(
-                    "INVALID_DECISION",
-                    "decision must be allow_once, allow_session, or reject",
-                )
-        # The assistant message holding these tool_calls was appended when
-        # the boundary was hit; attach only the new tool results.
         for call, result in results:
             self.state.messages.append(self._result_message(call, result))
-        self.state.pending.clear()
         for grant in session_grants:
             self.session_allowed.add(grant)
 
@@ -1009,12 +1113,25 @@ class AgentRunRegistry:
         with self._lock:
             return len(self._runs)
 
-    def close_all(self) -> None:
+    def active_count(self) -> int:
+        """Sweep expired runs and return only unexpired live runs."""
         with self._lock:
-            for run, _ in self._runs.values():
+            self.sweep_expired_locked()
+            now = time.monotonic()
+            return sum(
+                1
+                for _run, created in self._runs.values()
+                if now - created <= APPROVAL_TTL_SECONDS
+            )
+
+    def close_all(self) -> list[LiveRun]:
+        with self._lock:
+            closed = [run for run, _ in self._runs.values()]
+            for run in closed:
                 run.state.cancelled = True
             self._runs.clear()
             self._graveyard.clear()
+            return closed
 
 
 def build_system_prompt(

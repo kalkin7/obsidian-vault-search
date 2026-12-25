@@ -252,6 +252,35 @@ def validate_mcp_secrets_params(params: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+_ALLOWED_LLM_SECRET_NAMES = frozenset(
+    {
+        "OPENAI_API_KEY",
+        "OPENCODE_GO_API_KEY",
+        "COMMAND_CODE_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "GEMINI_API_KEY",
+    }
+)
+
+
+def validate_llm_secrets_params(params: dict[str, Any]) -> dict[str, Any]:
+    """Validate the loopback LLM API key handoff (values never logged)."""
+    keys = params.get("keys")
+    if not isinstance(keys, dict):
+        raise ProtocolError("'keys' object is required")
+    cleaned: dict[str, str] = {}
+    for name, value in keys.items():
+        if not isinstance(name, str) or name not in _ALLOWED_LLM_SECRET_NAMES:
+            raise ProtocolError(f"unsupported LLM secret name: {name!r}")
+        if not isinstance(value, str) or len(value) > MAX_SECRET_VALUE_CHARS:
+            raise ProtocolError("LLM secret value must be a string of at most 8 KiB")
+        cleaned[name] = value
+    payload = {"keys": cleaned}
+    if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > MAX_SECRET_PAYLOAD_BYTES:
+        raise ProtocolError("LLM secret payload exceeds 32 KiB")
+    return payload
+
+
 class ProtocolError(RuntimeError):
     pass
 
@@ -274,12 +303,16 @@ def validate_answer_params(params: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(deep, bool):
         raise ProtocolError("deep must be a boolean")
     normalized_conversation = _validate_conversation(conversation)
+    client_id = params.get("client_conversation_id")
     return {
         "query": query.strip(),
         "top_k": top_k,
         "max_context_chars": max_context_chars,
         "conversation": normalized_conversation,
         "deep": deep,
+        "client_conversation_id": (
+            str(client_id)[:64] if isinstance(client_id, str) and client_id else None
+        ),
     }
 
 
@@ -312,6 +345,7 @@ _IDEMPOTENT_METHODS = frozenset(
         "load_model",
         "mcp_status",
         "mcp_refresh",
+        "set_llm_secrets",
         "set_mcp_secrets",
         "skills_status",
         "skills_refresh",

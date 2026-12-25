@@ -7,6 +7,7 @@ import os
 import random
 import re
 import socket
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -31,11 +32,11 @@ USER_AGENT = (
 
 def _error_snippet(exc: urllib.error.URLError) -> str:
     """Best-effort body read for HTTP errors (used to tell Cloudflare bot
-    filtering apart from real auth failures)."""
+    filtering apart from real auth failures and parse JSON error payloads)."""
     if not isinstance(exc, urllib.error.HTTPError):
         return ""
     with contextlib.suppress(Exception):
-        return exc.read(200).decode("utf-8", errors="replace")
+        return exc.read(4096).decode("utf-8", errors="replace")
     return ""
 
 
@@ -50,14 +51,83 @@ def _error_message(exc: urllib.error.URLError) -> str:
         value = json.loads(snippet)
         if isinstance(value, dict):
             error = value.get("error")
+            if isinstance(error, str) and error.strip():
+                return error.strip()[:300]
             if isinstance(error, dict):
-                message = error.get("message")
-                if isinstance(message, str) and message.strip():
-                    return message.strip()[:200]
+                parts: list[str] = []
+                for key in ("code", "type", "message"):
+                    field_val = error.get(key)
+                    if (
+                        isinstance(field_val, str)
+                        and field_val.strip()
+                        and field_val.strip() not in parts
+                    ):
+                        parts.append(field_val.strip())
+                if parts:
+                    return ": ".join(parts)[:300]
             message = value.get("message")
             if isinstance(message, str) and message.strip():
-                return message.strip()[:200]
-    return snippet.strip()[:200]
+                return message.strip()[:300]
+    return snippet.strip()[:300]
+
+
+_NON_TOOL_REJECTION_TOKENS = (
+    "session",
+    "model",
+    "context",
+    "token",
+    "reasoning",
+    "region",
+    "quota",
+    "credit",
+    "limit",
+    "invalid_api_key",
+    "authentication",
+    "permission",
+    "rate",
+)
+
+
+def _is_non_tool_rejection(message: str) -> bool:
+    lowered = (message or "").lower()
+    # Explicit tool/function rejections must normalize to LLM_TOOLS_UNSUPPORTED
+    # even when the message also contains a broad word like "model"
+    # (e.g. "This model does not support tools").
+    if "tool" in lowered or "function" in lowered:
+        return False
+    return any(token in lowered for token in _NON_TOOL_REJECTION_TOKENS)
+
+
+PROVIDER_API_KEY_ENVS = frozenset(
+    {
+        "OPENAI_API_KEY",
+        "OPENCODE_GO_API_KEY",
+        "COMMAND_CODE_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "GEMINI_API_KEY",
+    }
+)
+_runtime_api_keys_lock = threading.Lock()
+_runtime_api_keys: dict[str, str] = {}
+
+
+def set_runtime_api_keys(keys: dict[str, str]) -> None:
+    """Replace the in-memory LLM API key overlay received over loopback IPC."""
+    cleaned = {
+        name: value
+        for name, value in keys.items()
+        if name in PROVIDER_API_KEY_ENVS and isinstance(value, str)
+    }
+    with _runtime_api_keys_lock:
+        _runtime_api_keys.clear()
+        _runtime_api_keys.update(cleaned)
+
+
+def _resolve_api_key(env_name: str) -> str | None:
+    with _runtime_api_keys_lock:
+        if env_name in _runtime_api_keys:
+            return _runtime_api_keys[env_name].strip() or None
+    return os.environ.get(env_name)
 
 
 def _normalize_effort(value: str) -> str:
@@ -356,6 +426,22 @@ class LLMProvider(Protocol):
     ) -> ProviderResponse: ...
 
 
+_INVALID_SESSION_IDS = frozenset({"null", "undefined", "none"})
+
+
+def _sanitize_session_id(value: str | None) -> str:
+    """Return a valid session id (1-256 printable non-space ASCII chars), or a
+    fresh UUID when missing or invalid."""
+    candidate = (value or "").strip()
+    if (
+        1 <= len(candidate) <= 256
+        and candidate.lower() not in _INVALID_SESSION_IDS
+        and all(0x21 <= ord(ch) <= 0x7E for ch in candidate)
+    ):
+        return candidate
+    return f"vault-search-{uuid.uuid4()}"
+
+
 class _BaseProvider:
     def __init__(
         self,
@@ -364,14 +450,16 @@ class _BaseProvider:
         api_key: str | None,
         endpoint: str,
         session_id: str = "",
+        session_header: str = "x-opencode-session",
     ):
         self.provider_id = provider_id
         self.model = model
         self._api_key = api_key
         self.endpoint = endpoint
-        # Gateways such as OpenCode Go route per conversation and reject
-        # requests that arrive without a stable session id.
+        # Gateways such as OpenCode Go and Command Code route per conversation
+        # and reject requests that arrive without a stable session id.
         self.session_id = session_id
+        self.session_header = session_header
 
     def _request(
         self, payload: dict[str, Any], timeout_seconds: float
@@ -386,8 +474,8 @@ class _BaseProvider:
             "Content-Type": "application/json",
             "User-Agent": USER_AGENT,
         }
-        if self.session_id:
-            headers["x-opencode-session"] = self.session_id
+        if self.session_id and self.session_header:
+            headers[self.session_header] = self.session_id
         request = urllib.request.Request(
             self.endpoint,
             data=data,
@@ -502,18 +590,52 @@ class _BaseProvider:
                     if code in {401, 403}:
                         # Cloudflare bot filtering (403 error 1010) is NOT an auth
                         # failure — report it distinctly so users are not told
-                        # their key is invalid when it is fine.
-                        snippet = _error_snippet(exc)
-                        lowered = snippet.lower()
-                        if (
-                            "1010" in lowered
-                            or "cloudflare" in lowered
-                            or "cf-" in lowered
-                        ):
-                            raise ProviderError(
-                                "LLM_PROVIDER_UNAVAILABLE",
-                                "Provider rejected the client (bot protection). Please retry.",
-                            ) from exc
+                        # their key is invalid when it is fine. Never classify
+                        # HTTP 401 as Cloudflare bot protection: Cloudflare adds
+                        # Server: cloudflare and CF-Ray to every proxied response,
+                        # including genuine 401 invalid_api_key JSON errors.
+                        if code == 403:
+                            snippet = _error_snippet(exc)
+                            lowered = snippet.lower()
+                            err_headers = getattr(exc, "headers", None)
+                            server_hdr = (
+                                str(err_headers.get("Server") or err_headers.get("server") or "").lower()
+                                if err_headers
+                                else ""
+                            )
+                            cf_ray = (
+                                bool(err_headers.get("CF-Ray") or err_headers.get("cf-ray"))
+                                if err_headers
+                                else False
+                            )
+                            cf_mitigated = (
+                                bool(
+                                    err_headers.get("CF-Mitigated")
+                                    or err_headers.get("cf-mitigated")
+                                )
+                                if err_headers
+                                else False
+                            )
+                            is_json_origin_error = False
+                            if snippet.strip():
+                                with contextlib.suppress(Exception):
+                                    parsed = json.loads(snippet)
+                                    if isinstance(parsed, dict) and "error" in parsed:
+                                        is_json_origin_error = True
+                            if (
+                                cf_mitigated
+                                or "1010" in lowered
+                                or "cloudflare" in lowered
+                                or "cf-" in lowered
+                                or (
+                                    ("cloudflare" in server_hdr or cf_ray)
+                                    and not is_json_origin_error
+                                )
+                            ):
+                                raise ProviderError(
+                                    "LLM_PROVIDER_UNAVAILABLE",
+                                    "Provider rejected the client (bot protection). Please retry.",
+                                ) from exc
                         raise ProviderError(
                             "LLM_AUTH_FAILED", "Provider authentication failed"
                         ) from exc
@@ -877,11 +999,13 @@ class OpenAIResponsesProvider(_BaseProvider):
         if not isinstance(text, str):
             chunks: list[str] = []
             for item in value.get("output", []):
-                for content in (
-                    item.get("content", []) if isinstance(item, dict) else []
-                ):
-                    if isinstance(content, dict) and isinstance(
-                        content.get("text"), str
+                if not isinstance(item, dict) or item.get("type") != "message":
+                    continue
+                for content in item.get("content", []):
+                    if (
+                        isinstance(content, dict)
+                        and content.get("type") == "output_text"
+                        and isinstance(content.get("text"), str)
                     ):
                         chunks.append(content["text"])
             text = "".join(chunks)
@@ -919,9 +1043,12 @@ class OpenAIResponsesProvider(_BaseProvider):
             value = self._request(payload, timeout_seconds)
         except ProviderError as exc:
             if exc.http_code in {400, 422}:
+                if _is_non_tool_rejection(exc.message):
+                    raise
+                detail = f": {exc.message}" if exc.message else ""
                 raise ProviderError(
                     "LLM_TOOLS_UNSUPPORTED",
-                    f"Provider rejected native tool calling (HTTP {exc.http_code})",
+                    f"Provider rejected native tool calling (HTTP {exc.http_code}){detail}",
                     http_code=exc.http_code,
                 ) from exc
             raise
@@ -1101,9 +1228,12 @@ class OpenAICompatibleProvider(_BaseProvider):
             value = self._request(payload, timeout_seconds)
         except ProviderError as exc:
             if exc.http_code in {400, 422}:
+                if _is_non_tool_rejection(exc.message):
+                    raise
+                detail = f": {exc.message}" if exc.message else ""
                 raise ProviderError(
                     "LLM_TOOLS_UNSUPPORTED",
-                    f"Provider rejected native tool calling (HTTP {exc.http_code})",
+                    f"Provider rejected native tool calling (HTTP {exc.http_code}){detail}",
                     http_code=exc.http_code,
                 ) from exc
             raise
@@ -1158,22 +1288,34 @@ class OpenAICompatibleProvider(_BaseProvider):
         )
 
 
-def create_provider(provider_id: str, model: str) -> LLMProvider:
+def create_provider(
+    provider_id: str, model: str, *, session_id: str = ""
+) -> LLMProvider:
     if provider_id == "openai":
-        return OpenAIResponsesProvider(model, os.environ.get("OPENAI_API_KEY"))
+        return OpenAIResponsesProvider(model, _resolve_api_key("OPENAI_API_KEY"))
     if provider_id == "opencode-go":
         return OpenAICompatibleProvider(
             provider_id,
             model,
-            os.environ.get("OPENCODE_GO_API_KEY"),
+            _resolve_api_key("OPENCODE_GO_API_KEY"),
             "https://opencode.ai/inference/go/openai/v1/chat/completions",
-            session_id=f"vault-search-{uuid.uuid4()}",
+            session_id=_sanitize_session_id(session_id),
+            session_header="x-opencode-session",
+        )
+    if provider_id == "command-code":
+        return OpenAICompatibleProvider(
+            provider_id,
+            model,
+            _resolve_api_key("COMMAND_CODE_API_KEY"),
+            "https://api.commandcode.ai/provider/v1/chat/completions",
+            session_id=_sanitize_session_id(session_id),
+            session_header="CommandCode-Session-Id",
         )
     if provider_id == "deepseek":
         return OpenAICompatibleProvider(
             provider_id,
             model,
-            os.environ.get("DEEPSEEK_API_KEY"),
+            _resolve_api_key("DEEPSEEK_API_KEY"),
             "https://api.deepseek.com/chat/completions",
         )
     raise ProviderError("LLM_NOT_CONFIGURED", f"Unknown LLM provider: {provider_id}")

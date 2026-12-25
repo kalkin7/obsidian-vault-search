@@ -71,13 +71,19 @@ search.
 
 ## Agent integration (에이전트 통합)
 
-Coding agents in a vault only use `vault-search` if they can discover it. The
-settings tab (**에이전트 통합 → 설치/갱신**) or the **Install agent
-integration** command installs, on explicit user action only:
+Coding agents in a vault only use `vault-search` if they can discover it. On
+explicit user action only, the settings tab offers three workflows:
 
-- a path-independent search wrapper `search.ps1` in the plugin directory,
-- a marker-guarded `## Vault Search` section in the vault-root `AGENTS.md`,
-- a skill at `.claude/skills/vault-search/SKILL.md`.
+- **래퍼 설치/갱신** (`Install/update agent search wrapper` command) — installs
+  or updates only `search.ps1` in the plugin directory without modifying rule
+  files or skills (ideal when rules are managed by an external system).
+- **규칙 복사** (`Copy agent integration rules` command) — copies clean
+  `## Vault Search` markdown (without marker comments) to the clipboard for
+  manual insertion.
+- **직접 설치** (`Install agent integration` command) — installs:
+  - a path-independent search wrapper `search.ps1` in the plugin directory,
+  - marker-guarded `## Vault Search` sections in `AGENTS.md` and `CLAUDE.md`,
+  - skills in `.claude/skills`, `.agents/skills`, and `.opencode/skills`.
 
 The AGENTS.md block is idempotent (re-run = unchanged) and never clobbers
 user-authored search guidance: if the vault already instructs agents about
@@ -88,16 +94,16 @@ preserved this way). See [Agent integration](docs/agent-integration.md).
 ## AI Vault Search panel (우측 패널) & 빠른 검색 모달
 
 Open the panel from the left ribbon. It answers questions directly from the
-vault using the configured provider (`openai` / `opencode-go` / `deepseek`),
-with **agentic (deep) answers**: the model iteratively searches, reads, and
-greps the vault — the same strategy coding agents follow via AGENTS.md — then
-answers with `[S#]` citations. A per-model **추론** selector sits next to the
-model picker in the composer. ★-marked models in the settings list are the
-only ones offered in the model picker, and changes apply immediately. API keys
-are validated against the real endpoint when saved or tested. Conversations
-are autosaved to the vault as notes (default `AI Vault Search/history` —
-clock icon in the panel header to browse/load/delete, folder and retention
-configurable in settings).
+vault using the configured provider (`openai` / `opencode-go` / `command-code` /
+`deepseek`), with **agentic (deep) answers**: the model iteratively searches,
+reads, and greps the vault — the same strategy coding agents follow via
+AGENTS.md — then answers with `[S#]` citations. A per-model **추론** selector
+sits next to the model picker in the composer. ★-marked models in the settings
+list are the only ones offered in the model picker, and changes apply
+immediately. API keys are validated against the real endpoint when saved or
+tested. Conversations are autosaved to the vault as notes (default `AI Vault
+Search/history` — clock icon in the panel header to browse/load/delete, folder
+and retention configurable in settings).
 
 각 답변 블록과 검색 모달에서 Smart Composer 스타일의 **액션 툴바**를 제공합니다:
 - **복사** — 클릭 가능한 ① 소스 링크와 `## 근거` 목록이 포함된 노트용 마크다운으로 클립보드에 복사.

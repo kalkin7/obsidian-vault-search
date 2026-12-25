@@ -2,7 +2,11 @@ export type LoadPolicy = "vault-open" | "first-search" | "manual";
 export type DevicePreference = "auto" | "cpu" | "cuda";
 export type EnginePreference = "pytorch" | "onnx";
 export type ProviderPreference = "auto" | "cuda" | "tensorrt";
-export type LLMProviderId = "openai" | "opencode-go" | "deepseek";
+export type LLMProviderId =
+  | "openai"
+  | "opencode-go"
+  | "command-code"
+  | "deepseek";
 /** Reasoning-effort levels for reasoning models; "auto" sends nothing and
  *  lets the provider pick its default. Not every model accepts every level
  *  (see reasoningEffortLevels); the backend maps per provider. */

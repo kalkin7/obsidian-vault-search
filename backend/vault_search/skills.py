@@ -425,8 +425,9 @@ class SkillRegistry:
                     "name": entry.name,
                     "description": entry.description,
                     "path": entry.file_path,
+                    "enabled": entry.id in self._by_id,
                 }
-                for entry in self._by_id.values()
+                for entry in self._scan.entries
             ],
             "problems": list(self._scan.problems),
             "conflicts": list(self._scan.conflicts),

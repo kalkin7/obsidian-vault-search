@@ -13,6 +13,7 @@ const FORBIDDEN_MODULES = new Set([
   "os",
   "zlib",
   "adm-zip",
+  "string_decoder",
   "electron",
 ]);
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fnmatch
+import os
 from pathlib import Path, PurePosixPath
 
 
@@ -17,6 +18,9 @@ def glob_match(path: str, pattern: str) -> bool:
     pattern = pattern.replace("\\", "/").strip("/")
     if not pattern:
         return False
+    if os.name == "nt":
+        path = path.lower()
+        pattern = pattern.lower()
     if fnmatch.fnmatchcase(path, pattern):
         return True
     if pattern.startswith("**/") and fnmatch.fnmatchcase(path, pattern[3:]):
@@ -27,24 +31,42 @@ def glob_match(path: str, pattern: str) -> bool:
     return False
 
 
-def is_in_scope(path: str, include_globs: list[str], exclude_globs: list[str]) -> bool:
-    rel = normalize_relative(path)
-    if not rel.lower().endswith(".md"):
-        return False
-    included = any(glob_match(rel, pattern) for pattern in include_globs)
+def matches_scope_globs(
+    path: str, include_globs: list[str], exclude_globs: list[str]
+) -> bool:
+    rel = path.replace("\\", "/").strip("/")
+    included = (
+        any(glob_match(rel, pattern) for pattern in include_globs)
+        if include_globs
+        else True
+    )
     excluded = any(glob_match(rel, pattern) for pattern in exclude_globs)
     return included and not excluded
 
 
+def is_in_scope(path: str, include_globs: list[str], exclude_globs: list[str]) -> bool:
+    rel = normalize_relative(path)
+    if not rel.lower().endswith(".md"):
+        return False
+    return bool(include_globs) and matches_scope_globs(rel, include_globs, exclude_globs)
+
+
 def iter_vault_files(vault: Path, include_globs: list[str],
                      exclude_globs: list[str]) -> list[str]:
+    vault_resolved = vault.resolve()
     files: list[str] = []
     for file in vault.rglob("*.md"):
+        if not file.is_file():
+            continue
         try:
             rel = file.relative_to(vault).as_posix()
-        except ValueError:
+            resolved = file.resolve()
+            resolved_rel = resolved.relative_to(vault_resolved).as_posix()
+        except (ValueError, OSError):
             continue
-        if is_in_scope(rel, include_globs, exclude_globs):
+        if is_in_scope(rel, include_globs, exclude_globs) and is_in_scope(
+            resolved_rel, include_globs, exclude_globs
+        ):
             files.append(rel)
     return sorted(files)
 

@@ -24,7 +24,7 @@ from .agent_tools import (
     ToolDefinition,
     builtin_tool_definitions,
 )
-from .config import SearchConfig
+from .config import SUPPORTED_LLM_PROVIDERS, SearchConfig
 from .database import index_counts
 from .deep_answer import (  # pyright: ignore[reportMissingImports] — resolves fine (verified via basedpyright CLI); stale LSP module map
     DEEP_SYSTEM_PROMPT,
@@ -45,7 +45,7 @@ from .grounding import (
 from .index_metadata import classify_index_problems, load_metadata, validate_index_files
 from .indexing import IndexManager
 from .kiwi_user_dict import prepare_for_search
-from .llm import ProviderError, create_provider
+from .llm import ProviderError, create_provider, set_runtime_api_keys
 from .mcp_host import SERVER_STATE_CONNECTED, McpHost
 from .mobile_export import MobileExportError, MobileExportManager
 from .model_manager import ModelManager
@@ -56,8 +56,10 @@ from .protocol import (
     validate_answer_start_params,
     validate_answer_status_params,
     validate_answer_params,
+    validate_llm_secrets_params,
     validate_mcp_secrets_params,
 )
+from .scope import glob_match, resolve_inside_vault
 from .search import IndexCompatibilityError, SearchEngine
 from .skills import SkillRegistry
 
@@ -205,6 +207,10 @@ class SearchService:
             if self.model.model is None:
                 return
             if self._index_operation_active:
+                return
+            if self.run_registry.active_count() > 0:
+                # Keep the model resident while a paused approval/turn-budget
+                # run is still alive so resuming search tools never fails.
                 return
             if time.monotonic() - self.last_activity <= timeout:
                 return
@@ -435,6 +441,8 @@ class SearchService:
                 # (lazy sidecar), so hot setting changes reach a live service
                 # regardless of state.
                 return self._apply_search_config(params)
+            if method == "set_llm_secrets":
+                return self._set_llm_secrets(params)
             if method == "set_mcp_secrets":
                 return self._set_mcp_secrets(params)
             if method == "answer_continue":
@@ -442,7 +450,7 @@ class SearchService:
                 # triggered the lazy model load.
                 return self._answer_continue(params)
             if self.state == "idle":
-                if method in {"search", "answer"}:
+                if method in {"search", "answer", "answer_start"}:
                     if self.index_rebuild_reason:
                         raise ServiceError(
                             "INDEX_REBUILD_REQUIRED",
@@ -586,7 +594,11 @@ class SearchService:
         messages = [*conversation, {"role": "user", "content": current_user}]
         provider_id = self.config.llm_provider
         try:
-            provider = create_provider(provider_id, self.config.llm_model)
+            provider = self._create_provider(
+                provider_id,
+                self.config.llm_model,
+                str(params.get("client_conversation_id") or ""),
+            )
             response = provider.complete(
                 system=system,
                 messages=messages,
@@ -645,7 +657,11 @@ class SearchService:
 
         provider_id = self.config.llm_provider
         try:
-            provider = create_provider(provider_id, self.config.llm_model)
+            provider = self._create_provider(
+                provider_id,
+                self.config.llm_model,
+                str(params.get("client_conversation_id") or ""),
+            )
         except ProviderError as exc:
             raise ServiceError(exc.code, exc.message) from exc
 
@@ -671,25 +687,7 @@ class SearchService:
             return list(outcome.results)
 
         def do_read(rel_path: str) -> str:
-            root = self.config.vault_path.resolve()
-            rel = rel_path.replace("\\", "/")
-            if not rel or rel.startswith("/") or ".." in rel.split("/"):
-                raise ValueError(f"invalid file path: {rel_path}")
-            path = (root / rel).resolve()
-            if not path.is_relative_to(root):
-                raise ValueError(f"file path escapes the vault: {rel_path}")
-            if not path.is_file():
-                raise ValueError(f"file not found: {rel_path}")
-            # Respect the configured search scope: files the user excluded from
-            # indexing (e.g. .obsidian/**, .env) must not be shipped to the
-            # external provider.
-            if any(fnmatch.fnmatch(rel, g) for g in self.config.exclude_globs):
-                raise ValueError(f"file is excluded from the vault scope: {rel_path}")
-            if self.config.include_globs and not any(
-                fnmatch.fnmatch(rel, g) for g in self.config.include_globs
-            ):
-                raise ValueError(f"file is outside the vault scope: {rel_path}")
-            return path.read_text(encoding="utf-8", errors="replace")[:40000]
+            return self._read_scoped_vault_file(rel_path)
 
         def do_grep(pattern: str, glob_pattern: str) -> list[dict[str, Any]]:
             return grep_vault(
@@ -794,6 +792,38 @@ class SearchService:
             if server.enabled:
                 self.mcp_host.wait_connected(server.id, timeout=12.0)
 
+    def _read_scoped_vault_file(self, rel_path: str) -> str:
+        """Read a vault file safely after resolving symlinks and checking scope."""
+        root_resolved = self.config.vault_path.resolve()
+        path = resolve_inside_vault(root_resolved, rel_path)
+        if not path.is_file():
+            raise ValueError(f"file not found: {rel_path}")
+        resolved_rel = path.relative_to(root_resolved).as_posix()
+        # Respect the configured search scope on the RESOLVED relative path so
+        # `./` prefixes and intra-vault symlinks cannot bypass exclude_globs.
+        if any(glob_match(resolved_rel, g) for g in self.config.exclude_globs):
+            raise ValueError(f"file is excluded from the vault scope: {rel_path}")
+        if self.config.include_globs and not any(
+            glob_match(resolved_rel, g) for g in self.config.include_globs
+        ):
+            raise ValueError(f"file is outside the vault scope: {rel_path}")
+        if path.stat().st_size > 2 * 1024 * 1024:
+            raise ValueError(f"file is too large to read: {rel_path}")
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            return handle.read(40000)
+
+    def _set_llm_secrets(self, params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            payload = validate_llm_secrets_params(params)
+        except ProtocolError as exc:
+            raise ServiceError("ANSWER_INVALID_PARAMS", str(exc)) from exc
+        set_runtime_api_keys(payload["keys"])
+        # Return configured key names only — never echo secret values.
+        return {
+            "ok": True,
+            "keys": sorted(k for k, v in payload["keys"].items() if v),
+        }
+
     def _set_mcp_secrets(self, params: dict[str, Any]) -> dict[str, Any]:
         try:
             payload = validate_mcp_secrets_params(params)
@@ -830,8 +860,15 @@ class SearchService:
             or self.config.project_rules.strip()
         )
 
+    def _create_provider(
+        self, provider_id: str, model: str, session_id: str = ""
+    ) -> Any:
+        if session_id:
+            return create_provider(provider_id, model, session_id=session_id)
+        return create_provider(provider_id, model)
+
     def _prepare_agent_context(
-        self,
+        self, *, session_id: str = ""
     ) -> tuple[
         Any, ToolAliasMap, list[ToolDefinition], SkillRegistry | None, bool, bool
     ]:
@@ -901,7 +938,9 @@ class SearchService:
                 )
             surface["schema_bytes"] = total_schema_bytes
         self._last_tool_surface = surface
-        provider_stub = create_provider(self.config.llm_provider, self.config.llm_model)
+        provider_stub = self._create_provider(
+            self.config.llm_provider, self.config.llm_model, session_id
+        )
         return (
             provider_stub,
             aliases,
@@ -1197,7 +1236,9 @@ class SearchService:
 
         try:
             provider, aliases, tools, skills_registry, mcp_on, skills_on = (
-                self._prepare_agent_context()
+                self._prepare_agent_context(
+                    session_id=str(params.get("client_conversation_id") or "")
+                )
             )
         except ProviderError as exc:
             raise ServiceError(exc.code, exc.message) from exc
@@ -1219,24 +1260,8 @@ class SearchService:
             )
             return list(outcome.results)
 
-        vault_root = self.config.vault_path.resolve()
-
         def do_read(rel_path: str) -> str:
-            rel = rel_path.replace("\\", "/")
-            if not rel or rel.startswith("/") or ".." in rel.split("/"):
-                raise ValueError(f"invalid file path: {rel_path}")
-            path = (vault_root / rel).resolve()
-            if not path.is_relative_to(vault_root):
-                raise ValueError(f"file path escapes the vault: {rel_path}")
-            if not path.is_file():
-                raise ValueError(f"file not found: {rel_path}")
-            if any(fnmatch.fnmatch(rel, g) for g in self.config.exclude_globs):
-                raise ValueError(f"file is excluded from the vault scope: {rel_path}")
-            if self.config.include_globs and not any(
-                fnmatch.fnmatch(rel, g) for g in self.config.include_globs
-            ):
-                raise ValueError(f"file is outside the vault scope: {rel_path}")
-            return path.read_text(encoding="utf-8", errors="replace")[:40000]
+            return self._read_scoped_vault_file(rel_path)
 
         def do_grep(pattern: str, glob_pattern: str) -> list[dict[str, Any]]:
             return grep_vault(
@@ -1347,42 +1372,34 @@ class SearchService:
             raise ServiceError("ANSWER_CANCELLED", "run was cancelled")
         try:
             outcome = run.advance()
+            if outcome["status"] != "complete":
+                expires = datetime.now(timezone.utc) + timedelta(seconds=600)
+                return {
+                    "status": "approval_required",
+                    "run_id": state.run_id,
+                    "expires_at": expires.isoformat(),
+                    "calls": outcome["calls"],
+                }
+            result = self._assemble_agent_result(outcome, provider)
         except AgentRunError as exc:
             # Terminal must be published before live removal to avoid gap
             if exc.code in {"ANSWER_CANCELLED", "RUN_CANCELLED"}:
                 payload = {"status": "cancelled", "run_id": state.run_id}
                 self._publish_terminal_outcome(state.run_id, payload, fp)
                 raise ServiceError("ANSWER_CANCELLED", exc.message) from exc
-            payload = {
-                "status": "failed",
-                "run_id": state.run_id,
-                "code": exc.code,
-                "message": exc.message,
-            }
-            winner = self._publish_terminal_outcome(state.run_id, payload, fp)
-            if winner.get("status") == "cancelled":
-                raise ServiceError("ANSWER_CANCELLED", "run was cancelled") from exc
-            raise ServiceError(exc.code, exc.message) from exc
+            self._fail_live_run(state.run_id, fp, exc.code, exc.message, cause=exc)
         except ProviderError as exc:
-            payload = {
-                "status": "failed",
-                "run_id": state.run_id,
-                "code": exc.code,
-                "message": exc.message,
-            }
-            winner = self._publish_terminal_outcome(state.run_id, payload, fp)
-            if winner.get("status") == "cancelled":
-                raise ServiceError("ANSWER_CANCELLED", "run was cancelled") from exc
-            raise ServiceError(exc.code, exc.message) from exc
-        if outcome["status"] != "complete":
-            expires = datetime.now(timezone.utc) + timedelta(seconds=600)
-            return {
-                "status": "approval_required",
-                "run_id": state.run_id,
-                "expires_at": expires.isoformat(),
-                "calls": outcome["calls"],
-            }
-        result = self._assemble_agent_result(outcome, provider)
+            self._fail_live_run(state.run_id, fp, exc.code, exc.message, cause=exc)
+        except ServiceError as exc:
+            self._fail_live_run(state.run_id, fp, exc.code, exc.message, cause=exc)
+        except Exception as exc:
+            self._fail_live_run(
+                state.run_id,
+                fp,
+                "BACKEND_ERROR",
+                f"{type(exc).__name__}: {exc}",
+                cause=exc,
+            )
         payload = {"status": "complete", "run_id": state.run_id, "result": result}
         winner = self._publish_terminal_outcome(state.run_id, payload, fp)
         if winner.get("status") == "cancelled":
@@ -1410,6 +1427,16 @@ class SearchService:
         orig_fp = getattr(run.state, "fingerprint", "")
         try:
             outcome = run.resume(list(params.get("decisions") or []))
+            if outcome["status"] != "complete":
+                self.run_registry.touch(run_id)
+                expires = datetime.now(timezone.utc) + timedelta(seconds=600)
+                return {
+                    "status": "approval_required",
+                    "run_id": run_id,
+                    "expires_at": expires.isoformat(),
+                    "calls": outcome["calls"],
+                }
+            result = self._assemble_run_result(outcome, run)
         except AgentRunError as exc:
             if exc.code in {
                 "RUN_NOT_WAITING",
@@ -1422,37 +1449,19 @@ class SearchService:
                 payload = {"status": "cancelled", "run_id": run_id}
                 self._publish_terminal_outcome(run_id, payload, orig_fp)
                 raise ServiceError("ANSWER_CANCELLED", exc.message) from exc
-            payload = {
-                "status": "failed",
-                "run_id": run_id,
-                "code": exc.code,
-                "message": exc.message,
-            }
-            winner = self._publish_terminal_outcome(run_id, payload, orig_fp)
-            if winner.get("status") == "cancelled":
-                raise ServiceError("ANSWER_CANCELLED", "run was cancelled") from exc
-            raise ServiceError(exc.code, exc.message) from exc
+            self._fail_live_run(run_id, orig_fp, exc.code, exc.message, cause=exc)
         except ProviderError as exc:
-            payload = {
-                "status": "failed",
-                "run_id": run_id,
-                "code": exc.code,
-                "message": exc.message,
-            }
-            winner = self._publish_terminal_outcome(run_id, payload, orig_fp)
-            if winner.get("status") == "cancelled":
-                raise ServiceError("ANSWER_CANCELLED", "run was cancelled") from exc
-            raise ServiceError(exc.code, exc.message) from exc
-        if outcome["status"] != "complete":
-            self.run_registry.touch(run_id)
-            expires = datetime.now(timezone.utc) + timedelta(seconds=600)
-            return {
-                "status": "approval_required",
-                "run_id": run_id,
-                "expires_at": expires.isoformat(),
-                "calls": outcome["calls"],
-            }
-        result = self._assemble_run_result(outcome, run)
+            self._fail_live_run(run_id, orig_fp, exc.code, exc.message, cause=exc)
+        except ServiceError as exc:
+            self._fail_live_run(run_id, orig_fp, exc.code, exc.message, cause=exc)
+        except Exception as exc:
+            self._fail_live_run(
+                run_id,
+                orig_fp,
+                "BACKEND_ERROR",
+                f"{type(exc).__name__}: {exc}",
+                cause=exc,
+            )
         payload = {"status": "complete", "run_id": run_id, "result": result}
         winner = self._publish_terminal_outcome(run_id, payload, orig_fp)
         if winner.get("status") == "cancelled":
@@ -2020,14 +2029,13 @@ class SearchService:
                 for value in params["wikiFolders"]
                 if str(value).strip()
             ]
-        if "answerProvider" in params and str(params["answerProvider"]) in {
-            "openai",
-            "opencode-go",
-            "deepseek",
-        }:
+        if (
+            "answerProvider" in params
+            and str(params["answerProvider"]) in SUPPORTED_LLM_PROVIDERS
+        ):
             self.config.llm_provider = str(params["answerProvider"])
-        if "answerModel" in params and str(params["answerModel"]).strip():
-            self.config.llm_model = str(params["answerModel"]).strip()[:256]
+        if "answerModel" in params:
+            self.config.llm_model = str(params["answerModel"] or "").strip()[:256]
         if "answerReasoningEffort" in params:
             effort = str(params["answerReasoningEffort"]).strip().lower()
             self.config.reasoning_effort = (

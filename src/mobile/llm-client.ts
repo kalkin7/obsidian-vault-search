@@ -41,6 +41,30 @@ export type AgentMessage =
 const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504]);
 const VALID_EFFORTS = new Set(["none", "low", "medium", "high", "xhigh", "max"]);
 
+const NON_TOOL_REJECTION_TOKENS = [
+  "session",
+  "model",
+  "context",
+  "token",
+  "reasoning",
+  "region",
+  "quota",
+  "credit",
+  "limit",
+  "invalid_api_key",
+  "authentication",
+  "permission",
+  "rate",
+];
+
+function isNonToolRejection(message: string): boolean {
+  const lowered = (message || "").toLowerCase();
+  if (lowered.includes("tool") || lowered.includes("function")) {
+    return false;
+  }
+  return NON_TOOL_REJECTION_TOKENS.some((token) => lowered.includes(token));
+}
+
 function normalizeEffort(value: string): string {
   const effort = (value || "").trim().toLowerCase();
   return VALID_EFFORTS.has(effort) ? effort : "";
@@ -147,7 +171,9 @@ export class MobileLLMClient {
     this.timeoutMs = Math.max(5, Math.min(120, options.timeoutSeconds ?? 60)) * 1000;
     this.sessionId =
       options.sessionId ||
-      (options.provider === "opencode-go" ? `vault-search-${createUuid()}` : "");
+      (options.provider === "opencode-go" || options.provider === "command-code"
+        ? `vault-search-${createUuid()}`
+        : "");
     this.isCancelled = options.isCancelled || (() => false);
   }
 
@@ -164,7 +190,11 @@ export class MobileLLMClient {
       "User-Agent": LLM_CLIENT_USER_AGENT,
     };
     if (this.sessionId) {
-      headers["x-opencode-session"] = this.sessionId;
+      if (this.provider === "command-code") {
+        headers["CommandCode-Session-Id"] = this.sessionId;
+      } else {
+        headers["x-opencode-session"] = this.sessionId;
+      }
     }
     const body = JSON.stringify(payload);
     const deadline = Date.now() + this.timeoutMs;
@@ -530,7 +560,8 @@ export class MobileLLMClient {
     } catch (error) {
       if (
         error instanceof MobileProviderError &&
-        (error.httpCode === 400 || error.httpCode === 422)
+        (error.httpCode === 400 || error.httpCode === 422) &&
+        !isNonToolRejection(error.message)
       ) {
         throw new MobileProviderError(
           "LLM_TOOLS_UNSUPPORTED",

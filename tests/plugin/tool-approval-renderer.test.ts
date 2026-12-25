@@ -220,6 +220,26 @@ describe("isTurnBudgetCall", () => {
         arguments: {},
       }),
     ).toBe(false);
+    // Must require BOTH reserved id AND annotation kind.
+    expect(
+      isTurnBudgetCall({
+        call_id: "turn_budget",
+        tool_name: "create_issue",
+        server_name: "srv",
+        display_name: "create_issue",
+        arguments: {},
+      }),
+    ).toBe(false);
+    expect(
+      isTurnBudgetCall({
+        call_id: "other",
+        tool_name: "create_issue",
+        server_name: "srv",
+        display_name: "create_issue",
+        arguments: {},
+        annotations: { kind: "turn_budget" },
+      }),
+    ).toBe(false);
   });
 });
 

@@ -17,12 +17,20 @@ into a vault so agents find and use `vault-search`:
 
 ## Activation
 
-The installer only ever runs on **explicit user action**:
+Nothing is written automatically at startup. Every action runs only on
+**explicit user action**:
 
-- Settings tab → **에이전트 통합 → 설치/갱신**, or
-- Command palette → **Install agent integration**.
-
-Nothing is written automatically at startup.
+- **Wrapper only (recommended when managing rules externally):**
+  - Settings tab → **에이전트 통합 → 래퍼 설치/갱신**, or
+  - Command palette → **Install/update agent search wrapper (search.ps1)**.
+  - Writes or updates only `search.ps1`; never touches `AGENTS.md`, `CLAUDE.md`, or skill files.
+- **Manual rule copy:**
+  - Settings tab → **에이전트 통합 → 규칙 복사**, or
+  - Command palette → **Copy agent integration rules (Vault Search)**.
+  - Copies clean Vault Search rule markdown (without `<!-- vault-search:start/end -->` markers) to the clipboard so you can paste it into your rule management system.
+- **Direct install (all artifacts):**
+  - Settings tab → **에이전트 통합 → 직접 설치**, or
+  - Command palette → **Install agent integration**.
 
 ## What gets written
 

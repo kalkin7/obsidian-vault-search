@@ -50,10 +50,30 @@ describe("LLM secrets", () => {
     setProviderSecret(app, "deepseek", "key-2");
 
     expect(getProviderSecret(app, "openai")).toBe("key-1");
+    setProviderSecret(app, "command-code", "key-3");
     expect(providerEnvironment(app)).toEqual({
       OPENAI_API_KEY: "key-1",
+      COMMAND_CODE_API_KEY: "key-3",
       DEEPSEEK_API_KEY: "key-2",
     });
+  });
+
+  it("probes the Command Code chat endpoint with CommandCode-Session-Id header", async () => {
+    mockRequestUrl.mockResolvedValue(response(401));
+    const probe = await validateProviderApiKey("command-code", "bad-cmd-key");
+    expect(probe.status).toBe("invalid");
+    const call = mockRequestUrl.mock.calls[0][0] as {
+      url: string;
+      headers: Record<string, string>;
+      body: string;
+    };
+    expect(call.url).toBe(
+      "https://api.commandcode.ai/provider/v1/chat/completions",
+    );
+    expect(call.headers.Authorization).toBe("Bearer bad-cmd-key");
+    expect(call.headers["CommandCode-Session-Id"]).toBeTruthy();
+    expect(call.headers["User-Agent"]).toContain("obsidian-vault-search");
+    expect(JSON.parse(call.body).model).toBe("deepseek/deepseek-v4.1-flash");
   });
 
   it("masks an inherited key when the stored secret is cleared", () => {
@@ -114,5 +134,63 @@ describe("LLM secrets", () => {
     const probe = await validateProviderApiKey("opencode-go", "good-key");
     expect(probe.status).toBe("rejected");
     expect(probe.detail).toContain("Model is unavailable");
+  });
+
+  it("treats plain-text Cloudflare 403 (1010) and cf-ray headers as rejected, not invalid", async () => {
+    mockRequestUrl.mockResolvedValue({
+      ...(response(403) as Record<string, unknown>),
+      text: "error code: 1010",
+    });
+    const probe1 = await validateProviderApiKey("command-code", "good-key");
+    expect(probe1.status).toBe("rejected");
+    expect(probe1.detail).toContain("1010");
+
+    mockRequestUrl.mockResolvedValue({
+      ...(response(403) as Record<string, unknown>),
+      headers: { "CF-Ray": "abc123" },
+      text: "",
+    });
+    const probe2 = await validateProviderApiKey("command-code", "good-key");
+    expect(probe2.status).toBe("rejected");
+
+    mockRequestUrl.mockResolvedValue({
+      ...(response(400) as Record<string, unknown>),
+      text: JSON.stringify({ error: "session_id_required" }),
+    });
+    const probe3 = await validateProviderApiKey("command-code", "good-key");
+    expect(probe3.status).toBe("rejected");
+    expect(probe3.detail).toBe("session_id_required");
+
+    // Genuine 401/403 origin JSON errors proxied through Cloudflare MUST remain "invalid".
+    mockRequestUrl.mockResolvedValue({
+      ...(response(401) as Record<string, unknown>),
+      headers: { "CF-Ray": "ray-401", Server: "cloudflare" },
+      text: JSON.stringify({
+        error: { code: "invalid_api_key", message: "bad key" },
+      }),
+    });
+    expect(
+      (await validateProviderApiKey("openai", "wrong-key")).status,
+    ).toBe("invalid");
+
+    mockRequestUrl.mockResolvedValue({
+      ...(response(403) as Record<string, unknown>),
+      headers: { "CF-Ray": "ray-403", Server: "cloudflare" },
+      text: JSON.stringify({
+        error: { code: "invalid_api_key", message: "forbidden" },
+      }),
+    });
+    expect(
+      (await validateProviderApiKey("command-code", "wrong-key")).status,
+    ).toBe("invalid");
+
+    mockRequestUrl.mockResolvedValue({
+      ...(response(403) as Record<string, unknown>),
+      headers: { "cf-mitigated": "challenge" },
+      text: JSON.stringify({ error: { message: "blocked" } }),
+    });
+    expect(
+      (await validateProviderApiKey("command-code", "good-key")).status,
+    ).toBe("rejected");
   });
 });

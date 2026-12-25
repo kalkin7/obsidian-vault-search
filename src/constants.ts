@@ -3,7 +3,7 @@ import type { LLMProviderId, VaultSearchSettings } from "./types";
 export const PLUGIN_ID = "obsidian-vault-search";
 export const PROTOCOL_VERSION = 1;
 export const VIEW_TYPE_VAULT_AI_SEARCH = "vault-ai-search";
-export const BACKEND_VERSION = "0.1.73";
+export const BACKEND_VERSION = "0.1.74";
 export const GITHUB_REPO = "kalkin7/obsidian-vault-search";
 
 /** Bounds mirrored by the Python side (plan §6.2/§6.3). */
@@ -136,6 +136,11 @@ export const LLM_PROVIDER_DEFAULTS = {
     model: "deepseek-v4.1-flash",
     env: "OPENCODE_GO_API_KEY",
   },
+  "command-code": {
+    name: "Command Code",
+    model: "deepseek/deepseek-v4.1-flash",
+    env: "COMMAND_CODE_API_KEY",
+  },
   deepseek: {
     name: "DeepSeek",
     model: "deepseek-v4-flash",
@@ -146,6 +151,7 @@ export const LLM_PROVIDER_DEFAULTS = {
 export const LLM_SECRET_IDS = {
   openai: "vault-search-openai-api-key",
   "opencode-go": "vault-search-opencode-go-api-key",
+  "command-code": "vault-search-command-code-api-key",
   deepseek: "vault-search-deepseek-api-key",
 } as const;
 
@@ -154,6 +160,7 @@ export const LLM_MODEL_ENDPOINTS = {
   // The Go gateway moved from /zen/go to /inference/go (the old path still
   // resolves, but the documented base URL is the former).
   "opencode-go": "https://opencode.ai/inference/go/v1/models",
+  "command-code": "https://api.commandcode.ai/provider/v1/models",
   deepseek: "https://api.deepseek.com/models",
 } as const;
 
@@ -162,11 +169,17 @@ export const LLM_MODEL_ENDPOINTS = {
 export const LLM_CHAT_ENDPOINTS = {
   openai: "https://api.openai.com/v1/responses",
   "opencode-go": "https://opencode.ai/inference/go/openai/v1/chat/completions",
+  "command-code": "https://api.commandcode.ai/provider/v1/chat/completions",
   deepseek: "https://api.deepseek.com/chat/completions",
 } as const;
 
-/** Sent so gateways can identify the client instead of a generic HTTP stack. */
-export const LLM_CLIENT_USER_AGENT = "obsidian-vault-search (Obsidian plugin)";
+/** Sent so gateways can identify the client instead of a generic HTTP stack.
+ *  A browser-like User-Agent avoids Cloudflare 403 error 1010 bot filtering. */
+export const LLM_CLIENT_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+  "AppleWebKit/537.36 (KHTML, like Gecko) " +
+  "Chrome/126.0.0.0 Safari/537.36 " +
+  "obsidian-vault-search";
 
 /** OpenCode Go dropped `deepseek-v4-flash`; saved settings keep the old id
  *  until they are migrated, which would fail with "Model is unavailable". */
@@ -174,8 +187,9 @@ export const RETIRED_MODEL_ALIASES: Record<string, string> = {
   "deepseek-v4-flash": "deepseek-v4.1-flash",
 };
 
-export function migrateModelId(model: string): string {
+export function migrateModelId(model: string, provider?: LLMProviderId): string {
   const trimmed = model.trim();
+  if (provider && provider !== "opencode-go") return trimmed;
   return RETIRED_MODEL_ALIASES[trimmed] || trimmed;
 }
 
@@ -202,6 +216,7 @@ const REASONING_EFFORT_LEVELS: Record<string, readonly string[]> = {
   "gpt-5.6-luna": ["none", "low", "medium", "high", "xhigh", "max"],
   "gpt-5.6-terra": ["none", "low", "medium", "high", "xhigh", "max"],
   "deepseek-v4.1-flash": ["none", "low", "high", "max"],
+  "deepseek-v4.1-flash-fast": ["none", "low", "high", "max"],
   "deepseek-v4-flash": ["none", "low", "high", "max"],
   "deepseek-v4-pro": ["none", "low", "high", "max"],
   "glm-5": ["none", "low", "high", "max"],
@@ -221,6 +236,7 @@ const REASONING_EFFORT_LEVELS: Record<string, readonly string[]> = {
 const PROVIDER_REASONING_DEFAULTS: Record<LLMProviderId, readonly string[]> = {
   openai: ["none", "low", "medium", "high", "xhigh", "max"],
   "opencode-go": ["none", "low", "medium", "high", "max"],
+  "command-code": ["none", "low", "medium", "high", "max"],
   deepseek: ["none", "low", "high", "max"],
 };
 
@@ -239,7 +255,11 @@ export function reasoningEffortLevels(
   provider: LLMProviderId,
   model: string,
 ): string[] {
-  const levels = REASONING_EFFORT_LEVELS[model];
+  const levels =
+    REASONING_EFFORT_LEVELS[model] ||
+    (model.includes("/")
+      ? REASONING_EFFORT_LEVELS[model.slice(model.lastIndexOf("/") + 1)]
+      : undefined);
   if (levels) return [...levels];
   const providerDefault = PROVIDER_REASONING_DEFAULTS[provider];
   return providerDefault ? [...providerDefault] : [...DEFAULT_REASONING_LEVELS];

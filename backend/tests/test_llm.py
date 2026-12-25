@@ -115,6 +115,252 @@ def test_go_provider_sends_session_header_and_current_base_url(monkeypatch):
     assert "obsidian-vault-search/" in captured["headers"]["user-agent"]
 
 
+def test_command_code_provider_sends_session_header_and_base_url(monkeypatch):
+    captured: dict = {}
+
+    def fake_urlopen(request, timeout=0):
+        captured["headers"] = {k.lower(): v for k, v in request.headers.items()}
+        captured["url"] = request.full_url
+        return _FakeResponse({"choices": [{"message": {"content": "hi"}}], "model": "m"})
+
+    monkeypatch.setenv("COMMAND_CODE_API_KEY", "sk-cmd-test")
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    from vault_search.llm import create_provider
+
+    provider = create_provider(
+        "command-code", "deepseek/deepseek-v4.1-flash", session_id="conv-123"
+    )
+    provider.complete(
+        system="s",
+        messages=[{"role": "user", "content": "q"}],
+        max_output_tokens=10,
+        timeout_seconds=5.0,
+    )
+    assert (
+        captured["url"]
+        == "https://api.commandcode.ai/provider/v1/chat/completions"
+    )
+    assert captured["headers"]["authorization"] == "Bearer sk-cmd-test"
+    assert captured["headers"]["commandcode-session-id"] == "conv-123"
+    assert "obsidian-vault-search/" in captured["headers"]["user-agent"]
+
+
+@pytest.mark.parametrize(
+    "bad_session_id",
+    ["", "   ", "null", "undefined", "NONE", "has space", "bad\r\nid", "가나다", "x" * 257],
+)
+def test_command_code_provider_sanitizes_invalid_session_id(
+    monkeypatch, bad_session_id
+):
+    captured: dict = {}
+
+    def fake_urlopen(request, timeout=0):
+        captured["headers"] = {k.lower(): v for k, v in request.headers.items()}
+        return _FakeResponse({"choices": [{"message": {"content": "hi"}}], "model": "m"})
+
+    monkeypatch.setenv("COMMAND_CODE_API_KEY", "sk-cmd-test")
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    from vault_search.llm import create_provider
+
+    provider = create_provider(
+        "command-code", "deepseek/deepseek-v4.1-flash", session_id=bad_session_id
+    )
+    provider.complete(
+        system="s",
+        messages=[{"role": "user", "content": "q"}],
+        max_output_tokens=10,
+        timeout_seconds=5.0,
+    )
+    header_val = captured["headers"]["commandcode-session-id"]
+    assert header_val.startswith("vault-search-")
+    assert 1 <= len(header_val) <= 256
+    assert all(0x21 <= ord(ch) <= 0x7E for ch in header_val)
+
+
+def test_complete_with_tools_preserves_non_tool_400_refusal(monkeypatch):
+    def fake_urlopen(request, timeout=0):
+        raise urllib.error.HTTPError(
+            "https://api.commandcode.ai/provider/v1/chat/completions",
+            400,
+            "Bad Request",
+            Message(),
+            io.BytesIO(
+                b'{"error":{"code":"session_id_required","message":"CommandCode-Session-Id header is required"}}'
+            ),
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    provider = OpenAICompatibleProvider(
+        "command-code",
+        "deepseek/deepseek-v4.1-flash",
+        "sk-test",
+        "https://api.commandcode.ai/provider/v1/chat/completions",
+    )
+    with pytest.raises(ProviderError) as exc:
+        provider.complete_with_tools(
+            system="s",
+            messages=[{"role": "user", "content": "q"}],
+            tools=[SEARCH_TOOL],
+            max_output_tokens=10,
+            timeout_seconds=5.0,
+        )
+    assert exc.value.code == "LLM_BAD_RESPONSE"
+    assert "session_id_required" in exc.value.message
+
+
+def test_error_message_handles_long_json_and_string_error():
+    from vault_search.llm import _error_message
+
+    long_padding = "x" * 250
+    body = json.dumps(
+        {"meta": long_padding, "error": {"type": "invalid_request", "message": "bad model id"}}
+    ).encode("utf-8")
+    err = urllib.error.HTTPError("https://x", 400, "Bad", Message(), io.BytesIO(body))
+    assert "bad model id" in _error_message(err)
+
+    str_err = urllib.error.HTTPError(
+        "https://x",
+        400,
+        "Bad",
+        Message(),
+        io.BytesIO(b'{"error":"session_id_required"}'),
+    )
+    assert _error_message(str_err) == "session_id_required"
+
+
+def test_openai_responses_complete_ignores_reasoning_items(monkeypatch):
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda _req, timeout=0: _FakeResponse(
+            {
+                "model": "gpt-5.6",
+                "output": [
+                    {
+                        "type": "reasoning",
+                        "content": [{"type": "reasoning_text", "text": "INTERNAL"}],
+                    },
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": "FINAL ANSWER"}],
+                    },
+                ],
+            }
+        ),
+    )
+    provider = OpenAIResponsesProvider("gpt-5.6", "sk-test")
+    resp = provider.complete(
+        system="s",
+        messages=[{"role": "user", "content": "q"}],
+        max_output_tokens=20,
+        timeout_seconds=5.0,
+    )
+    assert resp.text == "FINAL ANSWER"
+
+
+def test_runtime_api_keys_override_environment(monkeypatch):
+    from vault_search.llm import create_provider, set_runtime_api_keys
+
+    monkeypatch.setenv("COMMAND_CODE_API_KEY", "env-key")
+    try:
+        set_runtime_api_keys({"COMMAND_CODE_API_KEY": "ipc-key"})
+        provider = create_provider("command-code", "deepseek/deepseek-v4.1-flash")
+        assert provider._api_key == "ipc-key"  # type: ignore[attr-defined]
+        set_runtime_api_keys({"COMMAND_CODE_API_KEY": ""})
+        provider2 = create_provider("command-code", "deepseek/deepseek-v4.1-flash")
+        assert provider2._api_key is None  # type: ignore[attr-defined]
+    finally:
+        from vault_search import llm as llm_mod
+
+        with llm_mod._runtime_api_keys_lock:
+            llm_mod._runtime_api_keys.clear()
+
+
+def test_cloudflare_headers_do_not_mask_origin_auth_failures(monkeypatch):
+    def make_err(code: int, body: bytes, headers_dict: dict[str, str]):
+        msg = Message()
+        for k, v in headers_dict.items():
+            msg[k] = v
+        return urllib.error.HTTPError("https://api.commandcode.ai", code, "Err", msg, io.BytesIO(body))
+
+    cf_headers = {"Server": "cloudflare", "CF-Ray": "abc123"}
+    provider = OpenAICompatibleProvider(
+        "command-code",
+        "deepseek/deepseek-v4.1-flash",
+        "bad-key",
+        "https://api.commandcode.ai/provider/v1/chat/completions",
+    )
+
+    # 401 behind Cloudflare must always be LLM_AUTH_FAILED.
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            make_err(401, b'{"error":{"code":"invalid_api_key","message":"bad"}}', cf_headers)
+        ),
+    )
+    with pytest.raises(ProviderError) as exc1:
+        provider.complete(system="s", messages=[], max_output_tokens=10, timeout_seconds=5.0)
+    assert exc1.value.code == "LLM_AUTH_FAILED"
+
+    # 403 structured JSON origin error behind Cloudflare must remain LLM_AUTH_FAILED.
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            make_err(403, b'{"error":{"message":"forbidden"}}', cf_headers)
+        ),
+    )
+    with pytest.raises(ProviderError) as exc2:
+        provider.complete(system="s", messages=[], max_output_tokens=10, timeout_seconds=5.0)
+    assert exc2.value.code == "LLM_AUTH_FAILED"
+
+    # 403 with cf-mitigated header is Cloudflare bot protection.
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            make_err(403, b'{"error":{"message":"challenge"}}', {"CF-Mitigated": "challenge"})
+        ),
+    )
+    with pytest.raises(ProviderError) as exc3:
+        provider.complete(system="s", messages=[], max_output_tokens=10, timeout_seconds=5.0)
+    assert exc3.value.code == "LLM_PROVIDER_UNAVAILABLE"
+
+    # 403 non-JSON body with CF-Ray is Cloudflare bot protection.
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_a, **_k: (_ for _ in ()).throw(make_err(403, b"<html>blocked</html>", cf_headers)),
+    )
+    with pytest.raises(ProviderError) as exc4:
+        provider.complete(system="s", messages=[], max_output_tokens=10, timeout_seconds=5.0)
+    assert exc4.value.code == "LLM_PROVIDER_UNAVAILABLE"
+
+
+def test_complete_with_tools_maps_model_does_not_support_tools(monkeypatch):
+    def fake_urlopen(_req, timeout=0):
+        raise urllib.error.HTTPError(
+            "https://x",
+            400,
+            "Bad Request",
+            Message(),
+            io.BytesIO(b'{"error":{"message":"This model does not support tools"}}'),
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    provider = OpenAICompatibleProvider("deepseek", "deepseek-reasoner", "sk", "https://x")
+    with pytest.raises(ProviderError) as exc:
+        provider.complete_with_tools(
+            system="s",
+            messages=[{"role": "user", "content": "q"}],
+            tools=[SEARCH_TOOL],
+            max_output_tokens=10,
+            timeout_seconds=5.0,
+        )
+    assert exc.value.code == "LLM_TOOLS_UNSUPPORTED"
+
+
 def test_provider_reports_gateway_refusal_detail(monkeypatch):
     def fake_urlopen(request, timeout=0):
         raise urllib.error.HTTPError(

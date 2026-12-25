@@ -361,3 +361,57 @@ def test_deep_answer_uses_grep_tool(monkeypatch, tmp_path):
     value = service.call("answer", {"query": "점검", "conversation": [], "deep": True})
     assert value["answer"] == "점검이 필요합니다. [S1]"
     assert any("점검 필요" in s["content"] for s in value["evidence"])
+
+
+def test_grep_vault_matches_root_md_and_rejects_redos(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "README.md").write_text("루트 노트 내용\n", encoding="utf-8")
+    secret_dir = vault / ".obsidian"
+    secret_dir.mkdir()
+    (secret_dir / "secret.md").write_text("루트 숨김\n", encoding="utf-8")
+
+    matches = grep_vault(
+        vault,
+        "루트",
+        "**/*.md",
+        include_globs=["**/*.md"],
+        exclude_globs=[".obsidian/**"],
+    )
+    assert [m["file_path"] for m in matches] == ["README.md"]
+
+    # Non-capturing groups with `?` must be allowed (no false positives).
+    (vault / "dates.md").write_text("2026-12 foo\n", encoding="utf-8")
+    assert grep_vault(
+        vault,
+        r"(?:foo|bar)?",
+        "**/*.md",
+        include_globs=["**/*.md"],
+        exclude_globs=[".obsidian/**"],
+    )
+    assert grep_vault(
+        vault,
+        r"2026(?:-\d{2})?",
+        "**/*.md",
+        include_globs=["**/*.md"],
+        exclude_globs=[".obsidian/**"],
+    )
+
+    for evil in (
+        "(a+)+b",
+        "((a+))+",
+        r"(?P<a>)(?P=a)(a+)+>",
+        r"(?#[)(a+)+]",
+        r"(?x)(a+) +$",
+        "(?x)#[\n(a+)+]",
+        r"(?>(a+)+!)",
+        r"((?>a+)+)",
+    ):
+        with pytest.raises(ValueError, match="too complex"):
+            grep_vault(
+                vault,
+                evil,
+                "**/*.md",
+                include_globs=["**/*.md"],
+                exclude_globs=[],
+            )

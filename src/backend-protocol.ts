@@ -75,6 +75,8 @@ export function classifyStage(
   };
 }
 
+const MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
+
 export function requestBackend<T>(
   runtime: RuntimeInfo,
   method: string,
@@ -89,7 +91,8 @@ export function requestBackend<T>(
     const port = runtime.port;
     const pid = runtime.pid;
     const socket = getNodeNet().createConnection({ host, port });
-    let buffer = "";
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
     let settled = false;
     const logSafe = (event: string, data: Record<string, unknown>) => {
       try {
@@ -175,15 +178,29 @@ export function requestBackend<T>(
         finishError(err instanceof Error ? err : new Error(String(err)));
       }
     });
-    socket.on("data", (chunk) => {
+    socket.on("data", (chunk: Buffer) => {
       stage = "read";
-      buffer += chunk.toString("utf8");
-      const newline = buffer.indexOf("\n");
-      if (newline < 0) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const newline = buf.indexOf(0x0a);
+      if (newline < 0) {
+        totalBytes += buf.length;
+        if (totalBytes > MAX_MESSAGE_BYTES) {
+          finishError(new Error("Backend response exceeded size limit"));
+          return;
+        }
+        chunks.push(buf);
+        return;
+      }
+      const head = buf.subarray(0, newline);
+      totalBytes += head.length;
+      if (totalBytes > MAX_MESSAGE_BYTES) {
+        finishError(new Error("Backend response exceeded size limit"));
+        return;
+      }
+      chunks.push(head);
       try {
-        const response = JSON.parse(
-          buffer.slice(0, newline),
-        ) as BackendResponse<T>;
+        const line = Buffer.concat(chunks, totalBytes).toString("utf8");
+        const response = JSON.parse(line) as BackendResponse<T>;
         if (response.request_id !== requestId)
           throw new Error("Mismatched backend request ID");
         settled = true;

@@ -205,6 +205,9 @@ function getNodeChildProcess() {
 function getNodeNet() {
   return lazyRequire("net");
 }
+function getNodeStringDecoder() {
+  return lazyRequire("string_decoder");
+}
 
 // src/backend-interface.ts
 var BackendCallError = class extends Error {
@@ -344,7 +347,7 @@ var import_obsidian = require("obsidian");
 // src/constants.ts
 var PROTOCOL_VERSION = 1;
 var VIEW_TYPE_VAULT_AI_SEARCH = "vault-ai-search";
-var BACKEND_VERSION = "0.1.73";
+var BACKEND_VERSION = "0.1.74";
 var GITHUB_REPO = "kalkin7/obsidian-vault-search";
 var MAX_PROJECT_RULES_CHARS2 = 32e3;
 var MAX_MCP_SERVERS = 20;
@@ -457,6 +460,11 @@ var LLM_PROVIDER_DEFAULTS = {
     model: "deepseek-v4.1-flash",
     env: "OPENCODE_GO_API_KEY"
   },
+  "command-code": {
+    name: "Command Code",
+    model: "deepseek/deepseek-v4.1-flash",
+    env: "COMMAND_CODE_API_KEY"
+  },
   deepseek: {
     name: "DeepSeek",
     model: "deepseek-v4-flash",
@@ -466,6 +474,7 @@ var LLM_PROVIDER_DEFAULTS = {
 var LLM_SECRET_IDS = {
   openai: "vault-search-openai-api-key",
   "opencode-go": "vault-search-opencode-go-api-key",
+  "command-code": "vault-search-command-code-api-key",
   deepseek: "vault-search-deepseek-api-key"
 };
 var LLM_MODEL_ENDPOINTS = {
@@ -473,25 +482,29 @@ var LLM_MODEL_ENDPOINTS = {
   // The Go gateway moved from /zen/go to /inference/go (the old path still
   // resolves, but the documented base URL is the former).
   "opencode-go": "https://opencode.ai/inference/go/v1/models",
+  "command-code": "https://api.commandcode.ai/provider/v1/models",
   deepseek: "https://api.deepseek.com/models"
 };
 var LLM_CHAT_ENDPOINTS = {
   openai: "https://api.openai.com/v1/responses",
   "opencode-go": "https://opencode.ai/inference/go/openai/v1/chat/completions",
+  "command-code": "https://api.commandcode.ai/provider/v1/chat/completions",
   deepseek: "https://api.deepseek.com/chat/completions"
 };
-var LLM_CLIENT_USER_AGENT = "obsidian-vault-search (Obsidian plugin)";
+var LLM_CLIENT_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 obsidian-vault-search";
 var RETIRED_MODEL_ALIASES = {
   "deepseek-v4-flash": "deepseek-v4.1-flash"
 };
-function migrateModelId(model) {
+function migrateModelId(model, provider) {
   const trimmed = model.trim();
+  if (provider && provider !== "opencode-go") return trimmed;
   return RETIRED_MODEL_ALIASES[trimmed] || trimmed;
 }
 var REASONING_EFFORT_LEVELS = {
   "gpt-5.6-luna": ["none", "low", "medium", "high", "xhigh", "max"],
   "gpt-5.6-terra": ["none", "low", "medium", "high", "xhigh", "max"],
   "deepseek-v4.1-flash": ["none", "low", "high", "max"],
+  "deepseek-v4.1-flash-fast": ["none", "low", "high", "max"],
   "deepseek-v4-flash": ["none", "low", "high", "max"],
   "deepseek-v4-pro": ["none", "low", "high", "max"],
   "glm-5": ["none", "low", "high", "max"],
@@ -507,6 +520,7 @@ var REASONING_EFFORT_LEVELS = {
 var PROVIDER_REASONING_DEFAULTS = {
   openai: ["none", "low", "medium", "high", "xhigh", "max"],
   "opencode-go": ["none", "low", "medium", "high", "max"],
+  "command-code": ["none", "low", "medium", "high", "max"],
   deepseek: ["none", "low", "high", "max"]
 };
 var DEFAULT_REASONING_LEVELS = [
@@ -517,7 +531,7 @@ var DEFAULT_REASONING_LEVELS = [
   "max"
 ];
 function reasoningEffortLevels(provider, model) {
-  const levels = REASONING_EFFORT_LEVELS[model];
+  const levels = REASONING_EFFORT_LEVELS[model] || (model.includes("/") ? REASONING_EFFORT_LEVELS[model.slice(model.lastIndexOf("/") + 1)] : void 0);
   if (levels) return [...levels];
   const providerDefault = PROVIDER_REASONING_DEFAULTS[provider];
   return providerDefault ? [...providerDefault] : [...DEFAULT_REASONING_LEVELS];
@@ -533,6 +547,28 @@ var MobileProviderError = class extends Error {
 };
 var RETRYABLE_STATUS = /* @__PURE__ */ new Set([408, 429, 500, 502, 503, 504]);
 var VALID_EFFORTS = /* @__PURE__ */ new Set(["none", "low", "medium", "high", "xhigh", "max"]);
+var NON_TOOL_REJECTION_TOKENS = [
+  "session",
+  "model",
+  "context",
+  "token",
+  "reasoning",
+  "region",
+  "quota",
+  "credit",
+  "limit",
+  "invalid_api_key",
+  "authentication",
+  "permission",
+  "rate"
+];
+function isNonToolRejection(message) {
+  const lowered = (message || "").toLowerCase();
+  if (lowered.includes("tool") || lowered.includes("function")) {
+    return false;
+  }
+  return NON_TOOL_REJECTION_TOKENS.some((token) => lowered.includes(token));
+}
 function normalizeEffort(value) {
   const effort = (value || "").trim().toLowerCase();
   return VALID_EFFORTS.has(effort) ? effort : "";
@@ -610,7 +646,7 @@ var MobileLLMClient = class {
     this.apiKey = options.apiKey.trim();
     this.reasoningEffort = options.reasoningEffort || "";
     this.timeoutMs = Math.max(5, Math.min(120, options.timeoutSeconds ?? 60)) * 1e3;
-    this.sessionId = options.sessionId || (options.provider === "opencode-go" ? `vault-search-${createUuid()}` : "");
+    this.sessionId = options.sessionId || (options.provider === "opencode-go" || options.provider === "command-code" ? `vault-search-${createUuid()}` : "");
     this.isCancelled = options.isCancelled || (() => false);
   }
   async postJson(payload) {
@@ -626,7 +662,11 @@ var MobileLLMClient = class {
       "User-Agent": LLM_CLIENT_USER_AGENT
     };
     if (this.sessionId) {
-      headers["x-opencode-session"] = this.sessionId;
+      if (this.provider === "command-code") {
+        headers["CommandCode-Session-Id"] = this.sessionId;
+      } else {
+        headers["x-opencode-session"] = this.sessionId;
+      }
     }
     const body = JSON.stringify(payload);
     const deadline = Date.now() + this.timeoutMs;
@@ -953,7 +993,7 @@ var MobileLLMClient = class {
     try {
       value = await this.postJson(payload);
     } catch (error) {
-      if (error instanceof MobileProviderError && (error.httpCode === 400 || error.httpCode === 422)) {
+      if (error instanceof MobileProviderError && (error.httpCode === 400 || error.httpCode === 422) && !isNonToolRejection(error.message)) {
         throw new MobileProviderError(
           "LLM_TOOLS_UNSUPPORTED",
           `Provider rejected native tool calling (HTTP ${error.httpCode})`,
@@ -3435,8 +3475,7 @@ var SKILL_TARGETS = [
   [".opencode", "skills", "vault-search", "SKILL.md"]
 ];
 var CONFLICT_RE = /(?:vault\s*[-_]?search|obsidian-vault-search|Vault Search|hybrid\s*search)/i;
-var AGENTS_BLOCK = [
-  AGENTS_MARKER_START,
+var AGENTS_RULE_LINES = [
   "## Vault Search",
   "",
   "This vault runs the **Vault Search Service** (hybrid lexical + semantic search).",
@@ -3452,7 +3491,12 @@ var AGENTS_BLOCK = [
   "- If the exact target file is already known, read it directly instead of searching.",
   "- The plugin manages the index and service lifecycle; do not start a separate search daemon.",
   "- If `INDEX_REBUILD_REQUIRED` is returned, follow the reported recovery path (`rebuild-vectors` or `rebuild-all`).",
-  "- Use `rg`/grep only to verify an exact known string or to debug search coverage \u2014 not as the normal search path.",
+  "- Use `rg`/grep only to verify an exact known string or to debug search coverage \u2014 not as the normal search path."
+];
+var AGENTS_RULE_MARKDOWN = AGENTS_RULE_LINES.join("\n");
+var AGENTS_BLOCK = [
+  AGENTS_MARKER_START,
+  ...AGENTS_RULE_LINES,
   AGENTS_MARKER_END
 ].join("\n");
 var SEARCH_PS1 = `# Vault Search Service \u2014 agent wrapper.
@@ -3475,15 +3519,23 @@ $DataDir = Join-Path $env:LOCALAPPDATA ("ObsidianVaultSearch\\vaults\\" + $Hash.
 $MachinePath = Join-Path $DataDir "machine.json"
 if (-not (Test-Path $MachinePath)) { throw "Vault Search backend is not installed for this PC." }
 $Machine = Get-Content -Raw -Encoding UTF8 $MachinePath | ConvertFrom-Json
-$Python = $Machine.pythonExecutable
+$Python = [string]$Machine.pythonExecutable
+if ([string]::IsNullOrWhiteSpace($Python) -or $Python -eq "python") {
+    $Candidate = $null
+    if ($Machine.runtimes) {
+        if ($Machine.runtimes.cuda -and (Test-Path $Machine.runtimes.cuda)) { $Candidate = $Machine.runtimes.cuda }
+        elseif ($Machine.runtimes.cpu -and (Test-Path $Machine.runtimes.cpu)) { $Candidate = $Machine.runtimes.cpu }
+    }
+    if ($Candidate) { $Python = [string]$Candidate }
+    else { $Python = "python" }
+}
 if (-not (Test-Path $Python)) {
     # The configured value may be a bare command (e.g. "python"); resolve it.
     $Resolved = Get-Command $Python -ErrorAction SilentlyContinue
     if ($Resolved -and $Resolved.Source) { $Python = $Resolved.Source }
     else { throw "Configured Python does not exist: $Python" }
 }
-$Backend = Join-Path $Vault ".obsidian\\plugins\\obsidian-vault-search\\backend"
-if (-not (Test-Path $Python)) { throw "Configured Python does not exist: $Python" }
+$Backend = Join-Path $PSScriptRoot "backend"
 if (-not (Test-Path $Backend)) { throw "Vault Search plugin backend is not installed." }
 $env:PYTHONUTF8 = "1"
 $env:PYTHONPATH = $Backend
@@ -3494,7 +3546,7 @@ if ($Status) {
     if (-not $Query) { throw "Query is required unless -Status is used." }
     $Arguments += @("search", "--top", [string]$Top)
     if ($Json) { $Arguments += "--json" }
-    $Arguments += $Query
+    $Arguments += @("--", $Query)
 }
 & $Python @Arguments
 exit $LASTEXITCODE
@@ -3551,6 +3603,9 @@ Use \`-Top 40\` as the default candidate size and read the source files of key r
 
 Do not treat grep snippets alone as fact.
 `;
+function buildAgentsRuleMarkdown() {
+  return AGENTS_RULE_MARKDOWN;
+}
 function updateAgentsFile(existing, block = AGENTS_BLOCK) {
   const body = `${block}
 `;
@@ -3615,22 +3670,38 @@ async function installSkill(skillPath) {
 async function installSkills(vaultPath) {
   const path = getNodePath();
   let anyWritten = false;
-  let anySkipped = false;
-  let anyTargets = 0;
+  let skippedCount = 0;
   for (const rel of SKILL_TARGETS) {
     const result = await installSkill(path.join(vaultPath, ...rel));
-    anyTargets += 1;
     if (result === "written") anyWritten = true;
-    if (result === "skipped") anySkipped = true;
+    if (result === "skipped") skippedCount += 1;
   }
   if (anyWritten) return "written";
-  return anySkipped && anyTargets === SKILL_TARGETS.length ? "skipped" : "unchanged";
+  return skippedCount === SKILL_TARGETS.length ? "skipped" : "unchanged";
 }
 function agentIntegrationNotice(result) {
   const agents = result.agentsFile === "created" ? "AGENTS.md \uC0DD\uC131" : result.agentsFile === "updated" ? "AGENTS.md \uAC31\uC2E0" : result.agentsFile === "conflict" ? "AGENTS.md\uC5D0 \uAE30\uC874 \uAC80\uC0C9 \uC9C0\uC2DC\uAC00 \uC788\uC5B4 \uAC74\uB108\uB700" : "AGENTS.md \uB3D9\uC77C";
   const claude = result.claudeFile === "created" ? "CLAUDE.md \uC0DD\uC131" : result.claudeFile === "updated" ? "CLAUDE.md \uAC31\uC2E0" : result.claudeFile === "conflict" ? "CLAUDE.md\uC5D0 \uAE30\uC874 \uAC80\uC0C9 \uC9C0\uC2DC\uAC00 \uC788\uC5B4 \uAC74\uB108\uB700" : "CLAUDE.md \uB3D9\uC77C";
   const skill = result.skill === "written" ? "\uC2A4\uD0AC \uC124\uCE58" : result.skill === "skipped" ? "\uAE30\uC874 \uC2A4\uD0AC \uC720\uC9C0(\uAC74\uB108\uB700)" : "\uC2A4\uD0AC \uB3D9\uC77C";
   return `\uC5D0\uC774\uC804\uD2B8 \uD1B5\uD569: ${agents} / ${claude} / \uB798\uD37C ${result.wrapper === "written" ? "\uC124\uCE58" : "\uB3D9\uC77C"} / ${skill} (Claude/Codex/Antigravity/OpenCode)`;
+}
+function wrapperInstallNotice(result) {
+  const status = result.wrapper === "written" ? "\uC124\uCE58/\uAC31\uC2E0 \uC644\uB8CC" : "\uC774\uBBF8 \uCD5C\uC2E0\uC785\uB2C8\uB2E4";
+  return `\uAC80\uC0C9 \uB798\uD37C(${result.wrapperPath}): ${status} (\uADDC\uCE59 \uD30C\uC77C\uC740 \uBCC0\uACBD\uD558\uC9C0 \uC54A\uC74C)`;
+}
+function relativeWrapperPath(pluginDir) {
+  const path = getNodePath();
+  const vaultRoot = path.resolve(pluginDir, "..", "..", "..");
+  return path.relative(vaultRoot, path.join(pluginDir, WRAPPER_REL));
+}
+async function installSearchWrapper(pluginDir) {
+  const path = getNodePath();
+  const wrapperPath = path.join(pluginDir, WRAPPER_REL);
+  const wrapperChanged = await writeIfChanged(wrapperPath, SEARCH_PS1);
+  return {
+    wrapper: wrapperChanged ? "written" : "unchanged",
+    wrapperPath: relativeWrapperPath(pluginDir)
+  };
 }
 async function installAgentIntegration(vaultPath, pluginDir) {
   const { writeFile } = getNodeFsPromises();
@@ -3654,12 +3725,7 @@ async function installAgentIntegration(vaultPath, pluginDir) {
     claudeFile: fileStatus[CLAUDE_FILE] ?? "unchanged",
     wrapper,
     skill,
-    wrapperPath: path.join(
-      ".obsidian",
-      "plugins",
-      path.basename(pluginDir),
-      WRAPPER_REL
-    )
+    wrapperPath: relativeWrapperPath(pluginDir)
   };
 }
 async function agentIntegrationStatus(vaultPath, pluginDir) {
@@ -3825,6 +3891,7 @@ function classifyStage(error, stage, method) {
     message: "\uB85C\uCEEC \uBC31\uC5D4\uB4DC\uC5D0 \uC5F0\uACB0\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4."
   };
 }
+var MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
 function requestBackend(runtime, method, params = {}, timeoutMs = 3e3) {
   return new Promise((resolve, reject) => {
     const requestId = createUuid();
@@ -3834,7 +3901,8 @@ function requestBackend(runtime, method, params = {}, timeoutMs = 3e3) {
     const port = runtime.port;
     const pid = runtime.pid;
     const socket = getNodeNet().createConnection({ host, port });
-    let buffer = "";
+    const chunks = [];
+    let totalBytes = 0;
     let settled = false;
     const logSafe = (event, data) => {
       try {
@@ -3916,13 +3984,27 @@ function requestBackend(runtime, method, params = {}, timeoutMs = 3e3) {
     });
     socket.on("data", (chunk) => {
       stage = "read";
-      buffer += chunk.toString("utf8");
-      const newline = buffer.indexOf("\n");
-      if (newline < 0) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const newline = buf.indexOf(10);
+      if (newline < 0) {
+        totalBytes += buf.length;
+        if (totalBytes > MAX_MESSAGE_BYTES) {
+          finishError(new Error("Backend response exceeded size limit"));
+          return;
+        }
+        chunks.push(buf);
+        return;
+      }
+      const head = buf.subarray(0, newline);
+      totalBytes += head.length;
+      if (totalBytes > MAX_MESSAGE_BYTES) {
+        finishError(new Error("Backend response exceeded size limit"));
+        return;
+      }
+      chunks.push(head);
       try {
-        const response = JSON.parse(
-          buffer.slice(0, newline)
-        );
+        const line = Buffer.concat(chunks, totalBytes).toString("utf8");
+        const response = JSON.parse(line);
         if (response.request_id !== requestId)
           throw new Error("Mismatched backend request ID");
         settled = true;
@@ -3941,8 +4023,15 @@ function requestBackend(runtime, method, params = {}, timeoutMs = 3e3) {
 
 // src/runtime-paths.ts
 function canonicalVaultPath(vaultPath) {
+  const fs = getNodeFs();
   const path = getNodePath();
-  const normalized = path.resolve(vaultPath).replace(/\\/g, "/");
+  let resolved;
+  try {
+    resolved = fs.realpathSync(vaultPath);
+  } catch {
+    resolved = path.resolve(vaultPath);
+  }
+  const normalized = resolved.replace(/\\/g, "/");
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 function vaultId(vaultPath) {
@@ -4038,10 +4127,29 @@ function readErrorBody(response) {
 }
 function errorDetail(response) {
   const data = readErrorBody(response);
-  const root = data || {};
-  const error = root.error ?? root;
-  const parts = [error?.type, error?.message, root.message].filter((part) => typeof part === "string" && !!part.trim()).map((part) => part.trim());
-  return parts.join(": ") || `HTTP ${response.status}`;
+  if (data && typeof data === "object") {
+    const root = data;
+    const parts = [];
+    const pushUnique = (value) => {
+      if (typeof value !== "string") return;
+      const trimmed = value.trim();
+      if (trimmed && !parts.includes(trimmed)) parts.push(trimmed);
+    };
+    if (typeof root.error === "string") {
+      pushUnique(root.error);
+    } else if (root.error && typeof root.error === "object") {
+      const error = root.error;
+      pushUnique(error.code);
+      pushUnique(error.type);
+      pushUnique(error.message);
+    }
+    pushUnique(root.message);
+    if (parts.length) return parts.join(": ").slice(0, 300);
+  }
+  if (typeof response.text === "string" && response.text.trim()) {
+    return response.text.trim().slice(0, 300);
+  }
+  return `HTTP ${response.status}`;
 }
 async function validateProviderApiKey(provider, apiKey) {
   const defaults = LLM_PROVIDER_DEFAULTS[provider];
@@ -4051,6 +4159,8 @@ async function validateProviderApiKey(provider, apiKey) {
   };
   if (provider === "opencode-go") {
     headers["x-opencode-session"] = createSessionId();
+  } else if (provider === "command-code") {
+    headers["CommandCode-Session-Id"] = createSessionId();
   }
   const body = provider === "openai" ? JSON.stringify({
     model: defaults.model,
@@ -4073,7 +4183,22 @@ async function validateProviderApiKey(provider, apiKey) {
     const detail = errorDetail(response);
     if (response.status === 401 || response.status === 403) {
       const lowered = detail.toLowerCase();
-      const notCredential = lowered.includes("session") || lowered.includes("1010") || lowered.includes("cloudflare");
+      if (response.status === 401) {
+        return lowered.includes("session") ? { status: "rejected", detail } : { status: "invalid", detail };
+      }
+      const respHeaders = response.headers || {};
+      const headerEntries = Object.entries(respHeaders).map(([k, v]) => [
+        k.toLowerCase(),
+        String(v || "").toLowerCase()
+      ]);
+      const hasCfMitigated = headerEntries.some(
+        ([k, v]) => k === "cf-mitigated" && Boolean(v.trim())
+      );
+      const isCloudflareHeader = headerEntries.some(
+        ([k, v]) => k === "cf-ray" || k === "server" && v.includes("cloudflare")
+      );
+      const isStructuredOriginError = readErrorBody(response) !== null;
+      const notCredential = hasCfMitigated || lowered.includes("session") || lowered.includes("1010") || lowered.includes("cloudflare") || lowered.includes("cf-") || isCloudflareHeader && !isStructuredOriginError;
       return notCredential ? { status: "rejected", detail } : { status: "invalid", detail };
     }
     if (response.status >= 200 && response.status < 400) {
@@ -4138,6 +4263,7 @@ async function validateGeminiApiKey(apiKey, model = GEMINI_EMBEDDING_DEFAULT_MOD
 var PROVIDER_ENV_VARS = [
   "OPENAI_API_KEY",
   "OPENCODE_GO_API_KEY",
+  "COMMAND_CODE_API_KEY",
   "DEEPSEEK_API_KEY",
   "GEMINI_API_KEY"
 ];
@@ -4158,6 +4284,7 @@ var BackendManager = class {
   stopping = false;
   runtimeInstall = null;
   runtimeInstaller = null;
+  mcpSdkInstaller = null;
   machineWrite = Promise.resolve();
   startPromise = null;
   backendProvision = null;
@@ -4398,7 +4525,11 @@ var BackendManager = class {
           "--force-reinstall",
           MCP_SDK_SPEC
         ],
-        3e5
+        3e5,
+        void 0,
+        (proc) => {
+          this.mcpSdkInstaller = proc;
+        }
       );
       await this.execFileText(
         python,
@@ -4409,12 +4540,14 @@ var BackendManager = class {
       console.warn(
         `[vault-search] MCP SDK auto-install failed (MCP_SDK_UNAVAILABLE_OR_INCOMPATIBLE): ${error instanceof Error ? error.message : String(error)}`
       );
+    } finally {
+      this.mcpSdkInstaller = null;
     }
   }
-  execFileText(executable, args, timeout, extraEnv) {
+  execFileText(executable, args, timeout, extraEnv, onSpawn) {
     const { execFile } = getNodeChildProcess();
     return new Promise((resolve, reject) => {
-      execFile(
+      const proc = execFile(
         executable,
         args,
         {
@@ -4425,6 +4558,7 @@ var BackendManager = class {
         },
         (error, stdout) => error ? reject(error) : resolve(stdout)
       );
+      if (onSpawn) onSpawn(proc);
     });
   }
   async readBackendVersion() {
@@ -4534,7 +4668,7 @@ var BackendManager = class {
         const rel = norm.slice("backend/".length);
         const dest = path.resolve(tempBackend, rel);
         const inside = path.relative(tempBackend, dest);
-        if (path.isAbsolute(rel) || inside === "" || inside.startsWith("..")) {
+        if (path.isAbsolute(rel) || path.isAbsolute(inside) || /^[A-Za-z]:/.test(rel) || rel.includes(":") || inside === "" || inside === ".." || inside.startsWith(".." + path.sep)) {
           throw new Error(
             `\uC548\uC804\uD558\uC9C0 \uC54A\uC740 zip \uD56D\uBAA9\uC774 \uAC10\uC9C0\uB418\uC5B4 \uC911\uB2E8\uD569\uB2C8\uB2E4: ${entryName}`
           );
@@ -4609,7 +4743,7 @@ var BackendManager = class {
       throw new Error(`Python backend is missing: ${this.backendRoot}`);
     }
     try {
-      await this.writeServiceConfig(lazyOverride);
+      await this.persistServiceConfig(lazyOverride);
     } catch {
       this.setStatus({
         state: "error",
@@ -4621,8 +4755,10 @@ var BackendManager = class {
     const settings = this.getSettings();
     const explicit = settings.pythonExecutable?.trim();
     const python = explicit && explicit !== "python" ? explicit : await this.resolveDefaultPython() ?? "python";
+    if (generation !== this.startGeneration || this.stopping) return;
     if (settings.mcpEnabled) {
       await this.ensureMcpSdk(python);
+      if (generation !== this.startGeneration || this.stopping) return;
     }
     const args = [
       "-X",
@@ -4660,9 +4796,11 @@ var BackendManager = class {
     const log = createWriteStream(path.join(this.dataDir, "backend.log"), {
       flags: "a"
     });
+    const { StringDecoder } = getNodeStringDecoder();
+    const stdoutDecoder = new StringDecoder("utf8");
     let stdoutBuffer = "";
     child.stdout.on("data", (chunk) => {
-      const text = chunk.toString("utf8");
+      const text = stdoutDecoder.write(chunk);
       stdoutBuffer += text;
       let newline = stdoutBuffer.indexOf("\n");
       while (newline >= 0) {
@@ -4740,6 +4878,30 @@ var BackendManager = class {
       });
     }
   }
+  async terminateProcessTree(proc, extraPid) {
+    if (process.platform === "win32") {
+      const pids = /* @__PURE__ */ new Set();
+      if (proc.pid) pids.add(proc.pid);
+      if (extraPid && extraPid > 0) pids.add(extraPid);
+      const { execFile } = getNodeChildProcess();
+      for (const pid of pids) {
+        await new Promise((resolve) => {
+          execFile(
+            "taskkill.exe",
+            ["/PID", String(pid), "/T", "/F"],
+            { windowsHide: true, timeout: 5e3 },
+            () => resolve()
+          );
+        });
+      }
+    }
+    if (proc.exitCode === null) {
+      try {
+        proc.kill();
+      } catch {
+      }
+    }
+  }
   async stop(preserveAttached = false) {
     const { execFile } = getNodeChildProcess();
     const { rm } = getNodeFsPromises();
@@ -4747,17 +4909,13 @@ var BackendManager = class {
     ++this.startGeneration;
     const installer = this.runtimeInstaller;
     if (installer && installer.exitCode === null) {
-      installer.kill();
-      if (process.platform === "win32" && installer.pid) {
-        await new Promise((resolve) => {
-          execFile(
-            "taskkill.exe",
-            ["/PID", String(installer.pid), "/T", "/F"],
-            () => resolve()
-          );
-        });
-      }
+      await this.terminateProcessTree(installer);
       this.runtimeInstaller = null;
+    }
+    const mcpInstaller = this.mcpSdkInstaller;
+    if (mcpInstaller && mcpInstaller.exitCode === null) {
+      await this.terminateProcessTree(mcpInstaller);
+      this.mcpSdkInstaller = null;
     }
     const starting = this.startPromise;
     if (starting) await starting.catch(() => void 0);
@@ -4791,16 +4949,7 @@ var BackendManager = class {
     if (child && child.exitCode === null) {
       const exited = await this.waitForExit(child, 5e3);
       if (!exited) {
-        child.kill();
-        if (process.platform === "win32" && child.pid) {
-          await new Promise((resolve) => {
-            execFile(
-              "taskkill.exe",
-              ["/PID", String(child.pid), "/T", "/F"],
-              () => resolve()
-            );
-          });
-        }
+        await this.terminateProcessTree(child, runtime?.pid);
       }
     }
     try {
@@ -4818,6 +4967,18 @@ var BackendManager = class {
     await this.stop();
     await this.start(false);
     await this.waitUntilReady();
+  }
+  /** Push LLM provider API keys to the sidecar over authenticated loopback
+   *  IPC (required when attaching to a standalone CLI daemon spawned without
+   *  Obsidian secretStorage). Values are never logged or written to disk. */
+  async sendLlmSecrets() {
+    if (!this.runtime) return;
+    const providerEnv = this.getEnvironment();
+    const keys = {};
+    for (const name of PROVIDER_ENV_VARS) {
+      keys[name] = providerEnv[name] ?? "";
+    }
+    await this.call("set_llm_secrets", { keys }, 1e4);
   }
   /** Push MCP env values to the sidecar over the authenticated protocol.
    *  Values never touch disk, logs, or the spawn environment. The payload is
@@ -4905,8 +5066,10 @@ var BackendManager = class {
   /** Rewrite service-config.json from the current settings so a sidecar
    *  restart keeps hot (in-memory) model/effort changes instead of reloading
    *  a stale file. Called on every settings save. */
-  persistServiceConfig() {
-    const write = this.configWriteChain.then(() => this.writeServiceConfig());
+  persistServiceConfig(lazyOverride) {
+    const write = this.configWriteChain.then(
+      () => this.writeServiceConfig(lazyOverride)
+    );
     this.configWriteChain = write.catch(() => void 0);
     return write;
   }
@@ -4971,18 +5134,37 @@ var BackendManager = class {
     }
     if (!event.event || !event.data) return;
     if (event.event === "listening") {
-      this.runtime = event.data;
-      this.setStatus({
-        state: String(event.data.state || "loading_model") === "idle" ? "idle" : "loading_model",
-        pid: Number(event.data.pid),
-        port: Number(event.data.port),
-        model_id: String(event.data.model_id || "")
-      });
-      void this.readRuntime().then((runtime) => {
-        if (runtime) this.runtime = runtime;
+      const spawnedChild = this.child;
+      const eventState = String(event.data.state || "loading_model") === "idle" ? "idle" : "loading_model";
+      const eventPid = Number(event.data.pid);
+      const eventPort = Number(event.data.port);
+      const eventModelId = String(event.data.model_id || "");
+      void (async () => {
+        let runtime = null;
+        for (let attempt = 0; attempt < 10; attempt++) {
+          if (this.stopping || this.child !== spawnedChild) return;
+          runtime = await this.readRuntime();
+          if (runtime && runtime.token && runtime.token !== "<redacted>" && runtime.pid === eventPid) {
+            break;
+          }
+          runtime = null;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        if (this.stopping || this.child !== spawnedChild || !runtime) return;
+        this.runtime = runtime;
+        const patch = {
+          pid: eventPid,
+          port: eventPort,
+          model_id: eventModelId
+        };
+        if (this.statusValue.state === "starting") {
+          patch.state = eventState;
+        }
+        this.setStatus(patch);
         this.startHeartbeat();
+        void this.sendLlmSecrets().catch(() => void 0);
         void this.sendMcpSecrets().catch(() => void 0);
-      });
+      })();
       return;
     }
     if (event.event === "idle") {
@@ -5102,6 +5284,7 @@ var BackendManager = class {
     this.ownership = "attached";
     this.setStatus({ ...statusData, pid: runtime.pid, port: runtime.port });
     this.startHeartbeat();
+    await this.sendLlmSecrets().catch(() => void 0);
     void this.sendMcpSecrets().catch(() => void 0);
     return true;
   }
@@ -6973,6 +7156,12 @@ function normalizeProviderModels(provider, data) {
     const value = item;
     const id = typeof value.id === "string" ? value.id.trim() : "";
     if (!id || !isSelectableAnswerModel(provider, id)) return null;
+    if (provider === "command-code" && Array.isArray(value.supported_endpoints) && value.supported_endpoints.length > 0) {
+      const supportsChatCompletions = value.supported_endpoints.some(
+        (endpoint) => typeof endpoint === "string" && endpoint.trim().toLowerCase().endsWith("/chat/completions")
+      );
+      if (!supportsChatCompletions) return null;
+    }
     return {
       id,
       created: typeof value.created === "number" ? value.created : 0
@@ -7253,34 +7442,52 @@ function renderSkillSettings(containerEl, owner, draft) {
   );
 }
 function renderRoots(container, owner, draft) {
+  const suggestionIds = new Set(PROJECT_ROOT_SUGGESTIONS.map((s) => s.id));
   for (const suggestion of PROJECT_ROOT_SUGGESTIONS) {
-    const present = (draft.skillRoots || []).some(
-      (root) => root.path === suggestion.path && root.enabled
+    const existing = (draft.skillRoots || []).find(
+      (root) => root.id === suggestion.id || root.path === suggestion.path
     );
-    new import_obsidian10.Setting(container).setName(suggestion.label).setDesc(present ? "\uC0AC\uC6A9 \uC911" : "\uBC1C\uACAC\uB41C \uD504\uB85C\uC81D\uD2B8 \uC2A4\uD0AC \uB8E8\uD2B8").addButton(
-      (button) => button.setButtonText(present ? "\uC0AC\uC6A9 \uC911" : "\uD504\uB85C\uC81D\uD2B8 \uC2A4\uD0AC \uC0AC\uC6A9").setDisabled(present).onClick(() => {
-        draft.skillRoots = [
-          ...draft.skillRoots || [],
-          {
-            id: suggestion.id,
-            path: suggestion.path,
-            enabled: true
-          }
-        ];
-        owner.settingTab?.display();
-      })
+    const setting = new import_obsidian10.Setting(container).setName(suggestion.label).setDesc(
+      existing ? existing.enabled ? "\uC0AC\uC6A9 \uC911" : "\uBE44\uD65C\uC131" : "\uBC1C\uACAC\uB41C \uD504\uB85C\uC81D\uD2B8 \uC2A4\uD0AC \uB8E8\uD2B8"
     );
+    if (existing) {
+      setting.addToggle(
+        (toggle) => toggle.setValue(existing.enabled).onChange((value) => {
+          existing.enabled = value;
+          draft.skillRoots = [...draft.skillRoots || []];
+          owner.settingTab?.display();
+        })
+      ).addButton(
+        (button) => button.setButtonText("\uC81C\uAC70").onClick(() => {
+          draft.skillRoots = (draft.skillRoots || []).filter(
+            (entry) => entry.id !== existing.id
+          );
+          owner.settingTab?.display();
+        })
+      );
+    } else {
+      setting.addButton(
+        (button) => button.setButtonText("\uD504\uB85C\uC81D\uD2B8 \uC2A4\uD0AC \uC0AC\uC6A9").onClick(() => {
+          draft.skillRoots = [
+            ...draft.skillRoots || [],
+            {
+              id: suggestion.id,
+              path: suggestion.path,
+              enabled: true
+            }
+          ];
+          owner.settingTab?.display();
+        })
+      );
+    }
   }
   for (const root of draft.skillRoots || []) {
-    if (root.path.startsWith(".claude/skills") && root.id === "project:.claude")
-      continue;
-    if (root.path.startsWith(".agents/skills") && root.id === "project:.agents")
-      continue;
-    if (root.path.startsWith(".opencode/skills") && root.id === "project:.opencode")
-      continue;
+    if (suggestionIds.has(root.id)) continue;
+    if (PROJECT_ROOT_SUGGESTIONS.some((s) => s.path === root.path)) continue;
     new import_obsidian10.Setting(container).setName(root.path).setDesc(root.enabled ? "\uD65C\uC131" : "\uBE44\uD65C\uC131").addToggle(
       (toggle) => toggle.setValue(root.enabled).onChange((value) => {
         root.enabled = value;
+        draft.skillRoots = [...draft.skillRoots || []];
       })
     ).addButton(
       (button) => button.setButtonText("\uC81C\uAC70").onClick(() => {
@@ -7674,6 +7881,12 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
           ""
         );
         this.providerModelSelections[draft.answerProvider] = draft.answerModel;
+        if (draft.answerReasoningEffort !== "auto" && !reasoningEffortLevels(
+          draft.answerProvider,
+          draft.answerModel
+        ).includes(draft.answerReasoningEffort)) {
+          draft.answerReasoningEffort = "auto";
+        }
         this.display();
       });
     });
@@ -8008,13 +8221,33 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
     }
     const agent = this.owner.agentIntegration;
     new import_obsidian11.Setting(parent).setName("\uC5D0\uC774\uC804\uD2B8 \uD1B5\uD569").setDesc(
-      "AI \uC5D0\uC774\uC804\uD2B8(Claude Code, Codex, Gemini CLI \uB4F1)\uAC00 \uC774 \uBCFC\uD2B8\uC5D0\uC11C vault-search\uB97C \uC0AC\uC6A9\uD558\uB3C4\uB85D \uC9C0\uC2DC \uD30C\uC77C\uACFC \uAC80\uC0C9 \uB798\uD37C\uB97C \uC124\uCE58\uD569\uB2C8\uB2E4. \uBCFC\uD2B8 \uB8E8\uD2B8 \uD30C\uC77C\uC740 \uBA85\uC2DC\uC801\uC73C\uB85C \uC124\uCE58\uD560 \uB54C\uB9CC \uC218\uC815\uB418\uBA70, \uAE30\uC874 \uAC80\uC0C9 \uC9C0\uC2DC\uAC00 \uC788\uC73C\uBA74 \uC790\uB3D9\uC73C\uB85C \uAC74\uB108\uB701\uB2C8\uB2E4. " + (agent ? this.agentStatusText(agent) : "\uC0C1\uD0DC \uD655\uC778 \uC911\u2026")
+      "AI \uC5D0\uC774\uC804\uD2B8(Claude Code, Codex, Antigravity, OpenCode \uB4F1)\uAC00 \uC774 \uBCFC\uD2B8\uC5D0\uC11C vault-search\uB97C \uC0AC\uC6A9\uD558\uB3C4\uB85D \uB3D5\uC2B5\uB2C8\uB2E4. \uADDC\uCE59 \uD30C\uC77C\uC744 \uBCC4\uB3C4 \uC2DC\uC2A4\uD15C\uC73C\uB85C \uAD00\uB9AC\uD55C\uB2E4\uBA74 '\uB798\uD37C \uC124\uCE58/\uAC31\uC2E0'\uC73C\uB85C search.ps1\uB9CC \uC124\uCE58\uD558\uACE0, '\uADDC\uCE59 \uBCF5\uC0AC'\uB85C \uADDC\uCE59 \uB0B4\uC6A9\uC744 \uD074\uB9BD\uBCF4\uB4DC\uC5D0 \uBCF5\uC0AC\uD574 \uC9C1\uC811 \uCD94\uAC00\uD558\uC138\uC694. '\uC9C1\uC811 \uC124\uCE58'\uB294 \uBCFC\uD2B8\uC758 AGENTS.md, CLAUDE.md, \uC2A4\uD0AC, \uB798\uD37C\uB97C \uD55C \uBC88\uC5D0 \uC124\uCE58\uD569\uB2C8\uB2E4(\uAE30\uC874 \uAC80\uC0C9 \uC9C0\uC2DC\uAC00 \uC788\uC73C\uBA74 \uC790\uB3D9\uC73C\uB85C \uAC74\uB108\uB700). " + (agent ? this.agentStatusText(agent) : "\uC0C1\uD0DC \uD655\uC778 \uC911\u2026")
     ).addButton(
-      (button) => button.setButtonText("\uC124\uCE58/\uAC31\uC2E0").setCta().onClick(async () => {
+      (button) => button.setButtonText("\uB798\uD37C \uC124\uCE58/\uAC31\uC2E0").setTooltip("\uADDC\uCE59 \uD30C\uC77C\uC740 \uAC74\uB4DC\uB9AC\uC9C0 \uC54A\uACE0 search.ps1\uB9CC \uC124\uCE58/\uAC31\uC2E0\uD569\uB2C8\uB2E4.").setCta().onClick(async () => {
+        try {
+          const result = await this.owner.runSearchWrapperInstall();
+          new import_obsidian11.Notice(wrapperInstallNotice(result), 8e3);
+        } catch (error) {
+          this.showError(error);
+        }
+      })
+    ).addButton(
+      (button) => button.setButtonText("\uADDC\uCE59 \uBCF5\uC0AC").setTooltip(
+        "AGENTS.md/CLAUDE.md\uC5D0 \uC218\uB3D9\uC73C\uB85C \uB123\uC744 \uC218 \uC788\uB3C4\uB85D \uB9C8\uCEE4 \uC5C6\uB294 \uADDC\uCE59 \uB9C8\uD06C\uB2E4\uC6B4\uC744 \uBCF5\uC0AC\uD569\uB2C8\uB2E4."
+      ).onClick(async () => {
+        try {
+          await this.owner.copyAgentIntegrationRules();
+        } catch (error) {
+          this.showError(error);
+        }
+      })
+    ).addButton(
+      (button) => button.setButtonText("\uC9C1\uC811 \uC124\uCE58").setTooltip(
+        "AGENTS.md, CLAUDE.md, \uC2A4\uD0AC, \uB798\uD37C\uB97C \uBCFC\uD2B8\uC5D0 \uC9C1\uC811 \uC124\uCE58/\uAC31\uC2E0\uD569\uB2C8\uB2E4."
+      ).onClick(async () => {
         try {
           const result = await this.owner.runAgentIntegrationInstall();
           new import_obsidian11.Notice(agentIntegrationNotice(result), 8e3);
-          this.display();
         } catch (error) {
           this.showError(error);
         }
@@ -8585,20 +8818,22 @@ var VaultEventQueue = class {
   deleted = /* @__PURE__ */ new Set();
   timer = null;
   flushing = false;
+  disposed = false;
+  consecutiveFailures = 0;
   markChanged(path) {
-    if (!path.toLowerCase().endsWith(".md")) return;
+    if (this.disposed || !path.toLowerCase().endsWith(".md")) return;
     this.deleted.delete(path);
     this.changed.add(path);
     this.schedule();
   }
   markDeleted(path) {
-    if (!path.toLowerCase().endsWith(".md")) return;
+    if (this.disposed || !path.toLowerCase().endsWith(".md")) return;
     this.changed.delete(path);
     this.deleted.add(path);
     this.schedule();
   }
   async flush() {
-    if (this.flushing) return;
+    if (this.disposed || this.flushing) return;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     if (this.changed.size === 0 && this.deleted.size === 0) return;
@@ -8608,18 +8843,30 @@ var VaultEventQueue = class {
     const deleted = [...this.deleted].slice(0, remaining);
     for (const path of changed) this.changed.delete(path);
     for (const path of deleted) this.deleted.delete(path);
+    const requeue = () => {
+      if (this.disposed) return;
+      for (const path of changed) {
+        if (!this.deleted.has(path)) this.changed.add(path);
+      }
+      for (const path of deleted) {
+        if (!this.changed.has(path)) this.deleted.add(path);
+      }
+      this.consecutiveFailures += 1;
+    };
     try {
       const accepted = await this.flushCallback(changed, deleted);
       if (!accepted) {
-        for (const path of changed) this.changed.add(path);
-        for (const path of deleted) this.deleted.add(path);
+        requeue();
+      } else {
+        this.consecutiveFailures = 0;
       }
     } catch {
-      for (const path of changed) this.changed.add(path);
-      for (const path of deleted) this.deleted.add(path);
+      requeue();
     } finally {
       this.flushing = false;
-      if (this.changed.size || this.deleted.size) this.schedule();
+      if (!this.disposed && (this.changed.size || this.deleted.size)) {
+        this.schedule();
+      }
     }
   }
   clear() {
@@ -8627,10 +8874,18 @@ var VaultEventQueue = class {
     this.timer = null;
     this.changed.clear();
     this.deleted.clear();
+    this.consecutiveFailures = 0;
+  }
+  dispose() {
+    this.disposed = true;
+    this.clear();
   }
   schedule() {
+    if (this.disposed) return;
     if (this.timer) clearTimeout(this.timer);
-    this.timer = setTimeout(() => void this.flush(), Math.max(100, this.debounceMs()));
+    const base = Math.max(100, this.debounceMs());
+    const delay = this.consecutiveFailures > 1 ? Math.min(3e4, base * 2 ** Math.min(this.consecutiveFailures - 1, 5)) : base;
+    this.timer = setTimeout(() => void this.flush(), delay);
   }
 };
 
@@ -8760,8 +9015,9 @@ var TASK_RE = /^\s*[-*]\s+\[([ xX])\]\s+(.+)$/;
 var NUMBERED_RE = /^\s*(\d+)[.)]\s+(.+)$/;
 var QUOTE_RE = /^\s*>\s?(.+)$/;
 var HR_RE = /^\s*(?:---+|\*\*\*+)\s*$/;
+var FENCE_RE = /^\s*```/;
 function isBlockStart(line) {
-  return HEADING_RE.test(line) || BULLET_RE.test(line) || NUMBERED_RE.test(line) || QUOTE_RE.test(line) || HR_RE.test(line) || line.trim().startsWith("|");
+  return FENCE_RE.test(line) || HEADING_RE.test(line) || BULLET_RE.test(line) || NUMBERED_RE.test(line) || QUOTE_RE.test(line) || HR_RE.test(line) || line.trim().startsWith("|");
 }
 var AnswerRenderer = class {
   constructor(containerEl, options) {
@@ -8858,6 +9114,20 @@ var AnswerRenderer = class {
       const line = lines[index].trimEnd();
       if (!line.trim()) {
         index++;
+        continue;
+      }
+      if (FENCE_RE.test(line)) {
+        const codeLines = [];
+        index++;
+        while (index < lines.length && !FENCE_RE.test(lines[index])) {
+          codeLines.push(lines[index]);
+          index++;
+        }
+        if (index < lines.length && FENCE_RE.test(lines[index])) {
+          index++;
+        }
+        const pre = container.createEl("pre", { cls: "vault-answer-code" });
+        pre.createEl("code", { text: codeLines.join("\n") });
         continue;
       }
       const heading = HEADING_RE.exec(line);
@@ -9032,7 +9302,13 @@ var AnswerRenderer = class {
         parent.createSpan({ text: text.slice(cursor, index) });
       const token = match[0];
       if (token.startsWith("**")) {
-        parent.createEl("strong", { text: token.slice(2, -2) });
+        const inner = token.slice(2, -2);
+        if (/`[^`]+`|\[S\d+\]/.test(inner)) {
+          const strong = parent.createEl("strong");
+          this.renderInline(strong, inner, byId, counts);
+        } else {
+          parent.createEl("strong", { text: inner });
+        }
       } else if (token.startsWith("`")) {
         parent.createEl("code", { text: token.slice(1, -1) });
       } else {
@@ -9141,18 +9417,21 @@ ${list.join("\n")}`;
 // src/history.ts
 var DEFAULT_HISTORY_FOLDER = "AI Vault Search/history";
 var HISTORY_SCHEMA = 1;
+var WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
 function historyTitle(query) {
   const words = query.trim().split(/\s+/).filter(Boolean);
   const first = words[0] ?? "\uB300\uD654";
   const rest = words.slice(1, 10).join(" ");
   const raw = rest ? `${first} ${rest}` : first;
-  const safe = raw.replace(/[\\/:*?"<>|#^[\]]/g, " ").replace(/\s+/g, " ").trim();
-  return (safe || "\uB300\uD654").slice(0, 60);
+  const safe = raw.replace(/[\x00-\x1f\x7f\\/:*?"<>|#^[\]]/g, " ").replace(/\s+/g, " ").trim();
+  const clipped = (safe || "\uB300\uD654").slice(0, 60).replace(/[ .]+$/g, "");
+  const name = clipped || "\uB300\uD654";
+  return WINDOWS_RESERVED_NAME_RE.test(name) ? name.replace(/^([^.]+)/, "$1_") : name;
 }
 function normalizeHistoryFolder(folder) {
   const trimmed = (folder || DEFAULT_HISTORY_FOLDER).trim();
   const cleaned = trimmed.replace(/^[/\\]+|[/\\]+$/g, "").replace(/\\/g, "/");
-  if (cleaned === "" || cleaned === "." || cleaned === ".." || cleaned.startsWith("../") || cleaned.includes("/../")) {
+  if (cleaned === "" || cleaned === "." || cleaned.split("/").includes("..")) {
     return DEFAULT_HISTORY_FOLDER;
   }
   return (0, import_obsidian12.normalizePath)(cleaned || DEFAULT_HISTORY_FOLDER);
@@ -9236,7 +9515,8 @@ ${body}
 `;
 }
 function parseHistoryNote(text) {
-  const match = /^---\n([\s\S]*?)\n---\n?/.exec(text);
+  const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const match = /^---\n([\s\S]*?)\n---\n?/.exec(normalized);
   if (!match) return null;
   if (!/^ai_vault_search_history:\s*1\s*$/m.test(match[1])) return null;
   const session = {
@@ -9253,11 +9533,21 @@ function parseHistoryNote(text) {
   let toolEntry = null;
   let block = null;
   let blockTarget = null;
-  for (const line of match[1].split("\n")) {
+  const fmLines = match[1].split("\n");
+  for (let i = 0; i < fmLines.length; i++) {
+    const line = fmLines[i];
     if (block) {
       if (/^ {6}/.test(line)) {
         block.push(line.slice(6));
         continue;
+      }
+      if (line === "") {
+        let next = i + 1;
+        while (next < fmLines.length && fmLines[next] === "") next++;
+        if (next < fmLines.length && /^ {6}/.test(fmLines[next])) {
+          block.push("");
+          continue;
+        }
       }
       blockTarget.content = block.join("\n");
       block = null;
@@ -9863,6 +10153,7 @@ var AnswerSession = class {
   disposed = false;
   history = [];
   activeRunId = null;
+  conversationId = createUuid();
   pendingCalls = [];
   sessionAllowed = /* @__PURE__ */ new Set();
   lastQuery = "";
@@ -9897,6 +10188,7 @@ var AnswerSession = class {
     this.generation++;
     this.resetRecovery();
     this.history = messages.map((message) => ({ ...message }));
+    this.conversationId = createUuid();
     this.sessionAllowed.clear();
     this.clearStartDelivered();
     if (!this.disposed) this.stateChanged({ kind: "idle" });
@@ -9911,7 +10203,7 @@ var AnswerSession = class {
     this.resetRecovery();
     const generation = ++this.generation;
     this.lastQuery = query;
-    const conversation = this.history.slice(-8).map((m) => ({ ...m }));
+    const conversation = this.history.slice(-8).map((m) => ({ ...m, content: m.content.slice(0, 8e3) }));
     this.stateChanged({ kind: "retrieving" });
     void this.resolveStart(generation, query, conversation).catch(() => {
     });
@@ -9993,6 +10285,9 @@ var AnswerSession = class {
         this.activeRunId = null;
         this.pendingCalls = [];
         this.clearStartDelivered(runId);
+        if (!this.isRunExpired(error)) {
+          void this.transport.cancel(runId).catch(() => void 0);
+        }
         this.stateChanged(this.unavailableState(error));
       }
     })().catch(() => {
@@ -10016,6 +10311,7 @@ var AnswerSession = class {
     this.generation++;
     this.resetRecovery();
     this.history = [];
+    this.conversationId = createUuid();
     this.sessionAllowed.clear();
     this.clearStartDelivered();
     if (!this.disposed) this.stateChanged({ kind: "idle" });
@@ -10107,6 +10403,7 @@ var AnswerSession = class {
       query,
       conversation,
       session_allowed_tools: [...this.sessionAllowed],
+      client_conversation_id: this.conversationId,
       run_id: runId
     };
     try {
@@ -10646,14 +10943,19 @@ function renderToolApprovalCard(container, call, callbacks) {
     attr: { "aria-label": "\uB3C4\uAD6C \uD638\uCD9C \uC778\uC790" }
   });
   pre.setText(formatArguments(call.arguments));
+  const statusNote = card.createDiv({
+    cls: "vault-tool-approval-description vault-tool-approval-status"
+  });
   const actions = card.createDiv({ cls: "vault-tool-approval-actions" });
   let settled = false;
-  const guard = (button, decision) => {
+  const guard = (_button, decision) => {
     if (settled) return;
     settled = true;
     for (const child of Array.from(actions.querySelectorAll("button"))) {
       child.disabled = true;
     }
+    const label = decision.decision === "allow_once" ? "\uC120\uD0DD\uB428: \uD55C \uBC88 \uD5C8\uC6A9" : decision.decision === "allow_session" ? "\uC120\uD0DD\uB428: \uC774 \uB300\uD654\uC5D0\uC11C \uD5C8\uC6A9" : "\uC120\uD0DD\uB428: \uAC70\uBD80";
+    statusNote.setText(label);
     callbacks.onDecide(decision);
   };
   const once = actions.createEl("button", {
@@ -10770,7 +11072,7 @@ function renderTurnBudgetCard(container, call, callbacks) {
   });
 }
 function isTurnBudgetCall(call) {
-  return call.call_id === "turn_budget" || call.annotations?.kind === "turn_budget";
+  return call.call_id === "turn_budget" && call.annotations?.kind === "turn_budget";
 }
 function renderToolRunning(container, calls, onCancel) {
   const block = container.createDiv({ cls: "vault-tool-running" });
@@ -11032,12 +11334,7 @@ var VaultSearchItemView = class extends import_obsidian17.ItemView {
         new import_obsidian17.Notice("\uB2F5\uBCC0 \uBAA8\uB378\uC744 \uBA3C\uC800 \uC120\uD0DD\uD574 \uC8FC\uC138\uC694. (\uC124\uC815\uC5D0\uC11C \u2605\uB85C \uC9C0\uC815)");
         return;
       }
-      this.lastQuery = query;
-      this.clearPending();
-      this.appendUserMessage(query);
-      this.transcript.push({ role: "user", content: query });
-      this.pendingEl = null;
-      this.session.submit(query);
+      this.submitQuestion(query);
       this.inputEl.value = "";
       this.autoGrowInput();
     };
@@ -11227,12 +11524,16 @@ var VaultSearchItemView = class extends import_obsidian17.ItemView {
     }
     if (state.kind === "tool-approval") {
       this.clearPending();
-      this.renderApprovalCards(state.calls);
+      this.renderApprovalCards(state.runId, state.calls);
       return;
     }
     if (state.kind === "tool-running") {
       this.clearPending();
       this.pendingEl = renderToolRunning(this.answerEl, state.calls, () => {
+        this.clearPending();
+        if (this.transcript.at(-1)?.role === "user") {
+          this.transcript.pop();
+        }
         void this.session.cancelActive();
         this.appendCancelledNotice();
       });
@@ -11245,12 +11546,43 @@ var VaultSearchItemView = class extends import_obsidian17.ItemView {
     }
     this.renderUnavailable(state);
   }
-  renderApprovalCards(calls) {
+  disablePendingApprovalCards() {
+    if (typeof this.answerEl?.querySelectorAll !== "function") return;
+    for (const btn of Array.from(
+      this.answerEl.querySelectorAll(".vault-tool-approval button")
+    )) {
+      btn.disabled = true;
+    }
+  }
+  submitQuestion(rawQuery) {
+    const query = rawQuery.trim();
+    if (query.length < 2) return;
+    this.lastQuery = query;
+    this.clearPending();
+    this.disablePendingApprovalCards();
+    if (this.transcript.at(-1)?.role === "user") {
+      this.transcript.pop();
+    }
+    this.appendUserMessage(query);
+    this.transcript.push({ role: "user", content: query });
+    this.pendingEl = null;
+    this.session.submit(query);
+  }
+  renderApprovalCards(runId, calls) {
     const budgetCalls = calls.filter((call) => isTurnBudgetCall(call));
     const toolCalls = calls.filter((call) => !isTurnBudgetCall(call));
     const block = this.answerEl.createDiv({
       cls: "vault-ai-search-assistant"
     });
+    const handleCancel = () => {
+      if (this.session.activeRun !== runId) return;
+      this.clearPending();
+      if (this.transcript.at(-1)?.role === "user") {
+        this.transcript.pop();
+      }
+      void this.session.cancelActive();
+      this.appendCancelledNotice();
+    };
     if (budgetCalls.length) {
       block.createDiv({
         cls: "vault-ai-search-thought",
@@ -11258,20 +11590,36 @@ var VaultSearchItemView = class extends import_obsidian17.ItemView {
       });
       for (const call of budgetCalls) {
         renderTurnBudgetCard(block, call, {
-          onDecide: (decision) => this.session.decide([decision]),
-          onCancel: () => void this.session.cancelActive()
+          onDecide: (decision) => {
+            if (this.session.activeRun !== runId) return;
+            this.session.decide([decision]);
+          },
+          onCancel: handleCancel
         });
       }
     }
     if (toolCalls.length) {
       block.createDiv({
         cls: "vault-ai-search-thought",
-        text: "\uB3C4\uAD6C \uC2E4\uD589 \uC2B9\uC778 \uB300\uAE30"
+        text: toolCalls.length > 1 ? `\uB3C4\uAD6C \uC2E4\uD589 \uC2B9\uC778 \uB300\uAE30 (${toolCalls.length}\uAC74 \u2014 \uBAA8\uB450 \uC120\uD0DD \uD6C4 \uC2E4\uD589)` : "\uB3C4\uAD6C \uC2E4\uD589 \uC2B9\uC778 \uB300\uAE30"
       });
+      const collected = /* @__PURE__ */ new Map();
       for (const call of toolCalls) {
         renderToolApprovalCard(block, call, {
-          onDecide: (decision) => this.session.decide([decision]),
-          onCancel: () => void this.session.cancelActive()
+          onDecide: (decision) => {
+            if (this.session.activeRun !== runId) return;
+            if (toolCalls.length === 1) {
+              this.session.decide([decision]);
+              return;
+            }
+            collected.set(decision.call_id, decision);
+            if (collected.size === toolCalls.length) {
+              this.session.decide(
+                toolCalls.map((pending) => collected.get(pending.call_id))
+              );
+            }
+          },
+          onCancel: handleCancel
         });
       }
     }
@@ -11342,11 +11690,12 @@ var VaultSearchItemView = class extends import_obsidian17.ItemView {
     if (state.evidence?.length) {
       this.renderMessageEvidence(block, state.evidence);
     }
+    const failedQuery = this.lastQuery;
     const retry = block.createEl("button", {
       text: "\uB2E4\uC2DC \uC2DC\uB3C4",
       attr: { type: "button" }
     });
-    retry.addEventListener("click", () => this.session.submit(this.lastQuery));
+    retry.addEventListener("click", () => this.submitQuestion(failedQuery));
     this.scrollToBottom();
   }
   renderAnswer(result) {
@@ -11641,7 +11990,7 @@ var VaultSearchItemView = class extends import_obsidian17.ItemView {
 };
 
 // src/main.ts
-var PROVIDER_IDS = ["openai", "opencode-go", "deepseek"];
+var PROVIDER_IDS = Object.keys(LLM_PROVIDER_DEFAULTS);
 function normalizeFavoriteModels(raw, fallbackProvider) {
   const seen = /* @__PURE__ */ new Set();
   const out = [];
@@ -11658,7 +12007,7 @@ function normalizeFavoriteModels(raw, fallbackProvider) {
       }
     }
     if (!model) continue;
-    model = migrateModelId(model);
+    model = migrateModelId(model, provider);
     const key = `${provider}::${model}`;
     if (!seen.has(key)) {
       seen.add(key);
@@ -11866,7 +12215,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
   onunload() {
     this._unloaded = true;
     if (this.draftApplyTimer !== null) clearTimeout(this.draftApplyTimer);
-    this.queue?.clear();
+    this.queue?.dispose();
     this.clearRecoveryTimers();
     if (this.backend) void this.backend.stop(true);
   }
@@ -11881,6 +12230,8 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     this.settings.excludeGlobs = loaded?.excludeGlobs || [
       ...DEFAULT_SETTINGS.excludeGlobs
     ];
+    if (!(this.settings.answerProvider in LLM_PROVIDER_DEFAULTS))
+      this.settings.answerProvider = DEFAULT_SETTINGS.answerProvider;
     const rawFavorites = loaded?.favoriteAnswerModels;
     this.settings.favoriteAnswerModels = Array.isArray(rawFavorites) ? normalizeFavoriteModels(rawFavorites, this.settings.answerProvider) : [];
     const fetched = this.settings.fetchedProviderModels || {};
@@ -11892,10 +12243,9 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
         );
       }
     }
-    if (!(this.settings.answerProvider in { openai: true, "opencode-go": true, deepseek: true }))
-      this.settings.answerProvider = DEFAULT_SETTINGS.answerProvider;
     this.settings.answerModel = migrateModelId(
-      String(this.settings.answerModel || DEFAULT_SETTINGS.answerModel)
+      String(this.settings.answerModel || DEFAULT_SETTINGS.answerModel),
+      this.settings.answerProvider
     );
     if (!["auto", "none", "low", "medium", "high", "xhigh", "max"].includes(
       this.settings.answerReasoningEffort
@@ -12018,6 +12368,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
         setGeminiApiKey(this.app, "");
         const desktop2 = this.getDesktopBackend();
         if (desktop2 && desktop2.status.state !== "stopped") {
+          await desktop2.sendLlmSecrets().catch(() => void 0);
           await desktop2.restart();
         }
         if (this.mobileBackend) {
@@ -12038,6 +12389,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
       setGeminiApiKey(this.app, secret);
       const desktop = this.getDesktopBackend();
       if (desktop && desktop.status.state !== "stopped") {
+        await desktop.sendLlmSecrets().catch(() => void 0);
         await desktop.restart();
       }
       if (this.mobileBackend) {
@@ -12089,6 +12441,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
       setProviderSecret(this.app, provider, "");
       const desktop2 = this.getDesktopBackend();
       if (desktop2 && desktop2.status.state !== "stopped") {
+        await desktop2.sendLlmSecrets().catch(() => void 0);
         await desktop2.restart();
       }
       return;
@@ -12102,16 +12455,24 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     setProviderSecret(this.app, provider, secret);
     const desktop = this.getDesktopBackend();
     if (desktop && desktop.status.state !== "stopped") {
+      await desktop.sendLlmSecrets().catch(() => void 0);
       await desktop.restart();
     }
   }
   async fetchProviderModels(provider) {
     const apiKey = getProviderSecret(this.app, provider);
     if (!apiKey) throw new Error("\uBA3C\uC800 \uC774 provider\uC758 API \uD0A4\uB97C \uC800\uC7A5\uD574 \uC8FC\uC138\uC694.");
+    const headers = {
+      Authorization: `Bearer ${apiKey}`,
+      "User-Agent": LLM_CLIENT_USER_AGENT
+    };
+    if (provider === "command-code") {
+      headers["CommandCode-Session-Id"] = createSessionId();
+    }
     const response = await (0, import_obsidian18.requestUrl)({
       url: LLM_MODEL_ENDPOINTS[provider],
       method: "GET",
-      headers: { Authorization: `Bearer ${apiKey}` }
+      headers
     });
     const data = response.json?.data;
     if (!Array.isArray(data))
@@ -12496,6 +12857,9 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
       await desktop.stop().catch(() => void 0);
       this.settings = previous;
       await this.saveSettings();
+      if (!this.draftDirty) {
+        this.syncDraftTo(previous);
+      }
       if (previousWasRunning) {
         await desktop.start(false);
         await desktop.waitUntilReady();
@@ -12992,12 +13356,32 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
       callback: () => void this.rebuildVectors()
     });
     this.addCommand({
+      id: "install-search-wrapper",
+      name: "Install/update agent search wrapper (search.ps1)",
+      callback: () => {
+        void this.runSearchWrapperInstall().then((result) => {
+          new import_obsidian18.Notice(wrapperInstallNotice(result), 8e3);
+        }).catch(
+          (error) => new import_obsidian18.Notice(
+            `Vault Search \uC624\uB958: ${this.errorMessage(error)}`,
+            8e3
+          )
+        );
+      }
+    });
+    this.addCommand({
+      id: "copy-agent-rules",
+      name: "Copy agent integration rules (Vault Search)",
+      callback: () => {
+        void this.copyAgentIntegrationRules();
+      }
+    });
+    this.addCommand({
       id: "install-agent-integration",
       name: "Install agent integration (AGENTS.md + wrapper + skill)",
       callback: () => {
         void this.runAgentIntegrationInstall().then((result) => {
           new import_obsidian18.Notice(agentIntegrationNotice(result), 8e3);
-          this.settingTab?.display();
         }).catch(
           (error) => new import_obsidian18.Notice(
             `Vault Search \uC624\uB958: ${this.errorMessage(error)}`,
@@ -13016,6 +13400,19 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     );
     if (this._unloaded) return;
     this.settingTab?.display();
+  }
+  async runSearchWrapperInstall() {
+    const result = await installSearchWrapper(this.requireDesktop().pluginDir);
+    await this.refreshAgentIntegration();
+    return result;
+  }
+  async copyAgentIntegrationRules() {
+    return copyMarkdownToClipboard(buildAgentsRuleMarkdown(), (ok) => {
+      new import_obsidian18.Notice(
+        ok ? "\uC5D0\uC774\uC804\uD2B8 \uADDC\uCE59 \uB0B4\uC6A9\uC744 \uD074\uB9BD\uBCF4\uB4DC\uC5D0 \uBCF5\uC0AC\uD588\uC2B5\uB2C8\uB2E4." : "\uC5D0\uC774\uC804\uD2B8 \uADDC\uCE59 \uBCF5\uC0AC\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4.",
+        6e3
+      );
+    });
   }
   async runAgentIntegrationInstall() {
     const desktop = this.requireDesktop();

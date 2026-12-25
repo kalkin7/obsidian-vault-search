@@ -405,4 +405,55 @@ describe("MobileAgentRunner", () => {
     expect(secondBody.instructions).toContain("항상 간결하게 답한다.");
     expect(secondBody.input[0]).toEqual({ role: "user", content: "이전 질문" });
   });
+
+  it("supports command-code provider with CommandCode-Session-Id header and does not treat MissingSessionID as LLM_TOOLS_UNSUPPORTED", async () => {
+    const app = makeFakeApp({ "notes/a.md": "커맨드 코드 테스트" });
+    const fakeSearch = {
+      search: vi.fn(async () => ({
+        mode: "lexical_fallback" as const,
+        results: [
+          {
+            rank: 1,
+            file_path: "notes/a.md",
+            score: 0.05,
+            content: "커맨드 코드 테스트",
+            heading_path: [],
+            start_line: 1,
+          },
+        ],
+      })),
+    } as unknown as MobileSearchEngine;
+    const settings: VaultSearchSettings = {
+      ...DEFAULT_SETTINGS,
+      answerProvider: "command-code",
+      answerModel: "deepseek/deepseek-v4.1-flash",
+    };
+    const runner = new MobileAgentRunner(
+      app,
+      fakeSearch,
+      () => settings,
+      () => "cc-key",
+    );
+
+    requestUrlMock.mockResolvedValueOnce({
+      status: 200,
+      json: {
+        model: "deepseek/deepseek-v4.1-flash",
+        choices: [{ message: { content: "응답 [S1]" } }],
+      },
+    });
+    const ok = await runner.start({ query: "테스트" });
+    expect(ok.status).toBe("complete");
+    const headers = requestUrlMock.mock.calls[0][0].headers;
+    expect(headers["CommandCode-Session-Id"]).toMatch(/^vault-search-/);
+    expect(headers["x-opencode-session"]).toBeUndefined();
+
+    requestUrlMock.mockResolvedValueOnce({
+      status: 400,
+      json: { error: { message: "Missing session id" } },
+    });
+    await expect(runner.start({ query: "세션 에러 테스트" })).rejects.toMatchObject({
+      code: "LLM_BAD_RESPONSE",
+    });
+  });
 });

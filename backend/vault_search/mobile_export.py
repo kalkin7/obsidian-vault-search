@@ -615,7 +615,9 @@ class MobileExportManager:
         )
 
     def _api_key(self) -> str:
-        return (os.environ.get("GEMINI_API_KEY") or "").strip()
+        from .llm import _resolve_api_key
+
+        return (_resolve_api_key("GEMINI_API_KEY") or "").strip()
 
     def status(self) -> dict[str, Any]:
         local = self._read_local_state()

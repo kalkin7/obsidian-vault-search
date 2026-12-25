@@ -142,15 +142,33 @@ function errorDetail(response: {
   json?: unknown;
 }): string {
   const data = readErrorBody(response);
-  const root = (data || {}) as { error?: unknown; message?: unknown };
-  const error = (root.error ?? root) as {
-    message?: unknown;
-    type?: unknown;
-  };
-  const parts = [error?.type, error?.message, root.message]
-    .filter((part): part is string => typeof part === "string" && !!part.trim())
-    .map((part) => part.trim());
-  return parts.join(": ") || `HTTP ${response.status}`;
+  if (data && typeof data === "object") {
+    const root = data as { error?: unknown; message?: unknown };
+    const parts: string[] = [];
+    const pushUnique = (value: unknown) => {
+      if (typeof value !== "string") return;
+      const trimmed = value.trim();
+      if (trimmed && !parts.includes(trimmed)) parts.push(trimmed);
+    };
+    if (typeof root.error === "string") {
+      pushUnique(root.error);
+    } else if (root.error && typeof root.error === "object") {
+      const error = root.error as {
+        code?: unknown;
+        type?: unknown;
+        message?: unknown;
+      };
+      pushUnique(error.code);
+      pushUnique(error.type);
+      pushUnique(error.message);
+    }
+    pushUnique(root.message);
+    if (parts.length) return parts.join(": ").slice(0, 300);
+  }
+  if (typeof response.text === "string" && response.text.trim()) {
+    return response.text.trim().slice(0, 300);
+  }
+  return `HTTP ${response.status}`;
 }
 
 export async function validateProviderApiKey(
@@ -162,10 +180,12 @@ export async function validateProviderApiKey(
     Authorization: `Bearer ${apiKey}`,
     "User-Agent": LLM_CLIENT_USER_AGENT,
   };
-  // OpenCode Go routes per conversation and rejects requests without this
-  // header before it ever checks the credential.
+  // OpenCode Go and Command Code route per conversation and reject requests
+  // without a session header before checking the credential.
   if (provider === "opencode-go") {
     headers["x-opencode-session"] = createSessionId();
+  } else if (provider === "command-code") {
+    headers["CommandCode-Session-Id"] = createSessionId();
   }
   const body =
     provider === "openai"
@@ -192,11 +212,35 @@ export async function validateProviderApiKey(
     if (response.status === 401 || response.status === 403) {
       // A routing/bot/region refusal can surface as 401/403 without meaning the
       // key is bad, so keep that distinguishable from a credential rejection.
+      // Never treat HTTP 401 as a Cloudflare WAF/bot block: Cloudflare attaches
+      // `cf-ray` and `server: cloudflare` to every proxied origin response,
+      // including genuine 401 invalid_api_key JSON errors.
       const lowered = detail.toLowerCase();
+      if (response.status === 401) {
+        return lowered.includes("session")
+          ? { status: "rejected", detail }
+          : { status: "invalid", detail };
+      }
+      const respHeaders = (response.headers || {}) as Record<string, string>;
+      const headerEntries = Object.entries(respHeaders).map(([k, v]) => [
+        k.toLowerCase(),
+        String(v || "").toLowerCase(),
+      ]);
+      const hasCfMitigated = headerEntries.some(
+        ([k, v]) => k === "cf-mitigated" && Boolean(v.trim()),
+      );
+      const isCloudflareHeader = headerEntries.some(
+        ([k, v]) =>
+          k === "cf-ray" || (k === "server" && v.includes("cloudflare")),
+      );
+      const isStructuredOriginError = readErrorBody(response) !== null;
       const notCredential =
+        hasCfMitigated ||
         lowered.includes("session") ||
         lowered.includes("1010") ||
-        lowered.includes("cloudflare");
+        lowered.includes("cloudflare") ||
+        lowered.includes("cf-") ||
+        (isCloudflareHeader && !isStructuredOriginError);
       return notCredential
         ? { status: "rejected", detail }
         : { status: "invalid", detail };

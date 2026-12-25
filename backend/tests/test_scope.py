@@ -21,3 +21,11 @@ def test_path_traversal_rejected(tmp_path: Path):
         normalize_relative("../outside.md")
     with pytest.raises(ValueError):
         resolve_inside_vault(tmp_path, "../outside.md")
+
+
+def test_iter_vault_files_skips_md_directories(tmp_path: Path):
+    from vault_search.scope import iter_vault_files
+
+    (tmp_path / "folder.md").mkdir()
+    (tmp_path / "real.md").write_text("ok", encoding="utf-8")
+    assert iter_vault_files(tmp_path, ["**/*.md"], []) == ["real.md"]

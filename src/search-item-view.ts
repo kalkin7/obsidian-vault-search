@@ -11,6 +11,7 @@ import { AnswerRenderer, toNoteMarkdown } from "./answer-renderer";
 import {
   AnswerSession,
   type AnswerConversationMessage,
+  type AnswerDecision,
   type AnswerStatusResponse,
   type AnswerTransport,
 } from "./answer-session";
@@ -319,15 +320,7 @@ export class VaultSearchItemView extends ItemView {
         new Notice("답변 모델을 먼저 선택해 주세요. (설정에서 ★로 지정)");
         return;
       }
-      this.lastQuery = query;
-      // A previous in-flight answer may still have a pending block in the
-      // conversation; remove it before starting a new request so no stale
-      // "답변 작성 중…" survives.
-      this.clearPending();
-      this.appendUserMessage(query);
-      this.transcript.push({ role: "user", content: query });
-      this.pendingEl = null;
-      this.session.submit(query);
+      this.submitQuestion(query);
       this.inputEl.value = "";
       this.autoGrowInput();
     };
@@ -546,12 +539,16 @@ export class VaultSearchItemView extends ItemView {
     }
     if (state.kind === "tool-approval") {
       this.clearPending();
-      this.renderApprovalCards(state.calls);
+      this.renderApprovalCards(state.runId, state.calls);
       return;
     }
     if (state.kind === "tool-running") {
       this.clearPending();
       this.pendingEl = renderToolRunning(this.answerEl, state.calls, () => {
+        this.clearPending();
+        if (this.transcript.at(-1)?.role === "user") {
+          this.transcript.pop();
+        }
         void this.session.cancelActive();
         this.appendCancelledNotice();
       });
@@ -565,12 +562,49 @@ export class VaultSearchItemView extends ItemView {
     this.renderUnavailable(state);
   }
 
-  private renderApprovalCards(calls: PendingToolCall[]): void {
+  private disablePendingApprovalCards(): void {
+    if (typeof this.answerEl?.querySelectorAll !== "function") return;
+    for (const btn of Array.from(
+      this.answerEl.querySelectorAll(".vault-tool-approval button"),
+    )) {
+      (btn as HTMLButtonElement).disabled = true;
+    }
+  }
+
+  private submitQuestion(rawQuery: string): void {
+    const query = rawQuery.trim();
+    if (query.length < 2) return;
+    this.lastQuery = query;
+    // A previous in-flight answer may still have a pending block, open
+    // approval cards, or trailing unanswered user turn in the transcript; clean
+    // up before starting the new turn so stale cards cannot cancel the new run
+    // and the alternating user/assistant contract stays intact.
+    this.clearPending();
+    this.disablePendingApprovalCards();
+    if (this.transcript.at(-1)?.role === "user") {
+      this.transcript.pop();
+    }
+    this.appendUserMessage(query);
+    this.transcript.push({ role: "user", content: query });
+    this.pendingEl = null;
+    this.session.submit(query);
+  }
+
+  private renderApprovalCards(runId: string, calls: PendingToolCall[]): void {
     const budgetCalls = calls.filter((call) => isTurnBudgetCall(call));
     const toolCalls = calls.filter((call) => !isTurnBudgetCall(call));
     const block = this.answerEl.createDiv({
       cls: "vault-ai-search-assistant",
     });
+    const handleCancel = () => {
+      if (this.session.activeRun !== runId) return;
+      this.clearPending();
+      if (this.transcript.at(-1)?.role === "user") {
+        this.transcript.pop();
+      }
+      void this.session.cancelActive();
+      this.appendCancelledNotice();
+    };
     if (budgetCalls.length) {
       block.createDiv({
         cls: "vault-ai-search-thought",
@@ -578,20 +612,39 @@ export class VaultSearchItemView extends ItemView {
       });
       for (const call of budgetCalls) {
         renderTurnBudgetCard(block, call, {
-          onDecide: (decision) => this.session.decide([decision]),
-          onCancel: () => void this.session.cancelActive(),
+          onDecide: (decision) => {
+            if (this.session.activeRun !== runId) return;
+            this.session.decide([decision]);
+          },
+          onCancel: handleCancel,
         });
       }
     }
     if (toolCalls.length) {
       block.createDiv({
         cls: "vault-ai-search-thought",
-        text: "도구 실행 승인 대기",
+        text:
+          toolCalls.length > 1
+            ? `도구 실행 승인 대기 (${toolCalls.length}건 — 모두 선택 후 실행)`
+            : "도구 실행 승인 대기",
       });
+      const collected = new Map<string, AnswerDecision>();
       for (const call of toolCalls) {
         renderToolApprovalCard(block, call, {
-          onDecide: (decision) => this.session.decide([decision]),
-          onCancel: () => void this.session.cancelActive(),
+          onDecide: (decision) => {
+            if (this.session.activeRun !== runId) return;
+            if (toolCalls.length === 1) {
+              this.session.decide([decision]);
+              return;
+            }
+            collected.set(decision.call_id, decision);
+            if (collected.size === toolCalls.length) {
+              this.session.decide(
+                toolCalls.map((pending) => collected.get(pending.call_id)!),
+              );
+            }
+          },
+          onCancel: handleCancel,
         });
       }
     }
@@ -695,11 +748,12 @@ export class VaultSearchItemView extends ItemView {
     if (state.evidence?.length) {
       this.renderMessageEvidence(block, state.evidence);
     }
+    const failedQuery = this.lastQuery;
     const retry = block.createEl("button", {
       text: "다시 시도",
       attr: { type: "button" },
     });
-    retry.addEventListener("click", () => this.session.submit(this.lastQuery));
+    retry.addEventListener("click", () => this.submitQuestion(failedQuery));
     this.scrollToBottom();
   }
 

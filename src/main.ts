@@ -6,13 +6,18 @@ import { MobileBackendManager } from "./mobile/mobile-backend";
 import {
   agentIntegrationNotice,
   agentIntegrationStatus,
+  buildAgentsRuleMarkdown,
   installAgentIntegration,
+  installSearchWrapper,
+  wrapperInstallNotice,
   type AgentIntegrationResult,
   type AgentIntegrationStatus,
+  type WrapperInstallResult,
 } from "./agent-integration";
 import { BackendManager } from "./backend-manager";
 import {
   DEFAULT_SETTINGS,
+  LLM_CLIENT_USER_AGENT,
   LLM_MODEL_ENDPOINTS,
   LLM_PROVIDER_DEFAULTS,
   MAX_MCP_URL_CHARS,
@@ -49,6 +54,7 @@ import { confirmRuntimeInstall } from "./runtime-install-modal";
 import { selectRuntime } from "./runtime-selection";
 import { VaultSearchItemView } from "./search-item-view";
 import {
+  createSessionId,
   getGeminiApiKey,
   getProviderSecret,
   hasSecretStorage,
@@ -81,9 +87,10 @@ import type {
   SkillsStatusResponse,
 } from "./types";
 import { normalizeProviderModels } from "./model-catalog";
+import { copyMarkdownToClipboard } from "./note-actions";
 import { ICON_LIGHTNING, registerLightningIcon } from "./icons";
 
-const PROVIDER_IDS: LLMProviderId[] = ["openai", "opencode-go", "deepseek"];
+const PROVIDER_IDS = Object.keys(LLM_PROVIDER_DEFAULTS) as LLMProviderId[];
 
 /** Normalize the stored favorite list. Accepts the legacy flat string[]
  *  shape (v0.1.16), attributing each model to the current provider, plus the
@@ -107,7 +114,7 @@ function normalizeFavoriteModels(
       }
     }
     if (!model) continue;
-    model = migrateModelId(model);
+    model = migrateModelId(model, provider);
     const key = `${provider}::${model}`;
     if (!seen.has(key)) {
       seen.add(key);
@@ -331,7 +338,7 @@ export default class VaultSearchPlugin extends Plugin {
   onunload(): void {
     this._unloaded = true;
     if (this.draftApplyTimer !== null) clearTimeout(this.draftApplyTimer);
-    this.queue?.clear();
+    this.queue?.dispose();
     this.clearRecoveryTimers();
     // Plugin unload must not kill a standalone daemon started by the CLI; it
     // only detaches from it (heartbeat stops, process survives).
@@ -352,6 +359,8 @@ export default class VaultSearchPlugin extends Plugin {
     this.settings.excludeGlobs = loaded?.excludeGlobs || [
       ...DEFAULT_SETTINGS.excludeGlobs,
     ];
+    if (!(this.settings.answerProvider in LLM_PROVIDER_DEFAULTS))
+      this.settings.answerProvider = DEFAULT_SETTINGS.answerProvider;
     const rawFavorites = loaded?.favoriteAnswerModels;
     this.settings.favoriteAnswerModels = Array.isArray(rawFavorites)
       ? normalizeFavoriteModels(rawFavorites, this.settings.answerProvider)
@@ -367,15 +376,9 @@ export default class VaultSearchPlugin extends Plugin {
         );
       }
     }
-    if (
-      !(
-        this.settings.answerProvider in
-        { openai: true, "opencode-go": true, deepseek: true }
-      )
-    )
-      this.settings.answerProvider = DEFAULT_SETTINGS.answerProvider;
     this.settings.answerModel = migrateModelId(
       String(this.settings.answerModel || DEFAULT_SETTINGS.answerModel),
+      this.settings.answerProvider,
     );
     if (
       !["auto", "none", "low", "medium", "high", "xhigh", "max"].includes(
@@ -514,6 +517,7 @@ export default class VaultSearchPlugin extends Plugin {
         setGeminiApiKey(this.app, "");
         const desktop = this.getDesktopBackend();
         if (desktop && desktop.status.state !== "stopped") {
+          await desktop.sendLlmSecrets().catch(() => undefined);
           await desktop.restart();
         }
         if (this.mobileBackend) {
@@ -534,6 +538,7 @@ export default class VaultSearchPlugin extends Plugin {
       setGeminiApiKey(this.app, secret);
       const desktop = this.getDesktopBackend();
       if (desktop && desktop.status.state !== "stopped") {
+        await desktop.sendLlmSecrets().catch(() => undefined);
         await desktop.restart();
       }
       if (this.mobileBackend) {
@@ -599,10 +604,11 @@ export default class VaultSearchPlugin extends Plugin {
     const secret = value.trim();
     if (!secret) {
       // Empty value = delete (the settings Delete button): clear the stored
-      // secret and restart the sidecar so the cleared key takes effect.
+      // secret and sync/restart the sidecar so the cleared key takes effect.
       setProviderSecret(this.app, provider, "");
       const desktop = this.getDesktopBackend();
       if (desktop && desktop.status.state !== "stopped") {
+        await desktop.sendLlmSecrets().catch(() => undefined);
         await desktop.restart();
       }
       return;
@@ -621,6 +627,7 @@ export default class VaultSearchPlugin extends Plugin {
     setProviderSecret(this.app, provider, secret);
     const desktop = this.getDesktopBackend();
     if (desktop && desktop.status.state !== "stopped") {
+      await desktop.sendLlmSecrets().catch(() => undefined);
       await desktop.restart();
     }
   }
@@ -628,10 +635,17 @@ export default class VaultSearchPlugin extends Plugin {
   async fetchProviderModels(provider: LLMProviderId): Promise<string[]> {
     const apiKey = getProviderSecret(this.app, provider);
     if (!apiKey) throw new Error("먼저 이 provider의 API 키를 저장해 주세요.");
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${apiKey}`,
+      "User-Agent": LLM_CLIENT_USER_AGENT,
+    };
+    if (provider === "command-code") {
+      headers["CommandCode-Session-Id"] = createSessionId();
+    }
     const response = await requestUrl({
       url: LLM_MODEL_ENDPOINTS[provider],
       method: "GET",
-      headers: { Authorization: `Bearer ${apiKey}` },
+      headers,
     });
     const data = response.json?.data;
     if (!Array.isArray(data))
@@ -1111,6 +1125,9 @@ export default class VaultSearchPlugin extends Plugin {
       await desktop.stop().catch(() => undefined);
       this.settings = previous;
       await this.saveSettings();
+      if (!this.draftDirty) {
+        this.syncDraftTo(previous);
+      }
       if (previousWasRunning) {
         await desktop.start(false);
         await desktop.waitUntilReady();
@@ -1691,13 +1708,36 @@ export default class VaultSearchPlugin extends Plugin {
       callback: () => void this.rebuildVectors(),
     });
     this.addCommand({
+      id: "install-search-wrapper",
+      name: "Install/update agent search wrapper (search.ps1)",
+      callback: () => {
+        void this.runSearchWrapperInstall()
+          .then((result) => {
+            new Notice(wrapperInstallNotice(result), 8000);
+          })
+          .catch(
+            (error) =>
+              new Notice(
+                `Vault Search 오류: ${this.errorMessage(error)}`,
+                8000,
+              ),
+          );
+      },
+    });
+    this.addCommand({
+      id: "copy-agent-rules",
+      name: "Copy agent integration rules (Vault Search)",
+      callback: () => {
+        void this.copyAgentIntegrationRules();
+      },
+    });
+    this.addCommand({
       id: "install-agent-integration",
       name: "Install agent integration (AGENTS.md + wrapper + skill)",
       callback: () => {
         void this.runAgentIntegrationInstall()
           .then((result) => {
             new Notice(agentIntegrationNotice(result), 8000);
-            this.settingTab?.display();
           })
           .catch(
             (error) =>
@@ -1719,6 +1759,23 @@ export default class VaultSearchPlugin extends Plugin {
     );
     if (this._unloaded) return;
     this.settingTab?.display();
+  }
+
+  async runSearchWrapperInstall(): Promise<WrapperInstallResult> {
+    const result = await installSearchWrapper(this.requireDesktop().pluginDir);
+    await this.refreshAgentIntegration();
+    return result;
+  }
+
+  async copyAgentIntegrationRules(): Promise<boolean> {
+    return copyMarkdownToClipboard(buildAgentsRuleMarkdown(), (ok) => {
+      new Notice(
+        ok
+          ? "에이전트 규칙 내용을 클립보드에 복사했습니다."
+          : "에이전트 규칙 복사에 실패했습니다.",
+        6000,
+      );
+    });
   }
 
   async runAgentIntegrationInstall(): Promise<AgentIntegrationResult> {

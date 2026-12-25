@@ -1,9 +1,16 @@
 import { sha256Hex } from "./sha256";
-import { getNodePath } from "./node-compat";
+import { getNodeFs, getNodePath } from "./node-compat";
 
 export function canonicalVaultPath(vaultPath: string): string {
+  const fs = getNodeFs();
   const path = getNodePath();
-  const normalized = path.resolve(vaultPath).replace(/\\/g, "/");
+  let resolved: string;
+  try {
+    resolved = fs.realpathSync(vaultPath);
+  } catch {
+    resolved = path.resolve(vaultPath);
+  }
+  const normalized = resolved.replace(/\\/g, "/");
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 

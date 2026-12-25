@@ -23,6 +23,7 @@ from .protocol import (
     validate_answer_params,
     validate_answer_start_params,
     validate_answer_status_params,
+    validate_llm_secrets_params,
     validate_mcp_secrets_params,
 )
 from .runtime import atomic_write_json, vault_id
@@ -50,6 +51,7 @@ _PARAM_VALIDATORS = {
     "answer_continue": validate_answer_continue_params,
     "answer_cancel": validate_answer_cancel_params,
     "answer_status": validate_answer_status_params,
+    "set_llm_secrets": validate_llm_secrets_params,
     "set_mcp_secrets": validate_mcp_secrets_params,
 }
 
@@ -110,7 +112,9 @@ class RequestHandler(socketserver.StreamRequestHandler):
         server: BackendServer | None = None
         incremented = False
         try:
+            self.request.settimeout(5.0)
             line = self.rfile.readline(MAX_MESSAGE_BYTES + 1)
+            self.request.settimeout(None)
             if len(line) > MAX_MESSAGE_BYTES:
                 self._send(
                     False,
@@ -155,6 +159,25 @@ class RequestHandler(socketserver.StreamRequestHandler):
                         )
                         return
                     server._closing = True
+                # Immediately cancel active runs and in-flight MCP calls so
+                # shutdown does not hang waiting for multi-turn loops.
+                try:
+                    closed_runs = server.service.run_registry.close_all() or []
+                    for run in closed_runs:
+                        active_calls = getattr(run.state, "active_calls", None)
+                        if active_calls is not None:
+                            try:
+                                server.service.mcp_host.cancel_pending(active_calls)
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+                try:
+                    cancel_all = getattr(server.service.mcp_host, "cancel_all", None)
+                    if callable(cancel_all):
+                        cancel_all()
+                except Exception:
+                    pass
                 self._send(True, request_id, data={"stopping": True}, method=method)
                 threading.Thread(target=server.shutdown, daemon=True).start()
                 return
@@ -300,11 +323,29 @@ def process_exists(pid: int) -> bool:
         try:
             import ctypes
 
-            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+            kernel32 = ctypes.windll.kernel32
+            kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.GetExitCodeProcess.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_ulong),
+            ]
+            kernel32.GetExitCodeProcess.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+
+            handle = kernel32.OpenProcess(0x1000, False, pid)
             if not handle:
                 return False
-            ctypes.windll.kernel32.CloseHandle(handle)
-            return True
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return False
+                # STILL_ACTIVE == 259; a terminated process with open handles
+                # still returns a valid handle from OpenProcess.
+                return exit_code.value == 259
+            finally:
+                kernel32.CloseHandle(handle)
         except Exception:
             return False
     try:
@@ -496,6 +537,15 @@ def run_server(args: argparse.Namespace) -> int:
         if server_thread.is_alive():
             server.shutdown()
             server_thread.join(timeout=2.0)
+        while True:
+            try:
+                pending_task = server.tasks.get_nowait()
+            except queue.Empty:
+                break
+            pending_task.error = ServiceError(
+                "SERVICE_UNAVAILABLE", "Server is shutting down"
+            )
+            pending_task.done.set()
         server.server_close()
         # Every shutdown path (clean stop, parent disconnect, heartbeat
         # timeout, exception) must tear down MCP sessions/children and runs.

@@ -36,3 +36,7 @@ export function getNodeChildProcess(): typeof import("child_process") {
 export function getNodeNet(): typeof import("net") {
   return lazyRequire<typeof import("net")>("net");
 }
+
+export function getNodeStringDecoder(): typeof import("string_decoder") {
+  return lazyRequire<typeof import("string_decoder")>("string_decoder");
+}

@@ -67,4 +67,54 @@ describe("backend-protocol observability", () => {
       spy.mockRestore();
     }
   });
+
+  it("decodes multi-byte Korean UTF-8 cleanly when split across TCP chunks", async () => {
+    const net = await import("net");
+    const { requestBackend } = await import("../../src/backend-protocol");
+    const korean = "한국어 검색 결과 테스트 ".repeat(10);
+    const server = net.createServer((socket) => {
+      socket.on("data", (data) => {
+        const msg = JSON.parse(data.toString());
+        const full = Buffer.from(
+          JSON.stringify({
+            request_id: msg.request_id,
+            ok: true,
+            data: { text: korean },
+            protocol_version: 1,
+          }) + "\n",
+          "utf8",
+        );
+        // Split right inside a 3-byte Hangul sequence.
+        const idx = full.indexOf(Buffer.from("한", "utf8")) + 1;
+        socket.write(full.subarray(0, idx));
+        setTimeout(() => {
+          socket.write(full.subarray(idx));
+          socket.end();
+        }, 5);
+      });
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const addr = server.address() as { port: number };
+    try {
+      const runtime = {
+        host: "127.0.0.1",
+        port: addr.port,
+        token: "tok",
+        pid: 1,
+        protocol_version: 1,
+        model_id: "t",
+      } as unknown as import("../../src/types").RuntimeInfo;
+      const resp = await requestBackend<{ text: string }>(
+        runtime,
+        "status",
+        {},
+        2000,
+      );
+      expect(resp.data?.text).toBe(korean);
+    } finally {
+      server.close();
+    }
+  });
 });

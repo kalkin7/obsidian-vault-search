@@ -274,7 +274,11 @@ def test_empty_enabled_skills_means_no_active_skills(vault: Path):
     )
     assert registry.catalog_entries() == []
     assert registry.catalog_lines() == []
-    assert registry.status()["active_count"] == 0
+    status = registry.status()
+    assert status["active_count"] == 0
+    # Discovered skills must remain visible in status() so the UI can enable them.
+    assert len(status["skills"]) == 2
+    assert all(item["enabled"] is False for item in status["skills"])
 
 
 def test_none_enabled_skills_keeps_discovered_default(vault: Path):

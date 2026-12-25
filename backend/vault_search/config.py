@@ -11,6 +11,9 @@ from urllib.parse import urlparse
 DEFAULT_INCLUDES = ["**/*.md"]
 DEFAULT_EXCLUDES = [".obsidian/**", "**/node_modules/**"]
 DEFAULT_WIKI_FOLDERS = ["5_Wiki/issues", "5_Wiki/entities", "5_Wiki/decisions"]
+SUPPORTED_LLM_PROVIDERS = frozenset(
+    {"openai", "opencode-go", "command-code", "deepseek"}
+)
 
 # Agent-extension bounds (plan §6.3). A malformed single entry must never
 # prevent the search service from starting: invalid items are dropped and
@@ -252,23 +255,29 @@ def _as_mcp_servers(
                 raise ValueError(f"each arg must be at most {MAX_MCP_ARG_CHARS} chars")
             if any(has_control_chars(a) for a in args):
                 raise ValueError("args contain control characters")
-            cwd_value = str(entry.get("cwd", "vault")).strip() or "vault"
-            if cwd_value == "vault":
+            transport = str(entry.get("transport", "stdio")).lower()
+            if transport not in {"stdio", "http"}:
+                raise ValueError("transport must be 'stdio' or 'http'")
+            if transport == "http":
                 cwd = "vault"
-            elif cwd_value == "plugin":
-                if plugin_path is None or not plugin_path.is_dir():
-                    raise ValueError('cwd="plugin" requires a valid plugin path')
-                cwd = "plugin"
             else:
-                cwd_dir = Path(cwd_value)
-                if not cwd_dir.is_absolute():
-                    raise ValueError("custom cwd must be an absolute directory")
-                if has_control_chars(cwd_value):
-                    raise ValueError("cwd contains control characters")
-                resolved = Path(str(cwd_value))
-                if not (resolved.exists() and resolved.is_dir()):
-                    raise ValueError(f"custom cwd does not exist: {cwd_value}")
-                cwd = str(resolved)
+                cwd_value = str(entry.get("cwd", "vault")).strip() or "vault"
+                if cwd_value == "vault":
+                    cwd = "vault"
+                elif cwd_value == "plugin":
+                    if plugin_path is None or not plugin_path.is_dir():
+                        raise ValueError('cwd="plugin" requires a valid plugin path')
+                    cwd = "plugin"
+                else:
+                    cwd_dir = Path(cwd_value)
+                    if not cwd_dir.is_absolute():
+                        raise ValueError("custom cwd must be an absolute directory")
+                    if has_control_chars(cwd_value):
+                        raise ValueError("cwd contains control characters")
+                    resolved = Path(str(cwd_value))
+                    if not (resolved.exists() and resolved.is_dir()):
+                        raise ValueError(f"custom cwd does not exist: {cwd_value}")
+                    cwd = str(resolved)
             env_names_raw = entry.get("envNames", [])
             if not isinstance(env_names_raw, list):
                 raise ValueError("envNames must be a list of names")
@@ -296,9 +305,6 @@ def _as_mcp_servers(
                 tool_key = str(tool_name)[:256]
                 if policy in {"deny", "ask", "allow"}:
                     tool_policies[tool_key] = str(policy)
-            transport = str(entry.get("transport", "stdio")).lower()
-            if transport not in {"stdio", "http"}:
-                raise ValueError("transport must be 'stdio' or 'http'")
             url = ""
             if transport == "http":
                 raw_url = str(entry.get("url", "")).strip()
@@ -573,7 +579,7 @@ def load_config(
         ),
         config_problems=problems,
     )
-    if cfg.llm_provider not in {"openai", "opencode-go", "deepseek"}:
+    if cfg.llm_provider not in SUPPORTED_LLM_PROVIDERS:
         cfg.llm_provider = "openai"
     if cfg.chunk_overlap >= cfg.chunk_chars:
         raise ValueError("chunkOverlap must be smaller than chunkChars")
