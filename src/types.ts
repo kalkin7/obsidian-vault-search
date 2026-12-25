@@ -130,7 +130,29 @@ export interface VaultSearchSettings {
   enabledSkills: string[];
   /** Migration marker: true once legacy v0.1.59~0.1.63 HTTP URLs have been migrated to secretStorage. */
   mcpHttpUrlsMigrated?: boolean;
+  // --- Mobile snapshot export (Gemini Base + Delta) ---
+  mobileExportEnabled: boolean;
+  mobileSnapshotFolder: string;
+  mobileEmbeddingModel: string;
+  mobileEmbeddingDim: number;
+  mobileExportAutoDebounceSeconds: number;
   settingsVersion?: number;
+}
+
+export interface MobileExportStatus {
+  enabled: boolean;
+  state: "idle" | "exporting" | "ready" | "error";
+  folder: string;
+  embedding_model: string;
+  embedding_dim: number;
+  base_generation: string | null;
+  delta_generation: string | null;
+  file_count: number;
+  chunk_count: number;
+  delta_chunk_count: number;
+  last_exported_at: number | null;
+  last_error: string | null;
+  has_api_key: boolean;
 }
 
 /** Install state of the plugin-side Python backend folder (version match

@@ -47,6 +47,7 @@ from .indexing import IndexManager
 from .kiwi_user_dict import prepare_for_search
 from .llm import ProviderError, create_provider
 from .mcp_host import SERVER_STATE_CONNECTED, McpHost
+from .mobile_export import MobileExportError, MobileExportManager
 from .model_manager import ModelManager
 from .protocol import (
     ProtocolError,
@@ -104,6 +105,7 @@ class SearchService:
         self.mcp_host = McpHost(config.vault_path, config.plugin_path)
         self.skills = SkillRegistry(config.vault_path)
         self.run_registry = AgentRunRegistry()
+        self.mobile_exporter = MobileExportManager(config, self.event_sink)
         # Last provider-facing tool surface measurement (fix §6 status).
         self._last_tool_surface: dict[str, Any] = {
             "discovered_tools": 0,
@@ -404,6 +406,17 @@ class SearchService:
         if method in {"mcp_status", "mcp_refresh", "skills_status", "skills_refresh"}:
             # Extension status/refresh work without the embedding model.
             return self._call_extension_method(method, params)
+        if method == "mobile_export_status":
+            return self.mobile_exporter.status()
+        if method == "export_mobile_snapshot":
+            # Runs outside operation_lock so desktop search stays responsive
+            # while Gemini embedding HTTP batches are in flight.
+            try:
+                return self.mobile_exporter.export(
+                    force_compact=bool(params.get("force_compact", False))
+                )
+            except MobileExportError as exc:
+                raise ServiceError(exc.code, exc.message) from exc
         # answer_status is read-only and must not queue behind answer_start
         if method == "answer_status":
             return self._answer_status(params)
@@ -733,6 +746,7 @@ class SearchService:
 
     def close(self) -> None:
         """Release every extension resource; safe to call multiple times."""
+        self.mobile_exporter.close()
         self.run_registry.close_all()
         self.mcp_host.close()
 
@@ -2063,6 +2077,43 @@ class SearchService:
                     if ch >= " " or ch in "\t\n"
                 )
                 self.config.project_rules = cleaned[:32000]
+        was_mobile_enabled = bool(self.config.mobile_export_enabled)
+        if "mobileExportEnabled" in params:
+            self.config.mobile_export_enabled = bool(params["mobileExportEnabled"])
+        if "mobileSnapshotFolder" in params:
+            folder = (
+                str(params["mobileSnapshotFolder"] or "")
+                .strip()
+                .replace("\\", "/")
+                .strip("/")
+            )
+            if folder:
+                self.config.mobile_snapshot_folder = folder
+        if "mobileEmbeddingModel" in params and str(params["mobileEmbeddingModel"]).strip():
+            self.config.mobile_embedding_model = str(
+                params["mobileEmbeddingModel"]
+            ).strip()[:128]
+        if "mobileEmbeddingDim" in params:
+            try:  # noqa: SIM105
+                self.config.mobile_embedding_dim = max(
+                    64, min(3072, int(params["mobileEmbeddingDim"]))
+                )
+            except (TypeError, ValueError):
+                pass
+        if "mobileExportAutoDebounceSeconds" in params:
+            try:  # noqa: SIM105
+                self.config.mobile_export_auto_debounce_seconds = max(
+                    0.0,
+                    min(600.0, float(params["mobileExportAutoDebounceSeconds"])),
+                )
+            except (TypeError, ValueError):
+                pass
+        if (
+            not was_mobile_enabled
+            and self.config.mobile_export_enabled
+            and self.config.db_path.exists()
+        ):
+            self.mobile_exporter.schedule_export(force_compact=False)
         return {"applied": True, **self.status()}
 
     def _rebuild_all(self) -> dict[str, Any]:
@@ -2071,6 +2122,7 @@ class SearchService:
         result = self.index.rebuild_all()
         self.index_rebuild_reason = None
         self._refresh_index_compatibility()
+        self.mobile_exporter.schedule_export(force_compact=True)
         return result
 
     def _rebuild_vectors(self) -> dict[str, Any]:
@@ -2094,6 +2146,15 @@ class SearchService:
         else:
             self.pending_recovery_warning = None
             self._refresh_index_compatibility()
+            changed = bool(
+                result.get("updated")
+                or result.get("added")
+                or result.get("deleted")
+                or result.get("changed")
+            )
+            snapshot_missing = not self.mobile_exporter.status().get("base_generation")
+            if changed or snapshot_missing:
+                self.mobile_exporter.schedule_export(force_compact=False)
         return result
 
     def _sync_paths(self, changed: list[str], deleted: list[str]) -> dict[str, Any]:
@@ -2109,6 +2170,12 @@ class SearchService:
         else:
             self.pending_recovery_warning = None
             self._refresh_index_compatibility()
+            if (
+                result.get("changed")
+                or result.get("removed_chunks")
+                or result.get("added_chunks")
+            ):
+                self.mobile_exporter.schedule_export(force_compact=False)
         return result
 
     def _run_index_operation(self, state: str, operation: Callable[[], Any]) -> Any:

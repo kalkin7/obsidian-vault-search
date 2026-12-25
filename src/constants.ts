@@ -61,6 +61,12 @@ export const MODEL_PROFILES: Record<
   },
 };
 
+export const GEMINI_EMBEDDING_SECRET_ID = "vault-search-gemini-api-key";
+export const GEMINI_EMBEDDING_ENV = "GEMINI_API_KEY";
+export const GEMINI_EMBEDDING_DEFAULT_MODEL = "gemini-embedding-001";
+export const GEMINI_EMBEDDING_DEFAULT_DIM = 768;
+export const DEFAULT_MOBILE_SNAPSHOT_FOLDER = "AI Vault Search/mobile-index";
+
 export const DEFAULT_SETTINGS: VaultSearchSettings = {
   loadPolicy: "first-search",
   pythonExecutable: "python",
@@ -111,6 +117,11 @@ export const DEFAULT_SETTINGS: VaultSearchSettings = {
   skillsEnabled: false,
   skillRoots: [],
   enabledSkills: [],
+  mobileExportEnabled: false,
+  mobileSnapshotFolder: DEFAULT_MOBILE_SNAPSHOT_FOLDER,
+  mobileEmbeddingModel: GEMINI_EMBEDDING_DEFAULT_MODEL,
+  mobileEmbeddingDim: GEMINI_EMBEDDING_DEFAULT_DIM,
+  mobileExportAutoDebounceSeconds: 45,
 };
 
 export const LLM_PROVIDER_DEFAULTS = {

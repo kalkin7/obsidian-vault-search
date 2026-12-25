@@ -23,8 +23,7 @@
  *    never accumulates.
  */
 
-import { mkdir, readFile, writeFile } from "fs/promises";
-import * as path from "path";
+import { getNodeFsPromises, getNodePath } from "./node-compat";
 
 export const AGENTS_MARKER_START = "<!-- vault-search:start -->";
 export const AGENTS_MARKER_END = "<!-- vault-search:end -->";
@@ -282,7 +281,7 @@ export function updateAgentsFile(
  * never silently treated as absent and overwritten. */
 async function readOptional(target: string): Promise<string | null> {
   try {
-    return await readFile(target, "utf8");
+    return await getNodeFsPromises().readFile(target, "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
     throw error;
@@ -292,7 +291,7 @@ async function readOptional(target: string): Promise<string | null> {
 /** Read for status display: any failure means "absent" (informational only). */
 async function readForStatus(target: string): Promise<string | null> {
   try {
-    return await readFile(target, "utf8");
+    return await getNodeFsPromises().readFile(target, "utf8");
   } catch {
     return null;
   }
@@ -302,6 +301,8 @@ async function writeIfChanged(
   target: string,
   content: string,
 ): Promise<boolean> {
+  const { mkdir, writeFile } = getNodeFsPromises();
+  const path = getNodePath();
   if ((await readOptional(target)) === content) return false;
   await mkdir(path.dirname(target), { recursive: true });
   await writeFile(target, content, "utf8");
@@ -326,6 +327,7 @@ async function installSkill(
 async function installSkills(
   vaultPath: string,
 ): Promise<AgentIntegrationResult["skill"]> {
+  const path = getNodePath();
   let anyWritten = false;
   let anySkipped = false;
   let anyTargets = 0;
@@ -373,6 +375,8 @@ export async function installAgentIntegration(
   vaultPath: string,
   pluginDir: string,
 ): Promise<AgentIntegrationResult> {
+  const { writeFile } = getNodeFsPromises();
+  const path = getNodePath();
   const wrapperPath = path.join(pluginDir, WRAPPER_REL);
   const wrapperChanged = await writeIfChanged(wrapperPath, SEARCH_PS1);
   const wrapper: AgentIntegrationResult["wrapper"] = wrapperChanged
@@ -416,6 +420,7 @@ export async function agentIntegrationStatus(
   vaultPath: string,
   pluginDir: string,
 ): Promise<AgentIntegrationStatus> {
+  const path = getNodePath();
   // Status is informational: unreadable files (permission/sharing) degrade to
   // "absent" rather than failing the settings tab.
   const readFileStatus = async (

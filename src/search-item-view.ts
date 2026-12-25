@@ -6,7 +6,7 @@ import {
   type ViewStateResult,
   type WorkspaceLeaf,
 } from "obsidian";
-import { BackendCallError } from "./backend-manager";
+import { BackendCallError } from "./backend-interface";
 import { AnswerRenderer, toNoteMarkdown } from "./answer-renderer";
 import {
   AnswerSession,
@@ -131,6 +131,7 @@ const SAMPLE_CITATIONS: Citation[] = [
 export interface SearchItemViewOwner {
   app: ItemView["app"];
   settings: VaultSearchSettings;
+  isMobileMode?: boolean;
   backend: {
     status: BackendStatus;
     call<T>(
@@ -994,6 +995,7 @@ export class VaultSearchItemView extends ItemView {
   }
 
   private renderBackendStatus(status: BackendStatus): void {
+    this.statusEl.removeClass("vault-search-error");
     if (status.state === "error") {
       this.statusEl.setText(
         status.error || "검색 서비스를 사용할 수 없습니다.",
@@ -1006,6 +1008,20 @@ export class VaultSearchItemView extends ItemView {
       status.state === "loading_model"
     ) {
       this.statusEl.setText("검색 모델을 로드하고 있습니다…");
+    } else if (status.state === "ready_no_index" && this.owner.isMobileMode) {
+      this.statusEl.setText(
+        "모바일 인덱스가 아직 동기화되지 않았습니다. 데스크톱에서 모바일 스냅샷 내보내기를 켜고 동기화해 주세요.",
+      );
+    } else if (
+      status.state === "ready" &&
+      this.owner.isMobileMode &&
+      status.device === "lexical-only"
+    ) {
+      this.statusEl.setText(
+        "키워드 전용 모드 (Gemini 키 미설정 · 시맨틱 검색 비활성)",
+      );
+    } else if (status.state === "ready") {
+      this.statusEl.setText("");
     }
   }
 

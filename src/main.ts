@@ -1,7 +1,8 @@
-import { FileSystemAdapter, Notice, Plugin, requestUrl, TFile } from "obsidian";
-import { createHash } from "crypto";
-import { randomUUID } from "crypto";
-import * as path from "path";
+import { FileSystemAdapter, Notice, Platform, Plugin, requestUrl, TFile } from "obsidian";
+import { createUuid, sha256Hex } from "./sha256";
+import { getNodePath } from "./node-compat";
+import type { ISearchBackend } from "./backend-interface";
+import { MobileBackendManager } from "./mobile/mobile-backend";
 import {
   agentIntegrationNotice,
   agentIntegrationStatus,
@@ -48,10 +49,13 @@ import { confirmRuntimeInstall } from "./runtime-install-modal";
 import { selectRuntime } from "./runtime-selection";
 import { VaultSearchItemView } from "./search-item-view";
 import {
+  getGeminiApiKey,
   getProviderSecret,
   hasSecretStorage,
   providerEnvironment,
+  setGeminiApiKey,
   setProviderSecret,
+  validateGeminiApiKey,
   validateProviderApiKey,
 } from "./llm-secrets";
 import {
@@ -73,6 +77,7 @@ import type {
   LLMProviderId,
   McpStatusResponse,
   McpToolPolicy,
+  MobileExportStatus,
   SkillsStatusResponse,
 } from "./types";
 import { normalizeProviderModels } from "./model-catalog";
@@ -112,10 +117,21 @@ function normalizeFavoriteModels(
   return out;
 }
 
+function isObsidianMobilePlatform(): boolean {
+  try {
+    return Boolean(Platform?.isMobile);
+  } catch {
+    return false;
+  }
+}
+
 export default class VaultSearchPlugin extends Plugin {
   declare settings: VaultSearchSettings;
   draftSettings!: VaultSearchSettings;
-  backend!: BackendManager;
+  backend!: ISearchBackend;
+  desktopBackend: BackendManager | null = null;
+  mobileBackend: MobileBackendManager | null = null;
+  isMobileMode = false;
   private queue!: VaultEventQueue;
   settingTab!: VaultSearchSettingTab;
   private startupPrepared = false;
@@ -153,20 +169,44 @@ export default class VaultSearchPlugin extends Plugin {
     registerLightningIcon();
     await this.loadSettings();
     const adapter = this.app.vault.adapter;
-    if (!(adapter instanceof FileSystemAdapter)) {
-      new Notice(
-        "Vault Search Service는 데스크톱 파일시스템 볼트만 지원합니다.",
+    this.isMobileMode =
+      isObsidianMobilePlatform() || !(adapter instanceof FileSystemAdapter);
+
+    if (this.isMobileMode) {
+      this.mobileBackend = new MobileBackendManager(
+        this.app,
+        () => this.settings,
+        () => this.getGeminiApiKey(),
+        (provider) => this.getProviderApiKey(provider),
+        (status) => this.handleStatus(status),
       );
+      this.backend = this.mobileBackend;
+      this.initDraft(this.settings);
+      this.settingTab = new VaultSearchSettingTab(this);
+      this.addSettingTab(this.settingTab);
+      this.registerView(
+        VIEW_TYPE_VAULT_AI_SEARCH,
+        (leaf) => new VaultSearchItemView(leaf, this),
+      );
+      this.addRibbonIcon(ICON_LIGHTNING, "Open AI Vault Search", () => {
+        void this.openAiSearchPanel();
+      });
+      this.registerMobileCommands();
+      this.app.workspace.onLayoutReady(() => {
+        void this.mobileBackend?.ensureStarted().catch(() => undefined);
+      });
       return;
     }
-    const vaultPath = adapter.getBasePath();
+
+    const path = getNodePath();
+    const vaultPath = (adapter as FileSystemAdapter).getBasePath();
     const pluginDir = path.join(
       vaultPath,
       this.app.vault.configDir,
       "plugins",
       this.manifest.id,
     );
-    this.backend = new BackendManager(
+    const desktop = new BackendManager(
       vaultPath,
       pluginDir,
       () => this.settings,
@@ -180,9 +220,11 @@ export default class VaultSearchPlugin extends Plugin {
           options,
         ),
     );
+    this.desktopBackend = desktop;
+    this.backend = desktop;
     // Atomically ensure service-config.json exists in sanitized form (safe origins only)
     try {
-      await this.backend.persistServiceConfig();
+      await desktop.persistServiceConfig();
       this.startupConfigSanitized = true;
     } catch {
       this.startupConfigSanitized = false;
@@ -194,9 +236,9 @@ export default class VaultSearchPlugin extends Plugin {
         10000,
       );
     }
-    const machinePython = await this.backend.readMachinePython();
+    const machinePython = await desktop.readMachinePython();
     if (machinePython) this.settings.pythonExecutable = machinePython;
-    else await this.backend.writeMachinePython(this.settings.pythonExecutable);
+    else await desktop.writeMachinePython(this.settings.pythonExecutable);
     await this.refreshBackendInstall();
     this.initDraft(this.settings);
     this.queue = new VaultEventQueue(
@@ -211,24 +253,34 @@ export default class VaultSearchPlugin extends Plugin {
 
     this.registerEvent(
       this.app.vault.on("create", (file) => {
-        if (file instanceof TFile) this.queue.markChanged(file.path);
+        if (file instanceof TFile && !this.isMobileSnapshotPath(file.path)) {
+          this.queue.markChanged(file.path);
+        }
       }),
     );
     this.registerEvent(
       this.app.vault.on("modify", (file) => {
-        if (file instanceof TFile) this.queue.markChanged(file.path);
+        if (file instanceof TFile && !this.isMobileSnapshotPath(file.path)) {
+          this.queue.markChanged(file.path);
+        }
       }),
     );
     this.registerEvent(
       this.app.vault.on("delete", (file) => {
-        if (file instanceof TFile) this.queue.markDeleted(file.path);
+        if (file instanceof TFile && !this.isMobileSnapshotPath(file.path)) {
+          this.queue.markDeleted(file.path);
+        }
       }),
     );
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => {
         if (file instanceof TFile) {
-          this.queue.markDeleted(oldPath);
-          this.queue.markChanged(file.path);
+          if (!this.isMobileSnapshotPath(oldPath)) {
+            this.queue.markDeleted(oldPath);
+          }
+          if (!this.isMobileSnapshotPath(file.path)) {
+            this.queue.markChanged(file.path);
+          }
         }
       }),
     );
@@ -397,6 +449,22 @@ export default class VaultSearchPlugin extends Plugin {
     }
   }
 
+  private getDesktopBackend(): BackendManager | null {
+    if (this.desktopBackend) return this.desktopBackend;
+    if (!this.isMobileMode && this.backend) {
+      return this.backend as unknown as BackendManager;
+    }
+    return null;
+  }
+
+  private requireDesktop(): BackendManager {
+    const desktop = this.getDesktopBackend();
+    if (!desktop) {
+      throw new Error("이 기능은 데스크톱에서만 사용할 수 있습니다.");
+    }
+    return desktop;
+  }
+
   /** Refresh the settings-tab backend install state (installed / version
    *  match). Called on load and after backend (re)provisioning. */
   async refreshBackendInstall(): Promise<void> {
@@ -405,7 +473,9 @@ export default class VaultSearchPlugin extends Plugin {
       version: null,
       expected: this.manifest.version,
     };
-    const version = await this.backend.backendVersion();
+    const desktop = this.getDesktopBackend();
+    if (!desktop) return;
+    const version = await desktop.backendVersion();
     if (version !== null) {
       this.backendInstall = {
         installed: true,
@@ -418,13 +488,90 @@ export default class VaultSearchPlugin extends Plugin {
   async saveSettings(): Promise<void> {
     const { pythonExecutable, ...portable } = this.settings;
     await this.saveData(portable);
-    if (this.backend) {
-      await this.backend.writeMachinePython(pythonExecutable);
+    const desktop = this.getDesktopBackend();
+    if (desktop) {
+      await desktop.writeMachinePython(pythonExecutable);
       // Keep service-config.json in sync with hot changes (model / reasoning
       // effort / provider switches) so a sidecar restart does not reload a
       // stale provider/model from the last spawn.
-      await this.backend.persistServiceConfig();
+      await desktop.persistServiceConfig();
     }
+  }
+
+  getGeminiApiKey(): string {
+    return getGeminiApiKey(this.app);
+  }
+
+  async saveGeminiApiKey(value: string): Promise<void> {
+    return this.enqueueSettingsLock(async () => {
+      if (!hasSecretStorage(this.app)) {
+        throw new Error(
+          "Obsidian 1.11.4 이상에서만 API 키를 보안 저장할 수 있습니다.",
+        );
+      }
+      const secret = value.trim();
+      if (!secret) {
+        setGeminiApiKey(this.app, "");
+        const desktop = this.getDesktopBackend();
+        if (desktop && desktop.status.state !== "stopped") {
+          await desktop.restart();
+        }
+        if (this.mobileBackend) {
+          await this.mobileBackend.ensureStarted().catch(() => undefined);
+        }
+        return;
+      }
+      const probe = await validateGeminiApiKey(
+        secret,
+        this.settings.mobileEmbeddingModel,
+        this.settings.mobileEmbeddingDim,
+      );
+      if (probe.status === "invalid") {
+        throw new Error(
+          `Gemini가 이 API 키를 거부했습니다.${probe.detail ? ` (${probe.detail})` : ""}`,
+        );
+      }
+      setGeminiApiKey(this.app, secret);
+      const desktop = this.getDesktopBackend();
+      if (desktop && desktop.status.state !== "stopped") {
+        await desktop.restart();
+      }
+      if (this.mobileBackend) {
+        await this.mobileBackend.ensureStarted().catch(() => undefined);
+      }
+    });
+  }
+
+  async getMobileExportStatus(): Promise<MobileExportStatus> {
+    return this.requireDesktop().call<MobileExportStatus>(
+      "mobile_export_status",
+      {},
+      15_000,
+    );
+  }
+
+  private isMobileSnapshotPath(filePath: string): boolean {
+    const folder = (this.settings?.mobileSnapshotFolder || "")
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/^\/+|\/+$/g, "");
+    if (!folder) return false;
+    const norm = filePath.replace(/\\/g, "/").replace(/^\/+/, "");
+    return norm === folder || norm.startsWith(`${folder}/`);
+  }
+
+  async exportMobileSnapshot(forceCompact = false): Promise<MobileExportStatus> {
+    await this.applyDraftSettings();
+    return this.requireDesktop().call<MobileExportStatus>(
+      "export_mobile_snapshot",
+      { force_compact: forceCompact },
+      600_000,
+    );
+  }
+
+  async reloadMobileSnapshot(): Promise<void> {
+    if (!this.mobileBackend) return;
+    await this.mobileBackend.reloadSnapshot();
   }
 
   getProviderApiKey(provider: LLMProviderId): string {
@@ -454,7 +601,10 @@ export default class VaultSearchPlugin extends Plugin {
       // Empty value = delete (the settings Delete button): clear the stored
       // secret and restart the sidecar so the cleared key takes effect.
       setProviderSecret(this.app, provider, "");
-      if (this.backend.status.state !== "stopped") await this.backend.restart();
+      const desktop = this.getDesktopBackend();
+      if (desktop && desktop.status.state !== "stopped") {
+        await desktop.restart();
+      }
       return;
     }
     // Probe the real chat endpoint before saving: the models endpoint does
@@ -469,7 +619,10 @@ export default class VaultSearchPlugin extends Plugin {
       );
     }
     setProviderSecret(this.app, provider, secret);
-    if (this.backend.status.state !== "stopped") await this.backend.restart();
+    const desktop = this.getDesktopBackend();
+    if (desktop && desktop.status.state !== "stopped") {
+      await desktop.restart();
+    }
   }
 
   async fetchProviderModels(provider: LLMProviderId): Promise<string[]> {
@@ -631,8 +784,9 @@ export default class VaultSearchPlugin extends Plugin {
       this.draftSettings.answerReasoningEffort = previousDraftReasoning;
       throw err;
     }
-    if (this.backend.status.state !== "stopped") {
-      await this.backend
+    const desktop = this.getDesktopBackend();
+    if (desktop && desktop.status.state !== "stopped") {
+      await desktop
         .call("apply_search_config", hotConfig(this.settings), 30_000)
         .catch(() => undefined);
     }
@@ -692,8 +846,9 @@ export default class VaultSearchPlugin extends Plugin {
       this.draftSettings.answerReasoningEffort = previousDraft;
       throw err;
     }
-    if (this.backend.status.state !== "stopped") {
-      await this.backend
+    const desktop = this.getDesktopBackend();
+    if (desktop && desktop.status.state !== "stopped") {
+      await desktop
         .call("apply_search_config", hotConfig(this.settings), 30_000)
         .catch(() => undefined);
     }
@@ -770,8 +925,9 @@ export default class VaultSearchPlugin extends Plugin {
       this.draftSettings.favoriteAnswerModels = previousDraft;
       throw err;
     }
-    if (this.backend.status.state !== "stopped") {
-      await this.backend
+    const desktop = this.getDesktopBackend();
+    if (desktop && desktop.status.state !== "stopped") {
+      await desktop
         .call("apply_search_config", hotConfig(this.settings), 30_000)
         .catch(() => undefined);
     }
@@ -892,6 +1048,19 @@ export default class VaultSearchPlugin extends Plugin {
     const next = cloneSettings(this.draftSettings);
     const impact = settingsImpact(previous, next);
     if (impact === "none") return;
+    const desktop = this.getDesktopBackend();
+    if (this.isMobileMode || !desktop) {
+      this.settings = next;
+      await this.saveSettings();
+      if (!this.draftDirty) {
+        this.syncDraftTo(this.settings);
+      }
+      if (previous.mobileSnapshotFolder !== next.mobileSnapshotFolder) {
+        await this.mobileBackend?.reloadSnapshot().catch(() => undefined);
+      }
+      for (const view of this.aiSearchViews) view.refreshModelSelector();
+      return;
+    }
     if (
       previous.device !== next.device ||
       previous.engine !== next.engine ||
@@ -899,31 +1068,31 @@ export default class VaultSearchPlugin extends Plugin {
     ) {
       await this.prepareRuntime(next, true);
     }
-    const previousWasRunning = this.backend.status.state !== "stopped";
+    const previousWasRunning = desktop.status.state !== "stopped";
 
     try {
       if (impact === "all" || impact === "vectors" || impact === "restart") {
-        await this.backend.stop();
+        await desktop.stop();
         this.settings = next;
         await this.saveSettings();
-        await this.backend.start(false);
-        await this.backend.waitUntilReady();
+        await desktop.start(false);
+        await desktop.waitUntilReady();
         if (impact === "all")
-          await this.backend.call("rebuild_all", {}, 3_600_000);
+          await desktop.call("rebuild_all", {}, 3_600_000);
         if (impact === "vectors")
-          await this.backend.call("rebuild_vectors", {}, 3_600_000);
+          await desktop.call("rebuild_vectors", {}, 3_600_000);
         if (!previousWasRunning && this.settings.loadPolicy === "manual")
-          await this.backend.stop();
+          await desktop.stop();
       } else {
         this.settings = next;
         await this.saveSettings();
         // Hot settings must reach a live backend even before the model loads
         // (lazy sidecar): the service applies them without the model. Scope
         // changes additionally need a ready index to reconcile.
-        if (this.backend.status.state !== "stopped") {
-          await this.backend.call("apply_search_config", hotConfig(next));
+        if (desktop.status.state !== "stopped") {
+          await desktop.call("apply_search_config", hotConfig(next));
           if (impact === "scope" && this.isReady())
-            await this.backend.call("reconcile", { mode: "fast" }, 600_000);
+            await desktop.call("reconcile", { mode: "fast" }, 600_000);
         }
       }
       if (!this.draftDirty) {
@@ -939,12 +1108,12 @@ export default class VaultSearchPlugin extends Plugin {
         );
       }
     } catch (error) {
-      await this.backend.stop().catch(() => undefined);
+      await desktop.stop().catch(() => undefined);
       this.settings = previous;
       await this.saveSettings();
       if (previousWasRunning) {
-        await this.backend.start(false);
-        await this.backend.waitUntilReady();
+        await desktop.start(false);
+        await desktop.waitUntilReady();
       }
       if (this.draftDirty) this.scheduleDraftApply();
       throw error;
@@ -958,9 +1127,11 @@ export default class VaultSearchPlugin extends Plugin {
   }
 
   async ensureSanitizedConfig(): Promise<void> {
+    const desktop = this.getDesktopBackend();
+    if (this.isMobileMode || !desktop) return;
     if (!this.startupConfigSanitized) {
       try {
-        await this.backend.persistServiceConfig();
+        await desktop.persistServiceConfig();
         this.startupConfigSanitized = true;
       } catch {
         new Notice(
@@ -973,18 +1144,19 @@ export default class VaultSearchPlugin extends Plugin {
   }
 
   async startBackend(): Promise<void> {
+    const desktop = this.requireDesktop();
     await this.ensureSanitizedConfig();
     // If a sidecar is already live (plugin reload, previous Start), attach
     // instead of inspecting Python and killing the process. That hang is
     // what left the Start button spinning.
-    await this.backend.start(false);
-    const state = this.backend.status.state;
+    await desktop.start(false);
+    const state = desktop.status.state;
     if (state === "stopped" || state === "error" || state === "starting") {
       await this.prepareRuntime(this.settings, false);
-      await this.backend.start(false);
+      await desktop.start(false);
     }
     this.settingTab?.display();
-    void this.backend
+    void desktop
       .ensureStarted()
       .then(() => this.completeStartup())
       .catch(
@@ -1007,13 +1179,14 @@ export default class VaultSearchPlugin extends Plugin {
   }
 
   private async installCudaRuntimeInternal(): Promise<void> {
+    const desktop = this.requireDesktop();
     // A usable runtime already proves CUDA availability, and nvidia-smi may be
     // absent from PATH even when the driver works — so validate existing
     // runtimes first and only require the GPU probe when an install is needed.
-    const current = await this.backend.inspectPython(
+    const current = await desktop.inspectPython(
       this.settings.pythonExecutable,
     );
-    const cuda = await this.backend.managedRuntime("cuda");
+    const cuda = await desktop.managedRuntime("cuda");
     if (current?.cudaAvailable || cuda?.cudaAvailable) {
       new Notice(
         current?.cudaAvailable
@@ -1024,18 +1197,18 @@ export default class VaultSearchPlugin extends Plugin {
       this.settingTab?.display();
       return;
     }
-    if (!(await this.backend.hasNvidiaGpu())) {
+    if (!(await desktop.hasNvidiaGpu())) {
       throw new Error("NVIDIA GPU 또는 드라이버를 찾을 수 없습니다.");
     }
     if (!(await confirmRuntimeInstall(this.app, true))) return;
-    const cpu = await this.backend.managedRuntime("cpu");
+    const cpu = await desktop.managedRuntime("cpu");
     const basePython =
       current?.baseExecutable || cpu?.baseExecutable || "python";
     new Notice(
       "CUDA 런타임을 설치하고 있습니다. 수 분 이상 걸릴 수 있습니다.",
       10000,
     );
-    const installed = await this.backend.installManagedRuntime(
+    const installed = await desktop.installManagedRuntime(
       "cuda",
       basePython,
       (text) => {
@@ -1058,25 +1231,25 @@ export default class VaultSearchPlugin extends Plugin {
       return;
     }
     const previous = cloneSettings(this.settings);
-    const wasRunning = this.backend.status.state !== "stopped";
+    const wasRunning = desktop.status.state !== "stopped";
     try {
-      if (wasRunning) await this.backend.stop();
+      if (wasRunning) await desktop.stop();
       this.settings.pythonExecutable = installed.pythonExecutable;
       this.draftSettings.pythonExecutable = installed.pythonExecutable;
       if (wasRunning) {
-        await this.backend.start(false);
-        await this.backend.waitUntilReady();
-        await this.backend.call("rebuild_vectors", {}, 3_600_000);
+        await desktop.start(false);
+        await desktop.waitUntilReady();
+        await desktop.call("rebuild_vectors", {}, 3_600_000);
       }
       await this.saveSettings();
     } catch (error) {
-      await this.backend.stop().catch(() => undefined);
+      await desktop.stop().catch(() => undefined);
       this.settings = previous;
       this.syncDraftTo(previous);
       await this.saveSettings();
       if (wasRunning) {
-        await this.backend.start(false);
-        await this.backend.waitUntilReady();
+        await desktop.start(false);
+        await desktop.waitUntilReady();
       }
       throw error;
     }
@@ -1085,36 +1258,43 @@ export default class VaultSearchPlugin extends Plugin {
   }
 
   async startLazyBackend(): Promise<void> {
+    const desktop = this.requireDesktop();
     await this.ensureSanitizedConfig();
     await this.prepareRuntime(this.settings, false);
-    await this.backend.start(true);
-    await this.backend.waitUntilAvailable();
+    await desktop.start(true);
+    await desktop.waitUntilAvailable();
     this.settingTab?.display();
   }
 
   async ensureSearchStarted(): Promise<void> {
+    const desktop = this.getDesktopBackend();
+    if (this.isMobileMode || !desktop) {
+      await this.backend.ensureStarted();
+      return;
+    }
     await this.ensureSanitizedConfig();
     if (
-      this.backend.status.state === "stopped" ||
-      this.backend.status.state === "error"
+      desktop.status.state === "stopped" ||
+      desktop.status.state === "error"
     ) {
       await this.prepareRuntime(this.settings, false);
     }
-    await this.backend.ensureStarted();
+    await desktop.ensureStarted();
   }
 
   async provisionOnnx(): Promise<void> {
+    const desktop = this.requireDesktop();
     await this.ensureSanitizedConfig();
-    if (this.backend.status.state === "stopped") {
+    if (desktop.status.state === "stopped") {
       await this.prepareRuntime(this.settings, false);
-      await this.backend.start(false);
+      await desktop.start(false);
       try {
-        await this.backend.waitUntilAvailable();
+        await desktop.waitUntilAvailable();
       } catch {
         /* sidecar may be in error state until the derived graph exists */
       }
     }
-    const result = await this.backend.call<{
+    const result = await desktop.call<{
       provisioned: boolean;
       path?: string;
     }>("provision_onnx", {}, 600_000);
@@ -1124,9 +1304,10 @@ export default class VaultSearchPlugin extends Plugin {
   }
 
   async provisionBackend(): Promise<void> {
+    const desktop = this.requireDesktop();
     await this.ensureSanitizedConfig();
-    await this.backend.stop();
-    await this.backend.ensureBackendProvisioned({ force: true });
+    await desktop.stop();
+    await desktop.ensureBackendProvisioned({ force: true });
     await this.refreshBackendInstall();
     new Notice("Python 백엔드를 설치했습니다. 서비스를 재시작합니다.", 8000);
     await this.restartBackend();
@@ -1138,10 +1319,11 @@ export default class VaultSearchPlugin extends Plugin {
     this.settingTab?.display();
   }
   async restartBackend(): Promise<void> {
+    const desktop = this.requireDesktop();
     this.startupPrepared = false;
     await this.ensureSanitizedConfig();
     await this.prepareRuntime(this.settings, false);
-    await this.backend.restart();
+    await desktop.restart();
     await this.completeStartup();
     this.settingTab?.display();
     new Notice("Vault Search Service를 재시작했습니다.");
@@ -1275,7 +1457,7 @@ export default class VaultSearchPlugin extends Plugin {
     if (!content.trim()) {
       throw new Error("AGENTS.md가 비어 있습니다.");
     }
-    const hash = createHash("sha256").update(content, "utf8").digest("hex");
+    const hash = sha256Hex(content);
     this.draftSettings.answerProjectRules = content.slice(0, 32_000);
     this.draftSettings.answerProjectRulesSource = "agents-md";
     this.draftSettings.answerProjectRulesImportedAt = new Date().toISOString();
@@ -1306,7 +1488,7 @@ export default class VaultSearchPlugin extends Plugin {
           toolPolicies: { ...existing.toolPolicies },
         }
       : {
-          id: randomUUID(),
+          id: createUuid(),
           name: `서버 ${(this.draftSettings.mcpServers || []).length + 1}`,
           enabled: true,
           transport: "stdio" as const,
@@ -1317,7 +1499,7 @@ export default class VaultSearchPlugin extends Plugin {
           envNames: [],
           toolPolicies: {},
         };
-    const coordinator = new McpTransactionCoordinator(this);
+    const coordinator = this.createMcpCoordinator();
     new McpServerEditorModal(this, working, {
       hasEnvValue: (name) => this.hasMcpEnvValue(working.id, name),
       hasHttpUrl: () => this.hasMcpHttpUrl(working.id, working.url),
@@ -1329,9 +1511,41 @@ export default class VaultSearchPlugin extends Plugin {
     }).open();
   }
 
+  private createMcpCoordinator(): McpTransactionCoordinator {
+    const desktop = this.requireDesktop();
+    const self = this;
+    return new McpTransactionCoordinator({
+      app: self.app,
+      get draftSettings() {
+        return self.draftSettings;
+      },
+      set draftSettings(v: VaultSearchSettings) {
+        self.draftSettings = v;
+      },
+      get settings() {
+        return self.settings;
+      },
+      set settings(v: VaultSearchSettings) {
+        self.settings = v;
+      },
+      backend: desktop,
+      applyDraftSettings: (options) => self.applyDraftSettings(options),
+      applyDraftSettingsUnlocked: () => self.applyDraftSettingsUnlocked(),
+      saveSettings: () => self.saveSettings(),
+      restoreDraftInPlace: (settings) => self.restoreDraftInPlace(settings),
+      restoreMcpServersInPlace: (servers) =>
+        self.restoreMcpServersInPlace(servers),
+      cancelPendingDraftApply: () => self.cancelPendingDraftApply(),
+      withTransactionLock: (action) => self.withTransactionLock(action),
+      get settingTab() {
+        return self.settingTab;
+      },
+    });
+  }
+
   /** Remove a server in an atomic transaction via the coordinator. */
   async deleteMcpServer(serverId: string): Promise<void> {
-    const coordinator = new McpTransactionCoordinator(this);
+    const coordinator = this.createMcpCoordinator();
     await coordinator.deleteServer(serverId);
   }
 
@@ -1344,20 +1558,20 @@ export default class VaultSearchPlugin extends Plugin {
     // Live rotation: push the fresh snapshot so a connected server picks up
     // the new value without waiting for a settings-triggered restart. The
     // sidecar reconnects only the server whose values changed.
-    await this.backend.sendMcpSecrets().catch(() => undefined);
+    await this.getDesktopBackend()?.sendMcpSecrets().catch(() => undefined);
   }
 
   /** Delete one env value from secret storage and drop it from the sidecar's
    *  in-memory snapshot immediately (fix §5). */
   async removeMcpEnvValue(serverId: string, envName: string): Promise<void> {
     deleteMcpSecret(this.app, serverId, envName);
-    await this.backend.sendMcpSecrets().catch(() => undefined);
+    await this.getDesktopBackend()?.sendMcpSecrets().catch(() => undefined);
   }
 
   /** Best-effort snapshot push after any secret lifecycle change. */
   private async notifyMcpSecretsChanged(): Promise<void> {
     try {
-      await this.backend.sendMcpSecrets();
+      await this.getDesktopBackend()?.sendMcpSecrets();
     } catch {
       /* the next start pushes the snapshot anyway */
     }
@@ -1389,6 +1603,40 @@ export default class VaultSearchPlugin extends Plugin {
       {},
       60_000,
     );
+  }
+
+  private registerMobileCommands(): void {
+    this.addCommand({
+      id: "open-search",
+      name: "Open search",
+      callback: () => this.openSearch(),
+    });
+    this.addCommand({
+      id: "open-ai-search",
+      name: "Open AI Vault Search",
+      callback: () => void this.openAiSearchPanel(),
+    });
+    this.addCommand({
+      id: "ai-vault-search-sample-render",
+      name: "AI Vault Search: 목록 렌더링 샘플 미리보기",
+      callback: () => void this.renderSampleAnswer(),
+    });
+    this.addCommand({
+      id: "search-selected-text",
+      name: "Search selected text",
+      editorCallback: (editor) => this.openSearch(selectedTextQuery(editor)),
+    });
+    this.addCommand({
+      id: "reload-mobile-index",
+      name: "Reload mobile search index",
+      callback: () => {
+        void this.reloadMobileSnapshot()
+          .then(() => new Notice("모바일 검색 인덱스를 다시 불러왔습니다."))
+          .catch((error) =>
+            new Notice(`인덱스 새로고침 실패: ${this.errorMessage(error)}`, 8000),
+          );
+      },
+    });
   }
 
   private registerCommands(): void {
@@ -1463,18 +1711,21 @@ export default class VaultSearchPlugin extends Plugin {
   }
 
   async refreshAgentIntegration(): Promise<void> {
+    const desktop = this.getDesktopBackend();
+    if (!desktop) return;
     this.agentIntegration = await agentIntegrationStatus(
-      this.backend.vaultPath,
-      this.backend.pluginDir,
+      desktop.vaultPath,
+      desktop.pluginDir,
     );
     if (this._unloaded) return;
     this.settingTab?.display();
   }
 
   async runAgentIntegrationInstall(): Promise<AgentIntegrationResult> {
+    const desktop = this.requireDesktop();
     const result = await installAgentIntegration(
-      this.backend.vaultPath,
-      this.backend.pluginDir,
+      desktop.vaultPath,
+      desktop.pluginDir,
     );
     await this.refreshAgentIntegration();
     return result;
@@ -1484,12 +1735,13 @@ export default class VaultSearchPlugin extends Plugin {
     target: VaultSearchSettings,
     interactive: boolean,
   ): Promise<void> {
+    const desktop = this.requireDesktop();
     // Ensure the plugin-side backend matches the manifest before inspecting it:
     // inspectPython resolves vault_search via the backend folder, so a stale
     // (or not-yet-provisioned) folder would be read and every runtime rejected.
-    await this.backend.ensureBackendProvisioned();
-    const cpu = await this.backend.managedRuntime("cpu");
-    const cuda = await this.backend.managedRuntime("cuda");
+    await desktop.ensureBackendProvisioned();
+    const cpu = await desktop.managedRuntime("cpu");
+    const cuda = await desktop.managedRuntime("cuda");
     // Auto mode (empty or "python"): prefer a managed venv runtime so a
     // machine.json drift to an arbitrary system python is ignored; fall back
     // to the PATH python when no managed runtime exists yet. An explicit path
@@ -1498,11 +1750,11 @@ export default class VaultSearchPlugin extends Plugin {
     if (isAutoPython(target.pythonExecutable)) {
       current = cuda || cpu;
       if (!current) {
-        const system = await this.backend.inspectPython("python");
+        const system = await desktop.inspectPython("python");
         if (system) current = system;
       }
     } else {
-      current = await this.backend.inspectPython(target.pythonExecutable);
+      current = await desktop.inspectPython(target.pythonExecutable);
     }
     const choose = (python: string, summary: string) => {
       target.pythonExecutable = python;
@@ -1514,9 +1766,9 @@ export default class VaultSearchPlugin extends Plugin {
     // machine.json default ("python") and can pick a different python than the
     // previous session, which makes GPU/CPU behavior flip between restarts.
     const persist = () =>
-      this.backend.writeMachinePython(target.pythonExecutable);
+      desktop.writeMachinePython(target.pythonExecutable);
 
-    const hasGpu = await this.backend.hasNvidiaGpu();
+    const hasGpu = await desktop.hasNvidiaGpu();
     const selection = selectRuntime(target.device, current, cpu, cuda, hasGpu);
     if (selection.kind === "error") throw new Error(selection.message);
     if (selection.kind === "selected") {
@@ -1566,7 +1818,7 @@ export default class VaultSearchPlugin extends Plugin {
         "CUDA 런타임을 설치하고 있습니다. 수 분 이상 걸릴 수 있습니다.",
         10000,
       );
-      const installed = await this.backend.installManagedRuntime(
+      const installed = await desktop.installManagedRuntime(
         "cuda",
         basePython,
         (text) => {
@@ -1596,14 +1848,23 @@ export default class VaultSearchPlugin extends Plugin {
     this.settingTab?.updateBackendStatus(status);
     this.searchModal?.updateBackendStatus(status);
     for (const view of this.aiSearchViews) view.updateBackendStatus(status);
-    if (status.state === "ready" || status.state === "ready_no_index") {
+    if (
+      !this.isMobileMode &&
+      (status.state === "ready" || status.state === "ready_no_index")
+    ) {
       if (this.startupPrepared) void this.queue?.flush();
       else void this.completeStartup();
     }
   }
 
   private async completeStartup(): Promise<void> {
-    if (this.startupPrepared || this.startupInProgress || !this.isReady())
+    if (
+      this.isMobileMode ||
+      !this.getDesktopBackend() ||
+      this.startupPrepared ||
+      this.startupInProgress ||
+      !this.isReady()
+    )
       return;
     this.startupInProgress = true;
     try {

@@ -1,4 +1,4 @@
-import { createHash } from "crypto";
+import { sha256Hex, utf8ByteLength } from "./sha256";
 import type { App, SecretStorage } from "obsidian";
 import type { McpServerSettings } from "./types";
 import {
@@ -23,7 +23,7 @@ export function hasMcpSecretStorage(app: App): boolean {
  *  carry user-chosen strings verbatim, while staying deterministic across
  *  restarts for the same server UUID + name. */
 export function mcpSecretId(serverId: string, envName: string): string {
-  const digest = createHash("sha256").update(envName, "utf8").digest("hex");
+  const digest = sha256Hex(envName);
   return `vault-search-mcp-env-${serverId}-${digest.slice(0, 12)}`;
 }
 
@@ -223,7 +223,7 @@ export function buildMcpSecretPayload(
           http_urls: { ...payloadHttpUrls, [server.id]: "" },
         };
         if (
-          Buffer.byteLength(JSON.stringify(tempPayload), "utf8") >
+          utf8ByteLength(JSON.stringify(tempPayload)) >
           MCP_SECRET_PAYLOAD_LIMIT_BYTES
         ) {
           if (options?.strict) {
@@ -274,7 +274,7 @@ export function buildMcpSecretPayload(
         http_urls: { ...payloadHttpUrls, [server.id]: url },
       };
       if (
-        Buffer.byteLength(JSON.stringify(tempPayload), "utf8") >
+        utf8ByteLength(JSON.stringify(tempPayload)) >
         MCP_SECRET_PAYLOAD_LIMIT_BYTES
       ) {
         if (options?.strict) {
@@ -328,7 +328,7 @@ export function buildMcpSecretPayload(
           http_urls: { ...payloadHttpUrls },
         };
         if (
-          Buffer.byteLength(JSON.stringify(tempPayload), "utf8") >
+          utf8ByteLength(JSON.stringify(tempPayload)) >
           MCP_SECRET_PAYLOAD_LIMIT_BYTES
         ) {
           if (options?.strict) {

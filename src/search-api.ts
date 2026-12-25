@@ -1,4 +1,4 @@
-import { BackendCallError } from "./backend-manager";
+import { BackendCallError } from "./backend-interface";
 import type { BackendStatus, SearchResult } from "./types";
 
 export interface SearchApiBackend {

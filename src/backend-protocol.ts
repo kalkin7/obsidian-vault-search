@@ -1,5 +1,5 @@
-import * as net from "net";
-import { randomUUID } from "crypto";
+import { getNodeNet } from "./node-compat";
+import { createUuid } from "./sha256";
 import type { BackendResponse, RuntimeInfo } from "./types";
 import { PROTOCOL_VERSION } from "./constants";
 
@@ -82,13 +82,13 @@ export function requestBackend<T>(
   timeoutMs = 3000,
 ): Promise<BackendResponse<T>> {
   return new Promise((resolve, reject) => {
-    const requestId = randomUUID();
+    const requestId = createUuid();
     const start = Date.now();
     let stage: "connect" | "write" | "read" | "close" | "timeout" = "connect";
     const host = runtime.host || "127.0.0.1";
     const port = runtime.port;
     const pid = runtime.pid;
-    const socket = net.createConnection({ host, port });
+    const socket = getNodeNet().createConnection({ host, port });
     let buffer = "";
     let settled = false;
     const logSafe = (event: string, data: Record<string, unknown>) => {

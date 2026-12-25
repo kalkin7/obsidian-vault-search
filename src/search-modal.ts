@@ -1,6 +1,7 @@
 import { Modal } from "obsidian";
 import { SearchSession, type SearchSessionState } from "./search-session";
 import { SearchResultView, type SearchResultLocation } from "./search-result-view";
+import type { ISearchBackend } from "./backend-interface";
 import type { BackendStatus, SearchResult } from "./types";
 import { SearchApi } from "./search-api";
 import {
@@ -12,11 +13,8 @@ import {
 
 export interface SearchModalOwner {
   app: Modal["app"];
-  backend: {
-    status: BackendStatus;
-    ensureStarted(): Promise<void>;
-    call<T>(method: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<T>;
-  };
+  backend: ISearchBackend;
+  isMobileMode?: boolean;
   ensureSearchStarted(): Promise<void>;
   openSearchResult(location: SearchResultLocation): Promise<void>;
   openSearchSettings(): void;
@@ -167,6 +165,19 @@ export class VaultSearchModal extends Modal {
       this.statusEl.addClass("vault-search-error");
     } else if (status.state === "stopped") {
       this.statusEl.setText("검색 서비스가 중지되어 있습니다.");
+    } else if (status.state === "ready_no_index" && this.owner.isMobileMode) {
+      this.statusEl.setText(
+        "모바일 인덱스가 아직 동기화되지 않았습니다. 데스크톱에서 모바일 스냅샷 내보내기를 켜고 동기화해 주세요.",
+      );
+      this.statusEl.addClass("vault-search-error");
+    } else if (
+      status.state === "ready" &&
+      this.owner.isMobileMode &&
+      status.device === "lexical-only"
+    ) {
+      this.statusEl.setText(
+        "키워드 전용 모드 (Gemini API 키를 설정하면 시맨틱 하이브리드 검색이 활성화됩니다)",
+      );
     } else {
       this.statusEl.setText("");
     }

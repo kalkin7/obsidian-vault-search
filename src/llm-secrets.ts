@@ -1,6 +1,10 @@
 import { requestUrl, type App, type SecretStorage } from "obsidian";
 import type { LLMProviderId } from "./types";
 import {
+  GEMINI_EMBEDDING_DEFAULT_DIM,
+  GEMINI_EMBEDDING_DEFAULT_MODEL,
+  GEMINI_EMBEDDING_ENV,
+  GEMINI_EMBEDDING_SECRET_ID,
   LLM_CHAT_ENDPOINTS,
   LLM_CLIENT_USER_AGENT,
   LLM_PROVIDER_DEFAULTS,
@@ -35,6 +39,20 @@ export function setProviderSecret(
   secretStorage.setSecret(LLM_SECRET_IDS[provider], secret.trim());
 }
 
+export function getGeminiApiKey(app: App): string {
+  return storage(app)?.getSecret(GEMINI_EMBEDDING_SECRET_ID)?.trim() || "";
+}
+
+export function setGeminiApiKey(app: App, secret: string): void {
+  const secretStorage = storage(app);
+  if (!secretStorage) {
+    throw new Error(
+      "이 버전의 Obsidian은 보안 키 저장소를 지원하지 않습니다. Obsidian 1.11.4 이상이 필요합니다.",
+    );
+  }
+  secretStorage.setSecret(GEMINI_EMBEDDING_SECRET_ID, secret.trim());
+}
+
 export function providerEnvironment(app: App): Record<string, string> {
   const environment: Record<string, string> = {};
   const secretStorage = storage(app);
@@ -46,6 +64,10 @@ export function providerEnvironment(app: App): Record<string, string> {
     if (stored !== null) {
       environment[LLM_PROVIDER_DEFAULTS[provider].env] = stored.trim();
     }
+  }
+  const geminiStored = secretStorage.getSecret(GEMINI_EMBEDDING_SECRET_ID);
+  if (geminiStored !== null) {
+    environment[GEMINI_EMBEDDING_ENV] = geminiStored.trim();
   }
   return environment;
 }
@@ -187,6 +209,61 @@ export async function validateProviderApiKey(
       response.status === 404 ||
       response.status === 422
     ) {
+      return { status: "rejected", detail };
+    }
+    return { status: "unverified", detail };
+  } catch (error) {
+    return {
+      status: "unverified",
+      detail: error instanceof Error ? error.message : "",
+    };
+  }
+}
+
+export async function validateGeminiApiKey(
+  apiKey: string,
+  model: string = GEMINI_EMBEDDING_DEFAULT_MODEL,
+  dim: number = GEMINI_EMBEDDING_DEFAULT_DIM,
+): Promise<ProviderKeyProbe> {
+  const key = apiKey.trim();
+  if (!key) {
+    return { status: "invalid", detail: "API key is empty" };
+  }
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:embedContent`;
+  const body = JSON.stringify({
+    model: `models/${model}`,
+    content: { parts: [{ text: "hi" }] },
+    taskType: "RETRIEVAL_QUERY",
+    outputDimensionality: dim,
+  });
+  try {
+    const response = await requestUrl({
+      url,
+      method: "POST",
+      contentType: "application/json",
+      headers: {
+        "x-goog-api-key": key,
+        "User-Agent": LLM_CLIENT_USER_AGENT,
+      },
+      body,
+      throw: false,
+    });
+    const detail = errorDetail(response);
+    if (response.status >= 200 && response.status < 400) {
+      return { status: "valid", detail: "" };
+    }
+    const lowered = detail.toLowerCase();
+    if (
+      response.status === 401 ||
+      response.status === 403 ||
+      (response.status === 400 &&
+        (lowered.includes("api_key_invalid") ||
+          lowered.includes("api key not valid") ||
+          lowered.includes("api key expired")))
+    ) {
+      return { status: "invalid", detail };
+    }
+    if (response.status === 400 || response.status === 404 || response.status === 422) {
       return { status: "rejected", detail };
     }
     return { status: "unverified", detail };

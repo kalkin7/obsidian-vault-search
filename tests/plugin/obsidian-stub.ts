@@ -26,6 +26,17 @@ export class Notice {
 
 export function setIcon(_el: unknown, _icon: string): void {}
 
+export const Platform = {
+  isMobile: false,
+  isDesktop: true,
+};
+
+export class FileSystemAdapter {
+  getBasePath(): string {
+    return "";
+  }
+}
+
 class StubElement {
   tag = "div";
   children: StubElement[] = [];

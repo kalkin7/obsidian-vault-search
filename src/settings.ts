@@ -62,6 +62,12 @@ const HOT_KEYS: (keyof VaultSearchSettings)[] = [
   // Project rules ride the hot config path (system-instruction section).
   "answerProjectRules",
   "answerProjectRulesSource",
+  // Mobile snapshot export settings hot-update without restarting the sidecar.
+  "mobileExportEnabled",
+  "mobileSnapshotFolder",
+  "mobileEmbeddingModel",
+  "mobileEmbeddingDim",
+  "mobileExportAutoDebounceSeconds",
 ];
 
 function equal(a: unknown, b: unknown): boolean {
@@ -143,11 +149,16 @@ export function hotConfig(
     answerDeepMaxTurns: settings.answerDeepMaxTurns,
     answerDeepMaxToolCallsPerTurn: settings.answerDeepMaxToolCallsPerTurn,
     answerProjectRules: settings.answerProjectRules,
+    mobileExportEnabled: settings.mobileExportEnabled,
+    mobileSnapshotFolder: settings.mobileSnapshotFolder,
+    mobileEmbeddingModel: settings.mobileEmbeddingModel,
+    mobileEmbeddingDim: settings.mobileEmbeddingDim,
+    mobileExportAutoDebounceSeconds: settings.mobileExportAutoDebounceSeconds,
   };
 }
 
 /** Latest settings layout version. Bump when legacy defaults need to migrate. */
-export const SETTINGS_VERSION = 3;
+export const SETTINGS_VERSION = 4;
 const LEGACY_DEFAULT_TOP = { bm25TopK: 30, vectorTopK: 30, finalTopK: 20 };
 
 /** Migrate untouched legacy defaults to the benchmarked defaults.
@@ -178,32 +189,47 @@ export function migrateSettings(settings: VaultSearchSettings): boolean {
       : [];
     changed = true;
   }
-  if ((settings.settingsVersion ?? 0) >= SETTINGS_VERSION) return changed;
-  const top = {
-    bm25TopK: settings.bm25TopK,
-    vectorTopK: settings.vectorTopK,
-    finalTopK: settings.finalTopK,
-  };
-  const untouched =
-    top.bm25TopK === LEGACY_DEFAULT_TOP.bm25TopK &&
-    top.vectorTopK === LEGACY_DEFAULT_TOP.vectorTopK &&
-    top.finalTopK === LEGACY_DEFAULT_TOP.finalTopK;
-  if (untouched) {
-    settings.bm25TopK = 80;
-    settings.vectorTopK = 80;
-    settings.finalTopK = 40;
+  const initialVersion = settings.settingsVersion ?? 0;
+  if (initialVersion < 3) {
+    // v1/v2 legacy default upgrades: only apply when upgrading from pre-v3
+    // so existing v3 users keep explicit modelIdleTimeoutSeconds = 0 and
+    // custom top-K values when upgrading to v4.
+    const top = {
+      bm25TopK: settings.bm25TopK,
+      vectorTopK: settings.vectorTopK,
+      finalTopK: settings.finalTopK,
+    };
+    const untouched =
+      top.bm25TopK === LEGACY_DEFAULT_TOP.bm25TopK &&
+      top.vectorTopK === LEGACY_DEFAULT_TOP.vectorTopK &&
+      top.finalTopK === LEGACY_DEFAULT_TOP.finalTopK;
+    if (untouched) {
+      settings.bm25TopK = 80;
+      settings.vectorTopK = 80;
+      settings.finalTopK = 40;
+      changed = true;
+    }
+    if (settings.modelIdleTimeoutSeconds === 0) {
+      settings.modelIdleTimeoutSeconds = 300;
+      changed = true;
+    }
+  }
+  if (initialVersion < 4) {
+    // v4: mobile snapshot export fields (opt-in, off by default).
+    settings.mobileExportEnabled = settings.mobileExportEnabled ?? false;
+    settings.mobileSnapshotFolder =
+      settings.mobileSnapshotFolder || "AI Vault Search/mobile-index";
+    settings.mobileEmbeddingModel =
+      settings.mobileEmbeddingModel || "gemini-embedding-001";
+    settings.mobileEmbeddingDim = Number(settings.mobileEmbeddingDim) || 768;
+    const debounce = Number(settings.mobileExportAutoDebounceSeconds);
+    settings.mobileExportAutoDebounceSeconds =
+      Number.isFinite(debounce) && debounce >= 0 ? debounce : 45;
     changed = true;
   }
-  // The legacy default for the idle-unload timeout was 0 (model stays
-  // resident). A stored 0 is indistinguishable from an untouched default, so
-  // upgrade it to the new 300 s default; users who want the model resident
-  // can set 0 again explicitly.
-  if (settings.modelIdleTimeoutSeconds === 0) {
-    settings.modelIdleTimeoutSeconds = 300;
-    changed = true;
-  }
+  if (initialVersion >= SETTINGS_VERSION) return changed;
   settings.settingsVersion = SETTINGS_VERSION;
-  return changed;
+  return true;
 }
 
 /** Whether the stored pythonExecutable means "auto": an empty value or the

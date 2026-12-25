@@ -1,6 +1,5 @@
-import { randomUUID } from "crypto";
-
-import { BackendCallError } from "./backend-manager";
+import { createUuid } from "./sha256";
+import { BackendCallError } from "./backend-interface";
 import type {
   AnswerResult,
   AnswerState,
@@ -358,7 +357,7 @@ export class AnswerSession {
     query: string,
     conversation: AnswerConversationMessage[],
   ): Promise<void> {
-    const runId = randomUUID();
+    const runId = createUuid();
     this.activeRunId = runId;
     const startParams = {
       query,

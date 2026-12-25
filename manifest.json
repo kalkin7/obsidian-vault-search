@@ -5,5 +5,5 @@
   "minAppVersion": "1.11.4",
   "description": "Runs a local hybrid-search backend for the vault and exposes it to CLI tools; a CLI can also start a standalone service when Obsidian is closed.",
   "author": "K_Notes",
-  "isDesktopOnly": true
+  "isDesktopOnly": false
 }

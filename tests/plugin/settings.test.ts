@@ -249,4 +249,24 @@ describe("agent extension settings", () => {
     const current = { ...DEFAULT_SETTINGS, settingsVersion: SETTINGS_VERSION };
     expect(migrateSettings(current)).toBe(false);
   });
+
+  it("preserves explicit v3 desktop overrides (idle timeout 0, custom top-K, debounce 0) on v4 upgrade", () => {
+    const v3 = {
+      ...DEFAULT_SETTINGS,
+      settingsVersion: 3,
+      bm25TopK: 30,
+      vectorTopK: 30,
+      finalTopK: 20,
+      modelIdleTimeoutSeconds: 0,
+      mobileExportAutoDebounceSeconds: 0,
+    };
+    const changed = migrateSettings(v3);
+    expect(changed).toBe(true);
+    expect(v3.settingsVersion).toBe(SETTINGS_VERSION);
+    expect(v3.bm25TopK).toBe(30);
+    expect(v3.vectorTopK).toBe(30);
+    expect(v3.finalTopK).toBe(20);
+    expect(v3.modelIdleTimeoutSeconds).toBe(0);
+    expect(v3.mobileExportAutoDebounceSeconds).toBe(0);
+  });
 });

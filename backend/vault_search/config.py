@@ -102,6 +102,12 @@ class SearchConfig:
     skill_roots: list[SkillRootConfig] = field(default_factory=list)
     enabled_skills: set[str] = field(default_factory=set)
     plugin_path: Path | None = None
+    # --- Mobile snapshot export (Gemini Base + Delta) ---
+    mobile_export_enabled: bool = False
+    mobile_snapshot_folder: str = "AI Vault Search/mobile-index"
+    mobile_embedding_model: str = "gemini-embedding-001"
+    mobile_embedding_dim: int = 768
+    mobile_export_auto_debounce_seconds: float = 45.0
     # Human-readable problems for dropped/isolated config entries (never fatal).
     config_problems: list[str] = field(default_factory=list)
 
@@ -543,6 +549,28 @@ def load_config(
         skill_roots=skill_roots,
         enabled_skills=enabled_skills,
         plugin_path=plugin_path,
+        mobile_export_enabled=bool(raw.get("mobileExportEnabled", False)),
+        mobile_snapshot_folder=(
+            str(raw.get("mobileSnapshotFolder") or "AI Vault Search/mobile-index")
+            .strip()
+            .replace("\\", "/")
+            .strip("/")
+            or "AI Vault Search/mobile-index"
+        ),
+        mobile_embedding_model=(
+            str(raw.get("mobileEmbeddingModel") or "gemini-embedding-001").strip()[:128]
+            or "gemini-embedding-001"
+        ),
+        mobile_embedding_dim=max(
+            64, min(3072, _as_int(raw.get("mobileEmbeddingDim"), 768))
+        ),
+        mobile_export_auto_debounce_seconds=max(
+            0.0,
+            min(
+                600.0,
+                _as_float(raw.get("mobileExportAutoDebounceSeconds"), 45.0),
+            ),
+        ),
         config_problems=problems,
     )
     if cfg.llm_provider not in {"openai", "opencode-go", "deepseek"}:

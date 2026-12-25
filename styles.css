@@ -1176,3 +1176,38 @@ input.vault-answer-task-checkbox:disabled {
  gap: 6px;
  margin-bottom: 8px;
 }
+
+/* Mobile responsiveness */
+.is-mobile .vault-search-settings-tabs {
+ overflow-x: auto;
+ flex-wrap: nowrap;
+ -webkit-overflow-scrolling: touch;
+}
+.is-mobile .vault-search-settings-tab {
+ flex: 0 0 auto;
+ min-height: 36px;
+ padding: 6px 14px;
+}
+.is-mobile .vault-search-modal {
+ width: 96vw;
+ max-width: 96vw;
+}
+.is-mobile .vault-search-action-btn {
+ min-height: 36px;
+ padding: 6px 12px;
+}
+@media (max-width: 600px) {
+ .vault-search-status-card {
+  gap: 12px;
+  padding: 10px 12px;
+ }
+ .vault-search-status-last {
+  margin-left: 0;
+  text-align: left;
+  width: 100%;
+ }
+ .vault-search-modal-actions {
+  flex-wrap: wrap;
+  gap: 8px;
+ }
+}

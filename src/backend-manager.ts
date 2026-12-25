@@ -1,23 +1,24 @@
-import {
-  type ChildProcessWithoutNullStreams,
-  execFile,
-  spawn,
-} from "child_process";
-import { createWriteStream, existsSync } from "fs";
-import { mkdir, readFile, readdir, rename, rm, writeFile } from "fs/promises";
-import * as path from "path";
-import AdmZip from "adm-zip";
+import type { ChildProcessWithoutNullStreams } from "child_process";
+import { strFromU8, unzipSync } from "fflate";
 import { requestUrl } from "obsidian";
+import {
+  getNodeChildProcess,
+  getNodeFs,
+  getNodeFsPromises,
+  getNodePath,
+} from "./node-compat";
+import { BackendCallError, type ISearchBackend } from "./backend-interface";
+export { BackendCallError };
 
-/** Sidecar environment names for the LLM provider keys. They must come
- *  exclusively from Obsidian secret storage — a stale OPENAI_API_KEY /
- *  OPENCODE_GO_API_KEY / DEEPSEEK_API_KEY inherited from the host process
- *  would otherwise reach the sidecar and surface as a confusing "Provider
- *  authentication failed". */
+/** Sidecar environment names for the LLM/embedding provider keys. They must
+ *  come exclusively from Obsidian secret storage — a stale key inherited from
+ *  the host process would otherwise reach the sidecar and surface as a
+ *  confusing authentication error. */
 const PROVIDER_ENV_VARS = [
   "OPENAI_API_KEY",
   "OPENCODE_GO_API_KEY",
   "DEEPSEEK_API_KEY",
+  "GEMINI_API_KEY",
 ] as const;
 import type {
   BackendResponse,
@@ -53,7 +54,7 @@ interface MachineConfig {
   runtimes?: Partial<Record<"cpu" | "cuda", string>>;
 }
 
-export class BackendManager {
+export class BackendManager implements ISearchBackend {
   private child: ChildProcessWithoutNullStreams | null = null;
   private runtime: RuntimeInfo | null = null;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
@@ -85,16 +86,16 @@ export class BackendManager {
     return vaultDataDir(this.vaultPath);
   }
   get runtimePath(): string {
-    return path.join(this.dataDir, "runtime.json");
+    return getNodePath().join(this.dataDir, "runtime.json");
   }
   get configPath(): string {
-    return path.join(this.dataDir, "service-config.json");
+    return getNodePath().join(this.dataDir, "service-config.json");
   }
   get machinePath(): string {
-    return path.join(this.dataDir, "machine.json");
+    return getNodePath().join(this.dataDir, "machine.json");
   }
   get backendRoot(): string {
-    return path.join(this.pluginDir, "backend");
+    return getNodePath().join(this.pluginDir, "backend");
   }
   get status(): BackendStatus {
     return { ...this.statusValue };
@@ -108,7 +109,7 @@ export class BackendManager {
   async readMachineConfig(): Promise<MachineConfig> {
     try {
       return JSON.parse(
-        await readFile(this.machinePath, "utf8"),
+        await getNodeFsPromises().readFile(this.machinePath, "utf8"),
       ) as MachineConfig;
     } catch {
       return {};
@@ -136,6 +137,8 @@ export class BackendManager {
   private async updateMachineConfig(
     change: (config: MachineConfig) => void,
   ): Promise<void> {
+    const { mkdir, rename, rm, writeFile } = getNodeFsPromises();
+    const { existsSync } = getNodeFs();
     const operation = this.machineWrite.then(async () => {
       await mkdir(this.dataDir, { recursive: true });
       const config = await this.readMachineConfig();
@@ -257,6 +260,9 @@ export class BackendManager {
     basePython: string,
     progress: (text: string) => void,
   ): Promise<PythonRuntimeInfo> {
+    const path = getNodePath();
+    const { existsSync } = getNodeFs();
+    const { spawn } = getNodeChildProcess();
     const script = path.join(this.backendRoot, "setup-runtime.ps1");
     if (!existsSync(script))
       throw new Error(`Runtime installer is missing: ${script}`);
@@ -370,6 +376,7 @@ export class BackendManager {
     timeout: number,
     extraEnv?: Record<string, string>,
   ): Promise<string> {
+    const { execFile } = getNodeChildProcess();
     return new Promise((resolve, reject) => {
       execFile(
         executable,
@@ -387,8 +394,8 @@ export class BackendManager {
 
   private async readBackendVersion(): Promise<string | null> {
     try {
-      const content = await readFile(
-        path.join(this.backendRoot, "vault_search", "__init__.py"),
+      const content = await getNodeFsPromises().readFile(
+        getNodePath().join(this.backendRoot, "vault_search", "__init__.py"),
         "utf8",
       );
       const match = /__version__\s*=\s*["']([^"']+)["']/.exec(content);
@@ -421,6 +428,9 @@ export class BackendManager {
   }
 
   private async provisionBackendFiles(force: boolean): Promise<boolean> {
+    const path = getNodePath();
+    const { existsSync } = getNodeFs();
+    const { mkdir, readdir, rename, rm, writeFile } = getNodeFsPromises();
     const current = await this.readBackendVersion();
     if (!force && current === this.manifestVersion) return true;
     // A still-running older plugin must not download its GitHub zip over a
@@ -475,26 +485,26 @@ export class BackendManager {
       );
     }
 
-    const zip = new AdmZip(Buffer.from(response.arrayBuffer));
-    const entries = zip.getEntries();
-    const backendEntries = entries.filter((e) => {
-      const norm = e.entryName.replace(/\\/g, "/");
-      return norm.startsWith("backend/") && !e.isDirectory;
+    const files = unzipSync(new Uint8Array(response.arrayBuffer));
+    const entryNames = Object.keys(files);
+    const backendEntryNames = entryNames.filter((rawName) => {
+      const norm = rawName.replace(/\\/g, "/");
+      return norm.startsWith("backend/") && !norm.endsWith("/");
     });
-    if (backendEntries.length === 0) {
+    if (backendEntryNames.length === 0) {
       throw new Error("릴리스 zip에 backend/ 폴더가 없습니다");
     }
 
     // Integrity check: the downloaded backend must report the same version the
     // plugin expects. A stale or tampered zip (even from the same URL) would
     // otherwise install code that inspectPython then rejects — or worse.
-    const initEntry = entries.find(
-      (e) =>
-        e.entryName.replace(/\\/g, "/") === "backend/vault_search/__init__.py",
+    const initEntryName = entryNames.find(
+      (rawName) =>
+        rawName.replace(/\\/g, "/") === "backend/vault_search/__init__.py",
     );
-    const versionMatch = initEntry
+    const versionMatch = initEntryName
       ? /__version__\s*=\s*["']([^"']+)["']/.exec(
-          initEntry.getData().toString("utf8"),
+          strFromU8(files[initEntryName]),
         )
       : null;
     if (!versionMatch || versionMatch[1] !== this.manifestVersion) {
@@ -510,18 +520,18 @@ export class BackendManager {
     );
     const tempBackend = path.join(tempRoot, "backend");
     try {
-      for (const entry of backendEntries) {
-        const norm = entry.entryName.replace(/\\/g, "/");
+      for (const entryName of backendEntryNames) {
+        const norm = entryName.replace(/\\/g, "/");
         const rel = norm.slice("backend/".length);
         const dest = path.resolve(tempBackend, rel);
         const inside = path.relative(tempBackend, dest);
         if (path.isAbsolute(rel) || inside === "" || inside.startsWith("..")) {
           throw new Error(
-            `안전하지 않은 zip 항목이 감지되어 중단합니다: ${entry.entryName}`,
+            `안전하지 않은 zip 항목이 감지되어 중단합니다: ${entryName}`,
           );
         }
         await mkdir(path.dirname(dest), { recursive: true });
-        await writeFile(dest, entry.getData());
+        await writeFile(dest, files[entryName]);
       }
 
       const backup = path.join(this.pluginDir, `backend.bak.${Date.now()}`);
@@ -575,6 +585,10 @@ export class BackendManager {
     lazyOverride: boolean | undefined,
     generation: number,
   ): Promise<void> {
+    const path = getNodePath();
+    const { createWriteStream, existsSync } = getNodeFs();
+    const { mkdir } = getNodeFsPromises();
+    const { spawn } = getNodeChildProcess();
     this.stopping = false;
     this.setStatus({ state: "starting" });
     await mkdir(this.dataDir, { recursive: true });
@@ -747,6 +761,8 @@ export class BackendManager {
   }
 
   async stop(preserveAttached = false): Promise<void> {
+    const { execFile } = getNodeChildProcess();
+    const { rm } = getNodeFsPromises();
     this.stopping = true;
     ++this.startGeneration;
     const installer = this.runtimeInstaller;
@@ -957,6 +973,7 @@ export class BackendManager {
   }
 
   private async writeServiceConfig(lazyOverride?: boolean): Promise<void> {
+    const { rename, rm, writeFile } = getNodeFsPromises();
     const settings = this.getSettings();
     // The fetched-model cache is plugin-side bookkeeping; keep it out of the
     // sidecar config file.
@@ -1136,7 +1153,7 @@ export class BackendManager {
   private async readRuntime(): Promise<RuntimeInfo | null> {
     try {
       return JSON.parse(
-        await readFile(this.runtimePath, "utf8"),
+        await getNodeFsPromises().readFile(this.runtimePath, "utf8"),
       ) as RuntimeInfo;
     } catch {
       return null;
@@ -1206,7 +1223,7 @@ export class BackendManager {
     }
     if (runtime.owner === "standalone" && preserveAttached && authentic) return;
     if (!authentic) {
-      await rm(this.runtimePath, { force: true }).catch(() => undefined);
+      await getNodeFsPromises().rm(this.runtimePath, { force: true }).catch(() => undefined);
       return;
     }
     try {
@@ -1223,7 +1240,7 @@ export class BackendManager {
         `Existing Vault Search backend did not stop: PID ${runtime.pid}`,
       );
     }
-    await rm(this.runtimePath, { force: true });
+    await getNodeFsPromises().rm(this.runtimePath, { force: true });
   }
 
   private pidRunning(pid: number): boolean {
@@ -1260,14 +1277,4 @@ function compareDottedVersion(a: string, b: string): number {
     if (delta) return delta;
   }
   return 0;
-}
-
-export class BackendCallError extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-    readonly details?: unknown,
-  ) {
-    super(message);
-  }
 }

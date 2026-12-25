@@ -1,10 +1,16 @@
 import { Notice, PluginSettingTab, Setting } from "obsidian";
 import type VaultSearchPlugin from "./main";
-import { LLM_PROVIDER_DEFAULTS, MODEL_PROFILES } from "./constants";
+import {
+  DEFAULT_MOBILE_SNAPSHOT_FOLDER,
+  GEMINI_EMBEDDING_DEFAULT_DIM,
+  GEMINI_EMBEDDING_DEFAULT_MODEL,
+  LLM_PROVIDER_DEFAULTS,
+  MODEL_PROFILES,
+} from "./constants";
 import { defaultLoadPolicy, isAutoPython } from "./settings";
 import { agentIntegrationNotice } from "./agent-integration";
 import type { AgentIntegrationStatus } from "./agent-integration";
-import { validateProviderApiKey } from "./llm-secrets";
+import { validateGeminiApiKey, validateProviderApiKey } from "./llm-secrets";
 import type { BackendStatus, LLMProviderId } from "./types";
 import { chooseProviderModel } from "./model-catalog";
 import { renderApiAgentSettings } from "./api-agent-settings";
@@ -93,6 +99,10 @@ export class VaultSearchSettingTab extends PluginSettingTab {
 
   private renderGeneral(parent: HTMLElement): void {
     const status = this.owner.backend?.status || { state: "stopped" as const };
+    if (this.owner.isMobileMode) {
+      this.renderMobileGeneral(parent, status);
+      return;
+    }
     this.heading(parent, "인덱스");
     this.renderStatusCard(parent, status);
 
@@ -181,6 +191,266 @@ export class VaultSearchSettingTab extends PluginSettingTab {
             await this.owner.provisionBackend();
           } catch (error) {
             this.showError(error);
+          }
+        }),
+      );
+
+    this.renderMobileExportSection(parent);
+  }
+
+  private renderMobileGeneral(parent: HTMLElement, status: BackendStatus): void {
+    const draft = this.owner.draftSettings;
+    this.heading(parent, "모바일 검색 인덱스");
+    this.renderStatusCard(parent, status);
+
+    const hasGemini = Boolean(this.owner.getGeminiApiKey?.());
+    new Setting(parent)
+      .setName("검색 모드")
+      .setDesc(
+        hasGemini
+          ? "Gemini API 키가 설정되어 키워드 + 시맨틱 하이브리드 검색이 활성화되어 있습니다."
+          : "Gemini API 키가 없어 키워드 전용 모드로 동작합니다. 키를 입력하면 시맨틱 검색이 켜집니다.",
+      );
+
+    new Setting(parent)
+      .setName("스냅샷 폴더")
+      .setDesc(
+        "데스크톱에서 내보낸 모바일 인덱스가 동기화되는 볼트 상대 경로입니다 (Remotely Save 호환, 숨김 폴더 사용 안 함).",
+      )
+      .addText((text) =>
+        text
+          .setPlaceholder(DEFAULT_MOBILE_SNAPSHOT_FOLDER)
+          .setValue(draft.mobileSnapshotFolder)
+          .onChange((value) => {
+            draft.mobileSnapshotFolder =
+              value.trim() || DEFAULT_MOBILE_SNAPSHOT_FOLDER;
+          }),
+      );
+
+    new Setting(parent)
+      .setName("인덱스 새로고침")
+      .setDesc("동기화된 최신 Base/Delta 스냅샷을 메모리로 다시 불러옵니다.")
+      .addButton((button) =>
+        button
+          .setButtonText("인덱스 다시 불러오기")
+          .setCta()
+          .onClick(async () => {
+            button.setDisabled(true);
+            try {
+              await this.owner.reloadMobileSnapshot();
+              new Notice("모바일 검색 인덱스를 다시 불러왔습니다.");
+              this.display();
+            } catch (error) {
+              this.showError(error);
+            } finally {
+              button.setDisabled(false);
+            }
+          }),
+      );
+
+    this.renderGeminiKeySetting(parent);
+  }
+
+  private renderMobileExportSection(parent: HTMLElement): void {
+    const draft = this.owner.draftSettings;
+    this.heading(parent, "모바일 동기화 인덱스 (Gemini)");
+
+    new Setting(parent)
+      .setName("모바일 스냅샷 자동 내보내기")
+      .setDesc(
+        "활성화하면 인덱스 변경 시 변경된 청크만 Gemini 임베딩 API로 계산해 Base + Delta 스냅샷(파일당 3.9MB 이하)을 볼트 폴더에 자동 저장합니다. 기본값은 꺼짐입니다.",
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(draft.mobileExportEnabled).onChange((value) => {
+          draft.mobileExportEnabled = value;
+          this.display();
+        }),
+      );
+
+    this.renderGeminiKeySetting(parent);
+
+    new Setting(parent)
+      .setName("스냅샷 저장 폴더")
+      .setDesc(
+        "Remotely Save 등에서 .obsidian 동기화를 끄고 있어도 전달되도록 일반 볼트 폴더에 저장합니다 (기본: AI Vault Search/mobile-index).",
+      )
+      .addText((text) =>
+        text
+          .setPlaceholder(DEFAULT_MOBILE_SNAPSHOT_FOLDER)
+          .setValue(draft.mobileSnapshotFolder)
+          .onChange((value) => {
+            draft.mobileSnapshotFolder =
+              value.trim() || DEFAULT_MOBILE_SNAPSHOT_FOLDER;
+          }),
+      );
+
+    new Setting(parent)
+      .setName("임베딩 모델 / 차원")
+      .setDesc("모바일 시맨틱 검색과 동일한 모델·차원을 사용합니다.")
+      .addText((text) =>
+        text
+          .setPlaceholder(GEMINI_EMBEDDING_DEFAULT_MODEL)
+          .setValue(draft.mobileEmbeddingModel)
+          .onChange((value) => {
+            draft.mobileEmbeddingModel =
+              value.trim() || GEMINI_EMBEDDING_DEFAULT_MODEL;
+          }),
+      )
+      .addText((text) =>
+        text
+          .setPlaceholder(String(GEMINI_EMBEDDING_DEFAULT_DIM))
+          .setValue(String(draft.mobileEmbeddingDim))
+          .onChange((value) => {
+            draft.mobileEmbeddingDim = this.positiveNumber(
+              value,
+              GEMINI_EMBEDDING_DEFAULT_DIM,
+            );
+          }),
+      );
+
+    const statusLine = parent.createEl("div", {
+      cls: "vault-search-setting-hint",
+      text: "상태: 확인 중…",
+    });
+    if (typeof this.owner.getMobileExportStatus === "function") {
+      void this.owner
+        .getMobileExportStatus()
+        .then((info) => {
+          if (!statusLine.isConnected) return;
+          const stamp = info.last_exported_at
+            ? new Date(info.last_exported_at * 1000).toLocaleString()
+            : "없음";
+          statusLine.setText(
+            `상태: ${info.state} · 파일 ${info.file_count}개 · 청크 ${info.chunk_count}개 (delta ${info.delta_chunk_count}개) · 키 ${info.has_api_key ? "설정됨" : "없음"} · 마지막 내보내기: ${stamp}` +
+              (info.last_error ? `\n오류: ${info.last_error}` : ""),
+          );
+        })
+        .catch(() => {
+          if (!statusLine.isConnected) return;
+          statusLine.setText("상태: 백엔드 실행 시 표시됩니다.");
+        });
+    } else {
+      statusLine.setText("상태: 백엔드 실행 시 표시됩니다.");
+    }
+
+    new Setting(parent)
+      .setName("수동 동기화 / 복구")
+      .setDesc("평소에는 자동으로 갱신됩니다. 즉시 동기화하거나 Base 스냅샷을 새로 압축할 때만 사용하세요.")
+      .addButton((button) =>
+        button.setButtonText("지금 동기화").onClick(async () => {
+          button.setDisabled(true);
+          try {
+            const info = await this.owner.exportMobileSnapshot(false);
+            new Notice(
+              `모바일 스냅샷 동기화 완료: 파일 ${info.file_count}개, 청크 ${info.chunk_count}개`,
+            );
+            this.display();
+          } catch (error) {
+            this.showError(error);
+          } finally {
+            button.setDisabled(false);
+          }
+        }),
+      )
+      .addButton((button) =>
+        button.setButtonText("전체 다시 내보내기").onClick(async () => {
+          button.setDisabled(true);
+          try {
+            const info = await this.owner.exportMobileSnapshot(true);
+            new Notice(
+              `모바일 Base 스냅샷 재생성 완료: 파일 ${info.file_count}개, 청크 ${info.chunk_count}개`,
+            );
+            this.display();
+          } catch (error) {
+            this.showError(error);
+          } finally {
+            button.setDisabled(false);
+          }
+        }),
+      );
+  }
+
+  private renderGeminiKeySetting(parent: HTMLElement): void {
+    const savedGeminiKey = this.owner.getGeminiApiKey?.() ?? "";
+    let inputEl: HTMLInputElement | null = null;
+    new Setting(parent)
+      .setName("Gemini API 키 (임베딩 전용)")
+      .setDesc(
+        savedGeminiKey
+          ? "Obsidian 보안 저장소에 저장됨. 기기 간 동기화되지 않으므로 데스크톱과 모바일에 각각 입력해 주세요."
+          : "x-goog-api-key 헤더로만 전송되며 data.json이나 볼트 파일에 기록되지 않습니다.",
+      )
+      .addText((text) => {
+        text.inputEl.type = "password";
+        text.setPlaceholder(
+          savedGeminiKey ? "저장된 키를 교체하려면 입력" : "GEMINI_API_KEY 입력",
+        );
+        inputEl = text.inputEl;
+        return text;
+      })
+      .addButton((button) =>
+        button.setButtonText("테스트").onClick(async () => {
+          const key = inputEl?.value.trim() || savedGeminiKey || "";
+          if (!key) {
+            new Notice("저장된 Gemini API 키가 없습니다.");
+            return;
+          }
+          button.setDisabled(true);
+          try {
+            const probe = await validateGeminiApiKey(
+              key,
+              this.owner.draftSettings.mobileEmbeddingModel,
+              this.owner.draftSettings.mobileEmbeddingDim,
+            );
+            if (probe.status === "valid") {
+              new Notice("Gemini API 키 확인 완료: 정상 동작합니다.");
+            } else if (probe.status === "invalid") {
+              new Notice(`Gemini API 키 거부됨: ${probe.detail}`, 8000);
+            } else {
+              new Notice(
+                `Gemini API 키 확인 보류 (${probe.status}): ${probe.detail}`,
+                8000,
+              );
+            }
+          } finally {
+            button.setDisabled(false);
+          }
+        }),
+      )
+      .addButton((button) =>
+        button
+          .setButtonText("저장")
+          .setCta()
+          .onClick(async () => {
+            const value = inputEl?.value.trim() || "";
+            if (!value) {
+              new Notice("저장할 Gemini API 키를 입력해 주세요.");
+              return;
+            }
+            button.setDisabled(true);
+            try {
+              await this.owner.saveGeminiApiKey(value);
+              new Notice("Gemini API 키를 보안 저장소에 저장했습니다.");
+              this.display();
+            } catch (error) {
+              this.showError(error);
+            } finally {
+              button.setDisabled(false);
+            }
+          }),
+      )
+      .addButton((button) =>
+        button.setButtonText("삭제").onClick(async () => {
+          if (!savedGeminiKey) return;
+          button.setDisabled(true);
+          try {
+            await this.owner.saveGeminiApiKey("");
+            new Notice("Gemini API 키를 삭제했습니다.");
+            this.display();
+          } catch (error) {
+            this.showError(error);
+          } finally {
+            button.setDisabled(false);
           }
         }),
       );
@@ -617,6 +887,14 @@ export class VaultSearchSettingTab extends PluginSettingTab {
 
   private renderAgent(parent: HTMLElement): void {
     const draft = this.owner.draftSettings;
+    if (this.owner.isMobileMode) {
+      parent.createEl("div", {
+        cls: "vault-search-setting-hint",
+        text: "모바일에서는 프로젝트 규칙(AGENTS.md 스냅샷)을 사용할 수 있습니다. 로컬 stdio MCP 서버, 스킬, CLI 에이전트 통합은 데스크톱 전용입니다.",
+      });
+      renderApiAgentSettings(parent, this.owner, draft);
+      return;
+    }
     const agent = this.owner.agentIntegration;
     new Setting(parent)
       .setName("에이전트 통합")
@@ -647,6 +925,10 @@ export class VaultSearchSettingTab extends PluginSettingTab {
 
   private renderSearch(parent: HTMLElement): void {
     const draft = this.owner.draftSettings;
+    if (this.owner.isMobileMode) {
+      this.renderMobileSearchSettings(parent);
+      return;
+    }
     const status = this.owner.backend?.status || { state: "stopped" as const };
 
     this.heading(parent, "Compute");
@@ -1051,6 +1333,89 @@ export class VaultSearchSettingTab extends PluginSettingTab {
         draft.startupReconcile = value;
       }),
     );
+  }
+
+  private renderMobileSearchSettings(parent: HTMLElement): void {
+    const draft = this.owner.draftSettings;
+    this.heading(parent, "모바일 검색 튜닝");
+    new Setting(parent)
+      .setName("위키 폴더")
+      .setDesc(
+        "타임라인/관계 검색에서 sources 참조를 따라가는 위키 폴더 목록입니다 (볼트 상대 경로, 한 줄에 하나).",
+      )
+      .setClass("vault-search-textarea")
+      .addTextArea((area) => {
+        area.setValue(draft.wikiFolders.join("\n"));
+        area.inputEl.rows = 4;
+        area.onChange((value) => {
+          draft.wikiFolders = this.lines(value);
+        });
+      });
+    this.numericFields(
+      parent,
+      "BM25 / 벡터 / 최종 후보 / RRF k",
+      "모바일 하이브리드 RRF 검색의 후보 폭과 융합 상수를 조정합니다.",
+      [
+        {
+          label: "BM25",
+          value: draft.bm25TopK,
+          set: (v) => {
+            draft.bm25TopK = v;
+          },
+        },
+        {
+          label: "벡터",
+          value: draft.vectorTopK,
+          set: (v) => {
+            draft.vectorTopK = v;
+          },
+        },
+        {
+          label: "최종",
+          value: draft.finalTopK,
+          set: (v) => {
+            draft.finalTopK = v;
+          },
+        },
+        {
+          label: "RRF k",
+          value: draft.rrfK,
+          set: (v) => {
+            draft.rrfK = v;
+          },
+        },
+      ],
+    );
+    this.numericFields(
+      parent,
+      "검색 다양성 / 제목 가중치",
+      "파일당 최대 청크 수와 파일명·경로·헤딩 RRF 가중치입니다.",
+      [
+        {
+          label: "파일당 청크",
+          value: draft.maxChunksPerFile,
+          set: (v) => {
+            draft.maxChunksPerFile = v;
+          },
+        },
+        {
+          label: "제목 가중치",
+          value: draft.titleRrfWeight,
+          allowZero: true,
+          set: (v) => {
+            draft.titleRrfWeight = v;
+          },
+        },
+      ],
+    );
+    new Setting(parent)
+      .setName("접두사 검색 폴백")
+      .setDesc("정확 BM25 결과가 없을 때 토큰 접두사 검색으로 한 번 더 찾습니다.")
+      .addToggle((toggle) =>
+        toggle.setValue(draft.prefixFallback).onChange((value) => {
+          draft.prefixFallback = value;
+        }),
+      );
   }
 
   private renderStatusCard(parent: HTMLElement, status: BackendStatus): void {

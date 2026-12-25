@@ -1,20 +1,22 @@
-import { createHash } from "crypto";
-import * as path from "path";
+import { sha256Hex } from "./sha256";
+import { getNodePath } from "./node-compat";
 
 export function canonicalVaultPath(vaultPath: string): string {
+  const path = getNodePath();
   const normalized = path.resolve(vaultPath).replace(/\\/g, "/");
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
 export function vaultId(vaultPath: string): string {
-  return createHash("sha256").update(canonicalVaultPath(vaultPath), "utf8").digest("hex").slice(0, 20);
+  return sha256Hex(canonicalVaultPath(vaultPath)).slice(0, 20);
 }
 
 export function localDataRoot(): string {
+  const path = getNodePath();
   const root = process.env.LOCALAPPDATA || path.join(process.env.HOME || process.cwd(), ".local", "share");
   return path.join(root, "ObsidianVaultSearch");
 }
 
 export function vaultDataDir(vaultPath: string): string {
-  return path.join(localDataRoot(), "vaults", vaultId(vaultPath));
+  return getNodePath().join(localDataRoot(), "vaults", vaultId(vaultPath));
 }
