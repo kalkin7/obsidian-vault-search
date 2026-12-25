@@ -15,7 +15,7 @@ import {
 } from "./agent-integration";
 import type { AgentIntegrationStatus } from "./agent-integration";
 import { validateGeminiApiKey, validateProviderApiKey } from "./llm-secrets";
-import type { BackendStatus, LLMProviderId } from "./types";
+import type { BackendStatus, LLMProviderId, MobileExportStatus } from "./types";
 import { chooseProviderModel } from "./model-catalog";
 import { renderApiAgentSettings } from "./api-agent-settings";
 import { renderMcpSettings } from "./mcp-settings";
@@ -44,9 +44,27 @@ export class VaultSearchSettingTab extends PluginSettingTab {
     extra: HTMLElement;
     warn: HTMLElement;
   } | null = null;
+  private mobileExportEls: {
+    root: HTMLElement;
+    dot: HTMLElement;
+    label: HTMLElement;
+    progressWrap: HTMLElement;
+    progressFill: HTMLElement;
+    progressText: HTMLElement;
+    detail: HTMLElement;
+    warn: HTMLElement;
+    syncBtn?: { setDisabled(disabled: boolean): unknown };
+    compactBtn?: { setDisabled(disabled: boolean): unknown };
+  } | null = null;
+  private mobileExportPollTimer: ReturnType<typeof setInterval> | null = null;
+  private mobileExportPollInFlight = false;
 
   constructor(private readonly owner: VaultSearchPlugin) {
     super(owner.app, owner);
+  }
+
+  hide(): void {
+    this.stopMobileExportPolling();
   }
 
   /** Refresh only the status card (no full re-render). */
@@ -56,7 +74,20 @@ export class VaultSearchSettingTab extends PluginSettingTab {
     this.paintStatus(status);
   }
 
+  /** Refresh only the Gemini mobile export status card (no full re-render). */
+  updateMobileExportStatus(status: MobileExportStatus): void {
+    const els = this.mobileExportEls;
+    if (!els || els.root.isConnected === false) {
+      this.stopMobileExportPolling();
+      return;
+    }
+    this.paintMobileExportStatus(status);
+    this.syncMobileExportPolling(status);
+  }
+
   display(): void {
+    this.stopMobileExportPolling();
+    this.mobileExportEls = null;
     const { containerEl } = this;
     containerEl.empty();
     containerEl.addClass("vault-search-settings");
@@ -312,66 +343,314 @@ export class VaultSearchSettingTab extends PluginSettingTab {
           }),
       );
 
-    const statusLine = parent.createEl("div", {
-      cls: "vault-search-setting-hint",
-      text: "상태: 확인 중…",
+    const card = parent.createDiv({ cls: "vault-search-mobile-status-card" });
+    const head = card.createDiv({ cls: "vault-search-mobile-status-head" });
+    const dot = head.createEl("span", { cls: "vault-search-dot vault-search-dot-mid" });
+    const label = head.createEl("span", {
+      cls: "vault-search-status-label",
+      text: "상태 확인 중…",
     });
-    if (typeof this.owner.getMobileExportStatus === "function") {
-      void this.owner
-        .getMobileExportStatus()
-        .then((info) => {
-          if (!statusLine.isConnected) return;
-          const stamp = info.last_exported_at
-            ? new Date(info.last_exported_at * 1000).toLocaleString()
-            : "없음";
-          statusLine.setText(
-            `상태: ${info.state} · 파일 ${info.file_count}개 · 청크 ${info.chunk_count}개 (delta ${info.delta_chunk_count}개) · 키 ${info.has_api_key ? "설정됨" : "없음"} · 마지막 내보내기: ${stamp}` +
-              (info.last_error ? `\n오류: ${info.last_error}` : ""),
-          );
-        })
-        .catch(() => {
-          if (!statusLine.isConnected) return;
-          statusLine.setText("상태: 백엔드 실행 시 표시됩니다.");
-        });
-    } else {
-      statusLine.setText("상태: 백엔드 실행 시 표시됩니다.");
+    const progressWrap = card.createDiv({
+      cls: "vault-search-mobile-progress-wrap",
+    });
+    const progressTrack = progressWrap.createDiv({
+      cls: "vault-search-mobile-progress-track",
+    });
+    const progressFill = progressTrack.createDiv({
+      cls: "vault-search-mobile-progress-fill",
+    });
+    const progressText = progressWrap.createDiv({
+      cls: "vault-search-mobile-progress-text",
+    });
+    const detail = card.createDiv({
+      cls: "vault-search-mobile-status-detail",
+      text: "상태 확인 중…",
+    });
+    const warn = card.createDiv({ cls: "vault-search-inline-warn" });
+
+    this.mobileExportEls = {
+      root: card,
+      dot,
+      label,
+      progressWrap,
+      progressFill,
+      progressText,
+      detail,
+      warn,
+    };
+
+    const cached = this.owner.lastMobileExportStatus;
+    if (cached) {
+      this.paintMobileExportStatus(cached);
+      this.syncMobileExportPolling(cached);
     }
+
+    if (typeof this.owner.getMobileExportStatus === "function") {
+      void this.refreshMobileExportStatus();
+    } else {
+      label.setText("백엔드 대기 중");
+      detail.setText("백엔드 실행 시 표시됩니다.");
+    }
+
+    const formatSize = (bytes?: number) =>
+      bytes && bytes > 0 ? ` · ${(bytes / (1024 * 1024)).toFixed(1)} MB` : "";
+
+    const runManualExport = async (forceCompact: boolean) => {
+      const base = this.owner.lastMobileExportStatus;
+      this.updateMobileExportStatus({
+        enabled: draft.mobileExportEnabled,
+        state: "exporting",
+        folder: draft.mobileSnapshotFolder,
+        exported_folder: base?.exported_folder ?? null,
+        embedding_model: draft.mobileEmbeddingModel,
+        embedding_dim: draft.mobileEmbeddingDim,
+        base_generation: base?.base_generation ?? null,
+        delta_generation: base?.delta_generation ?? null,
+        file_count: base?.file_count ?? 0,
+        chunk_count: base?.chunk_count ?? 0,
+        delta_chunk_count: base?.delta_chunk_count ?? 0,
+        total_bytes: base?.total_bytes ?? 0,
+        last_exported_at: base?.last_exported_at ?? null,
+        last_error: null,
+        has_api_key: base?.has_api_key ?? Boolean(this.owner.getGeminiApiKey?.()),
+        progress_stage: "reading_db",
+        progress_done: 0,
+        progress_total: 0,
+        cached_count: 0,
+      });
+      this.startMobileExportPolling();
+      try {
+        const info = await this.owner.exportMobileSnapshot(forceCompact);
+        this.stopMobileExportPolling();
+        this.updateMobileExportStatus(info);
+        const prefix = forceCompact
+          ? "모바일 Base 스냅샷 재생성 완료"
+          : "모바일 스냅샷 동기화 완료";
+        new Notice(
+          `${prefix}: 파일 ${Number(info.file_count ?? 0).toLocaleString()}개, 청크 ${Number(info.chunk_count ?? 0).toLocaleString()}개${formatSize(info.total_bytes)}`,
+          8000,
+        );
+      } catch (error) {
+        this.stopMobileExportPolling();
+        new Notice(
+          `Vault Search 오류: ${error instanceof Error ? error.message : String(error)}`,
+          8000,
+        );
+        void this.refreshMobileExportStatus();
+      }
+    };
 
     new Setting(parent)
       .setName("수동 동기화 / 복구")
       .setDesc("평소에는 자동으로 갱신됩니다. 즉시 동기화하거나 Base 스냅샷을 새로 압축할 때만 사용하세요.")
-      .addButton((button) =>
-        button.setButtonText("지금 동기화").onClick(async () => {
-          button.setDisabled(true);
-          try {
-            const info = await this.owner.exportMobileSnapshot(false);
-            new Notice(
-              `모바일 스냅샷 동기화 완료: 파일 ${info.file_count}개, 청크 ${info.chunk_count}개`,
-            );
-            this.display();
-          } catch (error) {
-            this.showError(error);
-          } finally {
-            button.setDisabled(false);
-          }
-        }),
-      )
-      .addButton((button) =>
-        button.setButtonText("전체 다시 내보내기").onClick(async () => {
-          button.setDisabled(true);
-          try {
-            const info = await this.owner.exportMobileSnapshot(true);
-            new Notice(
-              `모바일 Base 스냅샷 재생성 완료: 파일 ${info.file_count}개, 청크 ${info.chunk_count}개`,
-            );
-            this.display();
-          } catch (error) {
-            this.showError(error);
-          } finally {
-            button.setDisabled(false);
-          }
-        }),
+      .addButton((button) => {
+        if (this.mobileExportEls) this.mobileExportEls.syncBtn = button;
+        button.setButtonText("지금 동기화").onClick(() => runManualExport(false));
+      })
+      .addButton((button) => {
+        if (this.mobileExportEls) this.mobileExportEls.compactBtn = button;
+        button
+          .setButtonText("전체 다시 내보내기")
+          .onClick(() => runManualExport(true));
+      });
+  }
+
+  private async refreshMobileExportStatus(): Promise<void> {
+    if (typeof this.owner.getMobileExportStatus !== "function") return;
+    if (this.mobileExportPollInFlight) return;
+    this.mobileExportPollInFlight = true;
+    try {
+      const info = await this.owner.getMobileExportStatus();
+      const els = this.mobileExportEls;
+      if (!els || els.root.isConnected === false) {
+        this.stopMobileExportPolling();
+        return;
+      }
+      this.paintMobileExportStatus(info);
+      this.syncMobileExportPolling(info);
+    } catch {
+      const els = this.mobileExportEls;
+      if (!els || els.root.isConnected === false) {
+        this.stopMobileExportPolling();
+        return;
+      }
+      els.dot.className = "vault-search-dot vault-search-dot-mid";
+      els.label.setText("백엔드 대기 중");
+      els.progressWrap.toggleClass("is-visible", false);
+      els.detail.setText("백엔드 실행 시 표시됩니다.");
+      els.syncBtn?.setDisabled(false);
+      els.compactBtn?.setDisabled(false);
+      this.stopMobileExportPolling();
+    } finally {
+      this.mobileExportPollInFlight = false;
+    }
+  }
+
+  private syncMobileExportPolling(info: MobileExportStatus): void {
+    const active = info.state === "scheduled" || info.state === "exporting";
+    if (active && typeof this.owner.getMobileExportStatus === "function") {
+      this.startMobileExportPolling();
+    } else {
+      this.stopMobileExportPolling();
+    }
+  }
+
+  private startMobileExportPolling(): void {
+    if (this.mobileExportPollTimer !== null) return;
+    if (typeof this.owner.getMobileExportStatus !== "function") return;
+    this.mobileExportPollTimer = setInterval(() => {
+      const els = this.mobileExportEls;
+      if (!els || els.root.isConnected === false) {
+        this.stopMobileExportPolling();
+        return;
+      }
+      void this.refreshMobileExportStatus();
+    }, 1500);
+  }
+
+  private stopMobileExportPolling(): void {
+    if (this.mobileExportPollTimer !== null) {
+      clearInterval(this.mobileExportPollTimer);
+      this.mobileExportPollTimer = null;
+    }
+  }
+
+  private paintMobileExportStatus(info: MobileExportStatus): void {
+    const els = this.mobileExportEls;
+    if (!els) return;
+
+    let tone: StatusTone = "mid";
+    let label = "내보내기 전";
+    if (info.state === "scheduled") {
+      tone = "accent";
+      label = "자동 내보내기 대기 중…";
+    } else if (info.state === "exporting") {
+      tone = "accent";
+      if (info.progress_stage === "reading_db") {
+        label = "로컬 인덱스 읽는 중…";
+      } else if (info.progress_stage === "embedding") {
+        label = "Gemini 임베딩 중…";
+      } else if (info.progress_stage === "writing_snapshot") {
+        label = "스냅샷 파일 저장 중…";
+      } else {
+        label = "모바일 스냅샷 내보내는 중…";
+      }
+    } else if (info.state === "error") {
+      tone = "bad";
+      label = "오류";
+    } else if (!info.enabled) {
+      tone = "mid";
+      label = "비활성화됨";
+    } else if (info.state === "ready") {
+      tone = "good";
+      label = "최신 (내보내기 완료)";
+    } else if (!info.has_api_key) {
+      tone = "mid";
+      label = "Gemini API 키 필요";
+    }
+
+    els.dot.className = `vault-search-dot vault-search-dot-${tone}`;
+    els.label.setText(label);
+
+    const showProgress =
+      info.state === "exporting" || info.state === "scheduled";
+    els.progressWrap.toggleClass("is-visible", showProgress);
+
+    const fillStyle = (els.progressFill as HTMLElement & {
+      style?: { width: string };
+    }).style;
+
+    if (info.state === "exporting") {
+      const total = Number(info.progress_total ?? 0);
+      const done = Number(info.progress_done ?? 0);
+      const cached = Number(info.cached_count ?? 0);
+      if (info.progress_stage === "embedding" && total > 0) {
+        const pct = Math.max(0, Math.min(100, Math.round((done / total) * 100)));
+        els.progressFill.removeClass("is-indeterminate");
+        if (fillStyle) fillStyle.width = `${pct}%`;
+        els.progressFill.setAttribute?.("data-pct", String(pct));
+        const cacheNote =
+          cached > 0 ? ` · 캐시 ${cached.toLocaleString()}개 재사용` : "";
+        els.progressText.setText(
+          `${done.toLocaleString()} / ${total.toLocaleString()} 청크 (${pct}%)${cacheNote}`,
+        );
+      } else if (info.progress_stage === "writing_snapshot") {
+        els.progressFill.removeClass("is-indeterminate");
+        if (fillStyle) fillStyle.width = "100%";
+        els.progressFill.setAttribute?.("data-pct", "100");
+        els.progressText.setText("압축 및 분할 저장 중 (파일당 3.9 MB 이하)…");
+      } else {
+        els.progressFill.addClass("is-indeterminate");
+        if (fillStyle) fillStyle.width = "";
+        els.progressFill.setAttribute?.("data-pct", "");
+        els.progressText.setText("로컬 검색 DB에서 청크를 읽는 중…");
+      }
+    } else if (info.state === "scheduled") {
+      els.progressFill.addClass("is-indeterminate");
+      if (fillStyle) fillStyle.width = "";
+      els.progressFill.setAttribute?.("data-pct", "");
+      if (
+        typeof info.scheduled_for === "number" &&
+        Number.isFinite(info.scheduled_for)
+      ) {
+        const remaining = Math.max(
+          0,
+          Math.ceil(info.scheduled_for - Date.now() / 1000),
+        );
+        els.progressText.setText(
+          remaining > 0
+            ? `약 ${remaining}초 후 자동 내보내기 시작 · '지금 동기화'로 즉시 실행 가능`
+            : "곧 자동 내보내기 시작 · '지금 동기화'로 즉시 실행 가능",
+        );
+      } else {
+        els.progressText.setText(
+          "곧 자동 내보내기 시작 · '지금 동기화'로 즉시 실행 가능",
+        );
+      }
+    } else {
+      els.progressFill.removeClass("is-indeterminate");
+      els.progressText.setText("");
+    }
+
+    const sizePart =
+      info.total_bytes && info.total_bytes > 0
+        ? ` · ${(info.total_bytes / (1024 * 1024)).toFixed(1)} MB`
+        : "";
+    const stamp = this.formatUpdatedAt(info.last_exported_at);
+    const displayFolder =
+      info.exported_folder ||
+      info.folder ||
+      this.owner.draftSettings.mobileSnapshotFolder;
+    const fileCount = Number(info.file_count ?? 0);
+    const chunkCount = Number(info.chunk_count ?? 0);
+    const deltaChunkCount = Number(info.delta_chunk_count ?? 0);
+    els.detail.setText(
+      `파일 ${fileCount.toLocaleString()}개 · 청크 ${chunkCount.toLocaleString()}개 (delta ${deltaChunkCount.toLocaleString()}개)${sizePart}\n` +
+        `저장 폴더: ${displayFolder} · Gemini 키: ${info.has_api_key ? "설정됨" : "없음"} · 마지막 내보내기: ${stamp}`,
+    );
+
+    const warnings: string[] = [];
+    if (info.last_error) warnings.push(`오류: ${info.last_error}`);
+    if (
+      info.exported_folder &&
+      info.folder &&
+      info.exported_folder !== info.folder
+    ) {
+      warnings.push(
+        `안내: 설정 폴더(${info.folder})와 마지막 내보내기 폴더(${info.exported_folder})가 다릅니다. 곧 새 폴더로 내보내거나 '지금 동기화'를 실행하세요.`,
       );
+    }
+    if (info.enabled && !info.has_api_key) {
+      warnings.push(
+        "안내: Gemini API 키를 저장해야 자동 내보내기가 실행됩니다.",
+      );
+    }
+    els.warn.setText(warnings.join("\n"));
+    els.warn.toggleClass("is-visible", warnings.length > 0);
+
+    const exporting = info.state === "exporting";
+    els.syncBtn?.setDisabled(exporting);
+    els.compactBtn?.setDisabled(exporting);
   }
 
   private renderGeminiKeySetting(parent: HTMLElement): void {

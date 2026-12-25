@@ -26,6 +26,7 @@ const PROVIDER_ENV_VARS = [
 import type {
   BackendResponse,
   BackendStatus,
+  MobileExportStatus,
   PythonRuntimeInfo,
   RuntimeInfo,
   VaultSearchSettings,
@@ -84,6 +85,7 @@ export class BackendManager implements ISearchBackend {
     private readonly getMcpSecretPayload?: (options?: {
       strict?: boolean;
     }) => McpSecretPayloadResult | null,
+    private readonly onMobileExportStatus?: (status: MobileExportStatus) => void,
   ) {}
 
   get dataDir(): string {
@@ -1190,6 +1192,10 @@ export class BackendManager implements ISearchBackend {
     }
     if (event.event === "rebuild_finished") {
       this.setStatus({ progress: undefined });
+      return;
+    }
+    if (event.event === "mobile_export") {
+      this.onMobileExportStatus?.(event.data as unknown as MobileExportStatus);
       return;
     }
     if (event.event === "state" || event.event === "error") {

@@ -87,6 +87,71 @@
 .vault-search-inline-warn.is-visible {
  display: block;
 }
+.vault-search-mobile-status-card {
+ display: flex;
+ flex-direction: column;
+ gap: 8px;
+ padding: 12px 14px;
+ margin: 4px 0 14px;
+ background: var(--background-secondary);
+ border: 1px solid var(--background-modifier-border);
+ border-radius: 10px;
+}
+.vault-search-mobile-status-head {
+ display: flex;
+ align-items: center;
+ gap: 8px;
+}
+.vault-search-mobile-progress-wrap {
+ display: none;
+ flex-direction: column;
+ gap: 5px;
+}
+.vault-search-mobile-progress-wrap.is-visible {
+ display: flex;
+}
+.vault-search-mobile-progress-track {
+ position: relative;
+ width: 100%;
+ height: 6px;
+ border-radius: 999px;
+ background: var(--background-modifier-border);
+ overflow: hidden;
+}
+.vault-search-mobile-progress-fill {
+ height: 100%;
+ width: 0%;
+ border-radius: 999px;
+ background: var(--interactive-accent);
+ transition: width 180ms ease-out;
+}
+.vault-search-mobile-progress-fill.is-indeterminate {
+ width: 40%;
+ animation: vault-search-indeterminate 1.4s ease-in-out infinite;
+}
+@keyframes vault-search-indeterminate {
+ 0% {
+  transform: translateX(-100%);
+ }
+ 100% {
+  transform: translateX(350%);
+ }
+}
+.vault-search-mobile-progress-text {
+ font-size: 12px;
+ color: var(--text-normal);
+ font-variant-numeric: tabular-nums;
+}
+.vault-search-mobile-status-detail {
+ font-size: 12px;
+ line-height: 1.55;
+ color: var(--text-muted);
+ white-space: pre-wrap;
+ overflow-wrap: anywhere;
+}
+.vault-search-mobile-status-card .vault-search-inline-warn {
+ margin: 2px 0 0;
+}
 .vault-search-seg {
  display: inline-flex;
  border: 1px solid var(--background-modifier-border);

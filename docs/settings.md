@@ -289,6 +289,7 @@ Desktop 전용 확장으로, API provider 모델이 CLI 에이전트처럼 로�
 - `mobileEmbeddingModel` (기본값 `gemini-embedding-001`) — 데스크톱 내보내기와 모바일 쿼리 임베딩이 공통으로 사용하는 Gemini 모델 ID.
 - `mobileEmbeddingDim` (기본값 `768`) — Matryoshka 출력 차원(64–3072). L2 정규화 후 `int8` 양자화해 저장합니다.
 - `mobileExportAutoDebounceSeconds` (기본값 `45`, 범위 `0`–`600`) — 인덱스 갱신 직후 자동 내보내기 대기 시간(`0`은 즉시 실행).
+- **실시간 진행 상태·알림 및 자동 재내보내기** — 데스크톱 설정 화면의 상태 카드에서 대기(`scheduled`)·DB 읽기·Gemini 임베딩 진행률(청크 수, 퍼센트, 캐시 재사용 수)·저장 중·완료(파일/청크 수, 총 용량 MB, 실제 저장 폴더) 상태를 실시간으로 확인할 수 있습니다. 백그라운드 자동 내보내기가 완료되거나 실패하면 Obsidian 알림(`Notice`)이 표시됩니다. 활성화된 상태에서 `mobileSnapshotFolder`, `mobileEmbeddingModel`, 또는 `mobileEmbeddingDim`을 변경하면 자동으로 다시 내보내며, 폴더만 변경한 경우 기존 임베딩 캐시를 재사용합니다.
 - **Gemini API 키 (`vault-search-gemini-api-key`)** — Obsidian `secretStorage`에만 저장되며 데스크톱 사이드카에는 `GEMINI_API_KEY` 환경 변수로 주입됩니다. `x-goog-api-key` 헤더로만 전송되며 URL 쿼리·`data.json`·`service-config.json`·로그에는 남지 않습니다. 기기 간 자동 동기화되지 않으므로 데스크톱과 모바일 각각에 입력해야 합니다.
 - **수동 복구 버튼** — **지금 동기화**(증분 Delta), **전체 다시 내보내기**(Base 강제 압축). 평상시에는 자동 갱신되므로 복구 시에만 사용합니다.
 - **모바일 설정 화면** — `일반` 탭(스냅샷 상태, 폴더, 다시 불러오기, Gemini 키), `AI 답변` 탭(데스크톱과 동일), `API 에이전트` 탭(프로젝트 규칙만 제공, 로컬 MCP/스킬은 데스크톱 전용 안내), `검색·런타임` 탭(위키 폴더, 후보 폭, RRF, 다양성, 제목 가중치, 접두사 폴백만 노출).

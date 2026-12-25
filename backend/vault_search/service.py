@@ -818,6 +818,13 @@ class SearchService:
         except ProtocolError as exc:
             raise ServiceError("ANSWER_INVALID_PARAMS", str(exc)) from exc
         set_runtime_api_keys(payload["keys"])
+        if (
+            payload["keys"].get("GEMINI_API_KEY")
+            and self.config.mobile_export_enabled
+            and self.config.db_path.exists()
+            and self.mobile_exporter.needs_export()
+        ):
+            self.mobile_exporter.schedule_export(force_compact=False)
         # Return configured key names only — never echo secret values.
         return {
             "ok": True,
@@ -2086,6 +2093,9 @@ class SearchService:
                 )
                 self.config.project_rules = cleaned[:32000]
         was_mobile_enabled = bool(self.config.mobile_export_enabled)
+        prev_mobile_folder = self.config.mobile_snapshot_folder
+        prev_mobile_model = self.config.mobile_embedding_model
+        prev_mobile_dim = int(self.config.mobile_embedding_dim)
         if "mobileExportEnabled" in params:
             self.config.mobile_export_enabled = bool(params["mobileExportEnabled"])
         if "mobileSnapshotFolder" in params:
@@ -2116,12 +2126,17 @@ class SearchService:
                 )
             except (TypeError, ValueError):
                 pass
-        if (
-            not was_mobile_enabled
-            and self.config.mobile_export_enabled
-            and self.config.db_path.exists()
-        ):
-            self.mobile_exporter.schedule_export(force_compact=False)
+        if was_mobile_enabled and not self.config.mobile_export_enabled:
+            self.mobile_exporter.cancel_scheduled()
+        elif self.config.mobile_export_enabled and self.config.db_path.exists():
+            mobile_target_changed = (
+                not was_mobile_enabled
+                or prev_mobile_folder != self.config.mobile_snapshot_folder
+                or prev_mobile_model != self.config.mobile_embedding_model
+                or prev_mobile_dim != int(self.config.mobile_embedding_dim)
+            )
+            if mobile_target_changed:
+                self.mobile_exporter.schedule_export(force_compact=False)
         return {"applied": True, **self.status()}
 
     def _rebuild_all(self) -> dict[str, Any]:
@@ -2160,7 +2175,7 @@ class SearchService:
                 or result.get("deleted")
                 or result.get("changed")
             )
-            snapshot_missing = not self.mobile_exporter.status().get("base_generation")
+            snapshot_missing = self.mobile_exporter.needs_export()
             if changed or snapshot_missing:
                 self.mobile_exporter.schedule_export(force_compact=False)
         return result

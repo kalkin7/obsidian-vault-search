@@ -4269,7 +4269,7 @@ var PROVIDER_ENV_VARS = [
 ];
 var MCP_SDK_IMPORT_PROBE = "import importlib.metadata; assert importlib.metadata.version('mcp') == '1.28.1'; from mcp import ClientSession, StdioServerParameters; from mcp.client.stdio import stdio_client; from mcp.client.streamable_http import streamablehttp_client";
 var BackendManager = class {
-  constructor(vaultPath, pluginDir, getSettings, statusChanged, manifestVersion = BACKEND_VERSION, getEnvironment = () => ({}), getMcpSecretPayload) {
+  constructor(vaultPath, pluginDir, getSettings, statusChanged, manifestVersion = BACKEND_VERSION, getEnvironment = () => ({}), getMcpSecretPayload, onMobileExportStatus) {
     this.vaultPath = vaultPath;
     this.pluginDir = pluginDir;
     this.getSettings = getSettings;
@@ -4277,6 +4277,7 @@ var BackendManager = class {
     this.manifestVersion = manifestVersion;
     this.getEnvironment = getEnvironment;
     this.getMcpSecretPayload = getMcpSecretPayload;
+    this.onMobileExportStatus = onMobileExportStatus;
   }
   child = null;
   runtime = null;
@@ -5208,6 +5209,10 @@ var BackendManager = class {
     }
     if (event.event === "rebuild_finished") {
       this.setStatus({ progress: void 0 });
+      return;
+    }
+    if (event.event === "mobile_export") {
+      this.onMobileExportStatus?.(event.data);
       return;
     }
     if (event.event === "state" || event.event === "error") {
@@ -7559,13 +7564,31 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
    *  the tab never re-renders (which would reset the scroll position) while
    *  the user is editing settings. */
   statusEls = null;
+  mobileExportEls = null;
+  mobileExportPollTimer = null;
+  mobileExportPollInFlight = false;
+  hide() {
+    this.stopMobileExportPolling();
+  }
   /** Refresh only the status card (no full re-render). */
   updateBackendStatus(status) {
     const els = this.statusEls;
     if (!els || !els.root.isConnected) return;
     this.paintStatus(status);
   }
+  /** Refresh only the Gemini mobile export status card (no full re-render). */
+  updateMobileExportStatus(status) {
+    const els = this.mobileExportEls;
+    if (!els || els.root.isConnected === false) {
+      this.stopMobileExportPolling();
+      return;
+    }
+    this.paintMobileExportStatus(status);
+    this.syncMobileExportPolling(status);
+  }
   display() {
+    this.stopMobileExportPolling();
+    this.mobileExportEls = null;
     const { containerEl } = this;
     containerEl.empty();
     containerEl.addClass("vault-search-settings");
@@ -7738,56 +7761,267 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
         );
       })
     );
-    const statusLine = parent.createEl("div", {
-      cls: "vault-search-setting-hint",
-      text: "\uC0C1\uD0DC: \uD655\uC778 \uC911\u2026"
+    const card = parent.createDiv({ cls: "vault-search-mobile-status-card" });
+    const head = card.createDiv({ cls: "vault-search-mobile-status-head" });
+    const dot = head.createEl("span", { cls: "vault-search-dot vault-search-dot-mid" });
+    const label = head.createEl("span", {
+      cls: "vault-search-status-label",
+      text: "\uC0C1\uD0DC \uD655\uC778 \uC911\u2026"
     });
-    if (typeof this.owner.getMobileExportStatus === "function") {
-      void this.owner.getMobileExportStatus().then((info) => {
-        if (!statusLine.isConnected) return;
-        const stamp = info.last_exported_at ? new Date(info.last_exported_at * 1e3).toLocaleString() : "\uC5C6\uC74C";
-        statusLine.setText(
-          `\uC0C1\uD0DC: ${info.state} \xB7 \uD30C\uC77C ${info.file_count}\uAC1C \xB7 \uCCAD\uD06C ${info.chunk_count}\uAC1C (delta ${info.delta_chunk_count}\uAC1C) \xB7 \uD0A4 ${info.has_api_key ? "\uC124\uC815\uB428" : "\uC5C6\uC74C"} \xB7 \uB9C8\uC9C0\uB9C9 \uB0B4\uBCF4\uB0B4\uAE30: ${stamp}` + (info.last_error ? `
-\uC624\uB958: ${info.last_error}` : "")
-        );
-      }).catch(() => {
-        if (!statusLine.isConnected) return;
-        statusLine.setText("\uC0C1\uD0DC: \uBC31\uC5D4\uB4DC \uC2E4\uD589 \uC2DC \uD45C\uC2DC\uB429\uB2C8\uB2E4.");
-      });
-    } else {
-      statusLine.setText("\uC0C1\uD0DC: \uBC31\uC5D4\uB4DC \uC2E4\uD589 \uC2DC \uD45C\uC2DC\uB429\uB2C8\uB2E4.");
+    const progressWrap = card.createDiv({
+      cls: "vault-search-mobile-progress-wrap"
+    });
+    const progressTrack = progressWrap.createDiv({
+      cls: "vault-search-mobile-progress-track"
+    });
+    const progressFill = progressTrack.createDiv({
+      cls: "vault-search-mobile-progress-fill"
+    });
+    const progressText = progressWrap.createDiv({
+      cls: "vault-search-mobile-progress-text"
+    });
+    const detail = card.createDiv({
+      cls: "vault-search-mobile-status-detail",
+      text: "\uC0C1\uD0DC \uD655\uC778 \uC911\u2026"
+    });
+    const warn = card.createDiv({ cls: "vault-search-inline-warn" });
+    this.mobileExportEls = {
+      root: card,
+      dot,
+      label,
+      progressWrap,
+      progressFill,
+      progressText,
+      detail,
+      warn
+    };
+    const cached = this.owner.lastMobileExportStatus;
+    if (cached) {
+      this.paintMobileExportStatus(cached);
+      this.syncMobileExportPolling(cached);
     }
-    new import_obsidian11.Setting(parent).setName("\uC218\uB3D9 \uB3D9\uAE30\uD654 / \uBCF5\uAD6C").setDesc("\uD3C9\uC18C\uC5D0\uB294 \uC790\uB3D9\uC73C\uB85C \uAC31\uC2E0\uB429\uB2C8\uB2E4. \uC989\uC2DC \uB3D9\uAE30\uD654\uD558\uAC70\uB098 Base \uC2A4\uB0C5\uC0F7\uC744 \uC0C8\uB85C \uC555\uCD95\uD560 \uB54C\uB9CC \uC0AC\uC6A9\uD558\uC138\uC694.").addButton(
-      (button) => button.setButtonText("\uC9C0\uAE08 \uB3D9\uAE30\uD654").onClick(async () => {
-        button.setDisabled(true);
-        try {
-          const info = await this.owner.exportMobileSnapshot(false);
-          new import_obsidian11.Notice(
-            `\uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 \uB3D9\uAE30\uD654 \uC644\uB8CC: \uD30C\uC77C ${info.file_count}\uAC1C, \uCCAD\uD06C ${info.chunk_count}\uAC1C`
-          );
-          this.display();
-        } catch (error) {
-          this.showError(error);
-        } finally {
-          button.setDisabled(false);
-        }
-      })
-    ).addButton(
-      (button) => button.setButtonText("\uC804\uCCB4 \uB2E4\uC2DC \uB0B4\uBCF4\uB0B4\uAE30").onClick(async () => {
-        button.setDisabled(true);
-        try {
-          const info = await this.owner.exportMobileSnapshot(true);
-          new import_obsidian11.Notice(
-            `\uBAA8\uBC14\uC77C Base \uC2A4\uB0C5\uC0F7 \uC7AC\uC0DD\uC131 \uC644\uB8CC: \uD30C\uC77C ${info.file_count}\uAC1C, \uCCAD\uD06C ${info.chunk_count}\uAC1C`
-          );
-          this.display();
-        } catch (error) {
-          this.showError(error);
-        } finally {
-          button.setDisabled(false);
-        }
-      })
+    if (typeof this.owner.getMobileExportStatus === "function") {
+      void this.refreshMobileExportStatus();
+    } else {
+      label.setText("\uBC31\uC5D4\uB4DC \uB300\uAE30 \uC911");
+      detail.setText("\uBC31\uC5D4\uB4DC \uC2E4\uD589 \uC2DC \uD45C\uC2DC\uB429\uB2C8\uB2E4.");
+    }
+    const formatSize = (bytes) => bytes && bytes > 0 ? ` \xB7 ${(bytes / (1024 * 1024)).toFixed(1)} MB` : "";
+    const runManualExport = async (forceCompact) => {
+      const base = this.owner.lastMobileExportStatus;
+      this.updateMobileExportStatus({
+        enabled: draft.mobileExportEnabled,
+        state: "exporting",
+        folder: draft.mobileSnapshotFolder,
+        exported_folder: base?.exported_folder ?? null,
+        embedding_model: draft.mobileEmbeddingModel,
+        embedding_dim: draft.mobileEmbeddingDim,
+        base_generation: base?.base_generation ?? null,
+        delta_generation: base?.delta_generation ?? null,
+        file_count: base?.file_count ?? 0,
+        chunk_count: base?.chunk_count ?? 0,
+        delta_chunk_count: base?.delta_chunk_count ?? 0,
+        total_bytes: base?.total_bytes ?? 0,
+        last_exported_at: base?.last_exported_at ?? null,
+        last_error: null,
+        has_api_key: base?.has_api_key ?? Boolean(this.owner.getGeminiApiKey?.()),
+        progress_stage: "reading_db",
+        progress_done: 0,
+        progress_total: 0,
+        cached_count: 0
+      });
+      this.startMobileExportPolling();
+      try {
+        const info = await this.owner.exportMobileSnapshot(forceCompact);
+        this.stopMobileExportPolling();
+        this.updateMobileExportStatus(info);
+        const prefix = forceCompact ? "\uBAA8\uBC14\uC77C Base \uC2A4\uB0C5\uC0F7 \uC7AC\uC0DD\uC131 \uC644\uB8CC" : "\uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 \uB3D9\uAE30\uD654 \uC644\uB8CC";
+        new import_obsidian11.Notice(
+          `${prefix}: \uD30C\uC77C ${Number(info.file_count ?? 0).toLocaleString()}\uAC1C, \uCCAD\uD06C ${Number(info.chunk_count ?? 0).toLocaleString()}\uAC1C${formatSize(info.total_bytes)}`,
+          8e3
+        );
+      } catch (error) {
+        this.stopMobileExportPolling();
+        new import_obsidian11.Notice(
+          `Vault Search \uC624\uB958: ${error instanceof Error ? error.message : String(error)}`,
+          8e3
+        );
+        void this.refreshMobileExportStatus();
+      }
+    };
+    new import_obsidian11.Setting(parent).setName("\uC218\uB3D9 \uB3D9\uAE30\uD654 / \uBCF5\uAD6C").setDesc("\uD3C9\uC18C\uC5D0\uB294 \uC790\uB3D9\uC73C\uB85C \uAC31\uC2E0\uB429\uB2C8\uB2E4. \uC989\uC2DC \uB3D9\uAE30\uD654\uD558\uAC70\uB098 Base \uC2A4\uB0C5\uC0F7\uC744 \uC0C8\uB85C \uC555\uCD95\uD560 \uB54C\uB9CC \uC0AC\uC6A9\uD558\uC138\uC694.").addButton((button) => {
+      if (this.mobileExportEls) this.mobileExportEls.syncBtn = button;
+      button.setButtonText("\uC9C0\uAE08 \uB3D9\uAE30\uD654").onClick(() => runManualExport(false));
+    }).addButton((button) => {
+      if (this.mobileExportEls) this.mobileExportEls.compactBtn = button;
+      button.setButtonText("\uC804\uCCB4 \uB2E4\uC2DC \uB0B4\uBCF4\uB0B4\uAE30").onClick(() => runManualExport(true));
+    });
+  }
+  async refreshMobileExportStatus() {
+    if (typeof this.owner.getMobileExportStatus !== "function") return;
+    if (this.mobileExportPollInFlight) return;
+    this.mobileExportPollInFlight = true;
+    try {
+      const info = await this.owner.getMobileExportStatus();
+      const els = this.mobileExportEls;
+      if (!els || els.root.isConnected === false) {
+        this.stopMobileExportPolling();
+        return;
+      }
+      this.paintMobileExportStatus(info);
+      this.syncMobileExportPolling(info);
+    } catch {
+      const els = this.mobileExportEls;
+      if (!els || els.root.isConnected === false) {
+        this.stopMobileExportPolling();
+        return;
+      }
+      els.dot.className = "vault-search-dot vault-search-dot-mid";
+      els.label.setText("\uBC31\uC5D4\uB4DC \uB300\uAE30 \uC911");
+      els.progressWrap.toggleClass("is-visible", false);
+      els.detail.setText("\uBC31\uC5D4\uB4DC \uC2E4\uD589 \uC2DC \uD45C\uC2DC\uB429\uB2C8\uB2E4.");
+      els.syncBtn?.setDisabled(false);
+      els.compactBtn?.setDisabled(false);
+      this.stopMobileExportPolling();
+    } finally {
+      this.mobileExportPollInFlight = false;
+    }
+  }
+  syncMobileExportPolling(info) {
+    const active = info.state === "scheduled" || info.state === "exporting";
+    if (active && typeof this.owner.getMobileExportStatus === "function") {
+      this.startMobileExportPolling();
+    } else {
+      this.stopMobileExportPolling();
+    }
+  }
+  startMobileExportPolling() {
+    if (this.mobileExportPollTimer !== null) return;
+    if (typeof this.owner.getMobileExportStatus !== "function") return;
+    this.mobileExportPollTimer = setInterval(() => {
+      const els = this.mobileExportEls;
+      if (!els || els.root.isConnected === false) {
+        this.stopMobileExportPolling();
+        return;
+      }
+      void this.refreshMobileExportStatus();
+    }, 1500);
+  }
+  stopMobileExportPolling() {
+    if (this.mobileExportPollTimer !== null) {
+      clearInterval(this.mobileExportPollTimer);
+      this.mobileExportPollTimer = null;
+    }
+  }
+  paintMobileExportStatus(info) {
+    const els = this.mobileExportEls;
+    if (!els) return;
+    let tone = "mid";
+    let label = "\uB0B4\uBCF4\uB0B4\uAE30 \uC804";
+    if (info.state === "scheduled") {
+      tone = "accent";
+      label = "\uC790\uB3D9 \uB0B4\uBCF4\uB0B4\uAE30 \uB300\uAE30 \uC911\u2026";
+    } else if (info.state === "exporting") {
+      tone = "accent";
+      if (info.progress_stage === "reading_db") {
+        label = "\uB85C\uCEEC \uC778\uB371\uC2A4 \uC77D\uB294 \uC911\u2026";
+      } else if (info.progress_stage === "embedding") {
+        label = "Gemini \uC784\uBCA0\uB529 \uC911\u2026";
+      } else if (info.progress_stage === "writing_snapshot") {
+        label = "\uC2A4\uB0C5\uC0F7 \uD30C\uC77C \uC800\uC7A5 \uC911\u2026";
+      } else {
+        label = "\uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 \uB0B4\uBCF4\uB0B4\uB294 \uC911\u2026";
+      }
+    } else if (info.state === "error") {
+      tone = "bad";
+      label = "\uC624\uB958";
+    } else if (!info.enabled) {
+      tone = "mid";
+      label = "\uBE44\uD65C\uC131\uD654\uB428";
+    } else if (info.state === "ready") {
+      tone = "good";
+      label = "\uCD5C\uC2E0 (\uB0B4\uBCF4\uB0B4\uAE30 \uC644\uB8CC)";
+    } else if (!info.has_api_key) {
+      tone = "mid";
+      label = "Gemini API \uD0A4 \uD544\uC694";
+    }
+    els.dot.className = `vault-search-dot vault-search-dot-${tone}`;
+    els.label.setText(label);
+    const showProgress = info.state === "exporting" || info.state === "scheduled";
+    els.progressWrap.toggleClass("is-visible", showProgress);
+    const fillStyle = els.progressFill.style;
+    if (info.state === "exporting") {
+      const total = Number(info.progress_total ?? 0);
+      const done = Number(info.progress_done ?? 0);
+      const cached = Number(info.cached_count ?? 0);
+      if (info.progress_stage === "embedding" && total > 0) {
+        const pct = Math.max(0, Math.min(100, Math.round(done / total * 100)));
+        els.progressFill.removeClass("is-indeterminate");
+        if (fillStyle) fillStyle.width = `${pct}%`;
+        els.progressFill.setAttribute?.("data-pct", String(pct));
+        const cacheNote = cached > 0 ? ` \xB7 \uCE90\uC2DC ${cached.toLocaleString()}\uAC1C \uC7AC\uC0AC\uC6A9` : "";
+        els.progressText.setText(
+          `${done.toLocaleString()} / ${total.toLocaleString()} \uCCAD\uD06C (${pct}%)${cacheNote}`
+        );
+      } else if (info.progress_stage === "writing_snapshot") {
+        els.progressFill.removeClass("is-indeterminate");
+        if (fillStyle) fillStyle.width = "100%";
+        els.progressFill.setAttribute?.("data-pct", "100");
+        els.progressText.setText("\uC555\uCD95 \uBC0F \uBD84\uD560 \uC800\uC7A5 \uC911 (\uD30C\uC77C\uB2F9 3.9 MB \uC774\uD558)\u2026");
+      } else {
+        els.progressFill.addClass("is-indeterminate");
+        if (fillStyle) fillStyle.width = "";
+        els.progressFill.setAttribute?.("data-pct", "");
+        els.progressText.setText("\uB85C\uCEEC \uAC80\uC0C9 DB\uC5D0\uC11C \uCCAD\uD06C\uB97C \uC77D\uB294 \uC911\u2026");
+      }
+    } else if (info.state === "scheduled") {
+      els.progressFill.addClass("is-indeterminate");
+      if (fillStyle) fillStyle.width = "";
+      els.progressFill.setAttribute?.("data-pct", "");
+      if (typeof info.scheduled_for === "number" && Number.isFinite(info.scheduled_for)) {
+        const remaining = Math.max(
+          0,
+          Math.ceil(info.scheduled_for - Date.now() / 1e3)
+        );
+        els.progressText.setText(
+          remaining > 0 ? `\uC57D ${remaining}\uCD08 \uD6C4 \uC790\uB3D9 \uB0B4\uBCF4\uB0B4\uAE30 \uC2DC\uC791 \xB7 '\uC9C0\uAE08 \uB3D9\uAE30\uD654'\uB85C \uC989\uC2DC \uC2E4\uD589 \uAC00\uB2A5` : "\uACE7 \uC790\uB3D9 \uB0B4\uBCF4\uB0B4\uAE30 \uC2DC\uC791 \xB7 '\uC9C0\uAE08 \uB3D9\uAE30\uD654'\uB85C \uC989\uC2DC \uC2E4\uD589 \uAC00\uB2A5"
+        );
+      } else {
+        els.progressText.setText(
+          "\uACE7 \uC790\uB3D9 \uB0B4\uBCF4\uB0B4\uAE30 \uC2DC\uC791 \xB7 '\uC9C0\uAE08 \uB3D9\uAE30\uD654'\uB85C \uC989\uC2DC \uC2E4\uD589 \uAC00\uB2A5"
+        );
+      }
+    } else {
+      els.progressFill.removeClass("is-indeterminate");
+      els.progressText.setText("");
+    }
+    const sizePart = info.total_bytes && info.total_bytes > 0 ? ` \xB7 ${(info.total_bytes / (1024 * 1024)).toFixed(1)} MB` : "";
+    const stamp = this.formatUpdatedAt(info.last_exported_at);
+    const displayFolder = info.exported_folder || info.folder || this.owner.draftSettings.mobileSnapshotFolder;
+    const fileCount = Number(info.file_count ?? 0);
+    const chunkCount = Number(info.chunk_count ?? 0);
+    const deltaChunkCount = Number(info.delta_chunk_count ?? 0);
+    els.detail.setText(
+      `\uD30C\uC77C ${fileCount.toLocaleString()}\uAC1C \xB7 \uCCAD\uD06C ${chunkCount.toLocaleString()}\uAC1C (delta ${deltaChunkCount.toLocaleString()}\uAC1C)${sizePart}
+\uC800\uC7A5 \uD3F4\uB354: ${displayFolder} \xB7 Gemini \uD0A4: ${info.has_api_key ? "\uC124\uC815\uB428" : "\uC5C6\uC74C"} \xB7 \uB9C8\uC9C0\uB9C9 \uB0B4\uBCF4\uB0B4\uAE30: ${stamp}`
     );
+    const warnings = [];
+    if (info.last_error) warnings.push(`\uC624\uB958: ${info.last_error}`);
+    if (info.exported_folder && info.folder && info.exported_folder !== info.folder) {
+      warnings.push(
+        `\uC548\uB0B4: \uC124\uC815 \uD3F4\uB354(${info.folder})\uC640 \uB9C8\uC9C0\uB9C9 \uB0B4\uBCF4\uB0B4\uAE30 \uD3F4\uB354(${info.exported_folder})\uAC00 \uB2E4\uB985\uB2C8\uB2E4. \uACE7 \uC0C8 \uD3F4\uB354\uB85C \uB0B4\uBCF4\uB0B4\uAC70\uB098 '\uC9C0\uAE08 \uB3D9\uAE30\uD654'\uB97C \uC2E4\uD589\uD558\uC138\uC694.`
+      );
+    }
+    if (info.enabled && !info.has_api_key) {
+      warnings.push(
+        "\uC548\uB0B4: Gemini API \uD0A4\uB97C \uC800\uC7A5\uD574\uC57C \uC790\uB3D9 \uB0B4\uBCF4\uB0B4\uAE30\uAC00 \uC2E4\uD589\uB429\uB2C8\uB2E4."
+      );
+    }
+    els.warn.setText(warnings.join("\n"));
+    els.warn.toggleClass("is-visible", warnings.length > 0);
+    const exporting = info.state === "exporting";
+    els.syncBtn?.setDisabled(exporting);
+    els.compactBtn?.setDisabled(exporting);
   }
   renderGeminiKeySetting(parent) {
     const savedGeminiKey = this.owner.getGeminiApiKey?.() ?? "";
@@ -12058,6 +12292,8 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
   };
   /** Installed state of the agent integration (AGENTS.md block + wrapper + skill). */
   agentIntegration = null;
+  lastMobileExportStatus = null;
+  manualMobileExportInFlight = false;
   _unloaded = false;
   _agentIntegrationTask = null;
   async onload() {
@@ -12109,7 +12345,8 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
         this.app,
         this.settings.mcpServers || [],
         options
-      )
+      ),
+      (mobileStatus) => this.handleMobileExportStatus(mobileStatus)
     );
     this.desktopBackend = desktop;
     this.backend = desktop;
@@ -12214,6 +12451,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
   }
   onunload() {
     this._unloaded = true;
+    this.settingTab?.hide();
     if (this.draftApplyTimer !== null) clearTimeout(this.draftApplyTimer);
     this.queue?.dispose();
     this.clearRecoveryTimers();
@@ -12397,12 +12635,30 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
       }
     });
   }
+  handleMobileExportStatus(status) {
+    const prevState = this.lastMobileExportStatus?.state ?? null;
+    this.lastMobileExportStatus = status;
+    this.settingTab?.updateMobileExportStatus(status);
+    if (!this.manualMobileExportInFlight && prevState === "exporting") {
+      if (status.state === "ready") {
+        const sizeText = status.total_bytes && status.total_bytes > 0 ? ` \xB7 ${(status.total_bytes / (1024 * 1024)).toFixed(1)} MB` : "";
+        new import_obsidian18.Notice(
+          `\uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 \uB0B4\uBCF4\uB0B4\uAE30 \uC644\uB8CC: \uD30C\uC77C ${Number(status.file_count ?? 0).toLocaleString()}\uAC1C \xB7 \uCCAD\uD06C ${Number(status.chunk_count ?? 0).toLocaleString()}\uAC1C${sizeText}`,
+          8e3
+        );
+      } else if (status.state === "error" && status.last_error) {
+        new import_obsidian18.Notice(`\uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 \uB0B4\uBCF4\uB0B4\uAE30 \uC2E4\uD328: ${status.last_error}`, 1e4);
+      }
+    }
+  }
   async getMobileExportStatus() {
-    return this.requireDesktop().call(
+    const status = await this.requireDesktop().call(
       "mobile_export_status",
       {},
       15e3
     );
+    this.lastMobileExportStatus = status;
+    return status;
   }
   isMobileSnapshotPath(filePath) {
     const folder = (this.settings?.mobileSnapshotFolder || "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
@@ -12412,11 +12668,19 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
   }
   async exportMobileSnapshot(forceCompact = false) {
     await this.applyDraftSettings();
-    return this.requireDesktop().call(
-      "export_mobile_snapshot",
-      { force_compact: forceCompact },
-      6e5
-    );
+    this.manualMobileExportInFlight = true;
+    try {
+      const result = await this.requireDesktop().call(
+        "export_mobile_snapshot",
+        { force_compact: forceCompact },
+        6e5
+      );
+      this.lastMobileExportStatus = result;
+      this.settingTab?.updateMobileExportStatus(result);
+      return result;
+    } finally {
+      this.manualMobileExportInFlight = false;
+    }
   }
   async reloadMobileSnapshot() {
     if (!this.mobileBackend) return;

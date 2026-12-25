@@ -143,10 +143,16 @@ export interface VaultSearchSettings {
   settingsVersion?: number;
 }
 
+export type MobileExportProgressStage =
+  | "reading_db"
+  | "embedding"
+  | "writing_snapshot";
+
 export interface MobileExportStatus {
   enabled: boolean;
-  state: "idle" | "exporting" | "ready" | "error";
+  state: "idle" | "scheduled" | "exporting" | "ready" | "error";
   folder: string;
+  exported_folder?: string | null;
   embedding_model: string;
   embedding_dim: number;
   base_generation: string | null;
@@ -154,9 +160,15 @@ export interface MobileExportStatus {
   file_count: number;
   chunk_count: number;
   delta_chunk_count: number;
+  total_bytes?: number;
   last_exported_at: number | null;
   last_error: string | null;
   has_api_key: boolean;
+  progress_stage?: MobileExportProgressStage | null;
+  progress_done?: number;
+  progress_total?: number;
+  cached_count?: number;
+  scheduled_for?: number | null;
 }
 
 /** Install state of the plugin-side Python backend folder (version match

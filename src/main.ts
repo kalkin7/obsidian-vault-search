@@ -169,6 +169,8 @@ export default class VaultSearchPlugin extends Plugin {
   };
   /** Installed state of the agent integration (AGENTS.md block + wrapper + skill). */
   agentIntegration: AgentIntegrationStatus | null = null;
+  lastMobileExportStatus: MobileExportStatus | null = null;
+  private manualMobileExportInFlight = false;
   private _unloaded = false;
   private _agentIntegrationTask: Promise<void> | null = null;
 
@@ -226,6 +228,7 @@ export default class VaultSearchPlugin extends Plugin {
           this.settings.mcpServers || [],
           options,
         ),
+      (mobileStatus) => this.handleMobileExportStatus(mobileStatus),
     );
     this.desktopBackend = desktop;
     this.backend = desktop;
@@ -337,6 +340,7 @@ export default class VaultSearchPlugin extends Plugin {
 
   onunload(): void {
     this._unloaded = true;
+    this.settingTab?.hide();
     if (this.draftApplyTimer !== null) clearTimeout(this.draftApplyTimer);
     this.queue?.dispose();
     this.clearRecoveryTimers();
@@ -547,12 +551,34 @@ export default class VaultSearchPlugin extends Plugin {
     });
   }
 
+  private handleMobileExportStatus(status: MobileExportStatus): void {
+    const prevState = this.lastMobileExportStatus?.state ?? null;
+    this.lastMobileExportStatus = status;
+    this.settingTab?.updateMobileExportStatus(status);
+    if (!this.manualMobileExportInFlight && prevState === "exporting") {
+      if (status.state === "ready") {
+        const sizeText =
+          status.total_bytes && status.total_bytes > 0
+            ? ` · ${(status.total_bytes / (1024 * 1024)).toFixed(1)} MB`
+            : "";
+        new Notice(
+          `모바일 스냅샷 내보내기 완료: 파일 ${Number(status.file_count ?? 0).toLocaleString()}개 · 청크 ${Number(status.chunk_count ?? 0).toLocaleString()}개${sizeText}`,
+          8000,
+        );
+      } else if (status.state === "error" && status.last_error) {
+        new Notice(`모바일 스냅샷 내보내기 실패: ${status.last_error}`, 10000);
+      }
+    }
+  }
+
   async getMobileExportStatus(): Promise<MobileExportStatus> {
-    return this.requireDesktop().call<MobileExportStatus>(
+    const status = await this.requireDesktop().call<MobileExportStatus>(
       "mobile_export_status",
       {},
       15_000,
     );
+    this.lastMobileExportStatus = status;
+    return status;
   }
 
   private isMobileSnapshotPath(filePath: string): boolean {
@@ -567,11 +593,19 @@ export default class VaultSearchPlugin extends Plugin {
 
   async exportMobileSnapshot(forceCompact = false): Promise<MobileExportStatus> {
     await this.applyDraftSettings();
-    return this.requireDesktop().call<MobileExportStatus>(
-      "export_mobile_snapshot",
-      { force_compact: forceCompact },
-      600_000,
-    );
+    this.manualMobileExportInFlight = true;
+    try {
+      const result = await this.requireDesktop().call<MobileExportStatus>(
+        "export_mobile_snapshot",
+        { force_compact: forceCompact },
+        600_000,
+      );
+      this.lastMobileExportStatus = result;
+      this.settingTab?.updateMobileExportStatus(result);
+      return result;
+    } finally {
+      this.manualMobileExportInFlight = false;
+    }
   }
 
   async reloadMobileSnapshot(): Promise<void> {

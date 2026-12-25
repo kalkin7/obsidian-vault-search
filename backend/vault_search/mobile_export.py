@@ -591,11 +591,17 @@ class MobileExportManager:
         )
         self._export_lock = threading.Lock()
         self._timer_lock = threading.Lock()
+        self._progress_lock = threading.Lock()
         self._timer: threading.Timer | None = None
         self._pending_force_compact = False
         self._closed = False
         self._state = "idle"
         self._last_error: str | None = None
+        self._progress_stage: str | None = None
+        self._progress_done = 0
+        self._progress_total = 0
+        self._cached_count = 0
+        self._scheduled_for: float | None = None
         self._cache = MobileEmbeddingCache(config.data_dir / "mobile-embed-cache.db")
         self._state_path = config.data_dir / "mobile-export-state.json"
 
@@ -619,12 +625,44 @@ class MobileExportManager:
 
         return (_resolve_api_key("GEMINI_API_KEY") or "").strip()
 
+    def _emit_status(self, payload: dict[str, Any] | None = None) -> None:
+        with contextlib.suppress(Exception):
+            self.event_sink(
+                "mobile_export",
+                payload if payload is not None else self.status(),
+            )
+
+    def needs_export(self) -> bool:
+        local = self._read_local_state()
+        if not local.get("base_generation"):
+            return True
+        if local.get("folder") != self.config.mobile_snapshot_folder:
+            return True
+        if local.get("embedding_model") != self.config.mobile_embedding_model:
+            return True
+        if int(local.get("embedding_dim") or 0) != int(self.config.mobile_embedding_dim):
+            return True
+        return False
+
     def status(self) -> dict[str, Any]:
         local = self._read_local_state()
+        with self._progress_lock:
+            state = self._state
+            last_error = self._last_error
+            progress_stage = self._progress_stage
+            progress_done = self._progress_done
+            progress_total = self._progress_total
+            cached_count = self._cached_count
+            scheduled_for = self._scheduled_for
+        if state == "idle" and local.get("base_generation") and not last_error:
+            effective_state = "ready"
+        else:
+            effective_state = state
         return {
             "enabled": bool(self.config.mobile_export_enabled),
-            "state": self._state,
+            "state": effective_state,
             "folder": self.config.mobile_snapshot_folder,
+            "exported_folder": local.get("folder"),
             "embedding_model": self.config.mobile_embedding_model,
             "embedding_dim": int(self.config.mobile_embedding_dim),
             "base_generation": local.get("base_generation"),
@@ -632,10 +670,28 @@ class MobileExportManager:
             "file_count": int(local.get("file_count") or 0),
             "chunk_count": int(local.get("chunk_count") or 0),
             "delta_chunk_count": int(local.get("delta_chunk_count") or 0),
+            "total_bytes": int(local.get("total_bytes") or 0),
             "last_exported_at": local.get("last_exported_at"),
-            "last_error": self._last_error,
+            "last_error": last_error,
             "has_api_key": bool(self._api_key()),
+            "progress_stage": progress_stage,
+            "progress_done": progress_done,
+            "progress_total": progress_total,
+            "cached_count": cached_count,
+            "scheduled_for": scheduled_for,
         }
+
+    def cancel_scheduled(self) -> None:
+        with self._timer_lock:
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            self._pending_force_compact = False
+        with self._progress_lock:
+            self._scheduled_for = None
+            if self._state == "scheduled":
+                self._state = "idle"
+        self._emit_status()
 
     def schedule_export(self, *, force_compact: bool = False) -> None:
         """Schedule a debounced background export if enabled and key present."""
@@ -651,9 +707,15 @@ class MobileExportManager:
                 self._pending_force_compact = True
             if self._timer is not None:
                 self._timer.cancel()
+            scheduled_for = time.time() + delay
             self._timer = threading.Timer(delay, self._run_scheduled)
             self._timer.daemon = True
+            with self._progress_lock:
+                self._scheduled_for = scheduled_for
+                if self._state != "exporting":
+                    self._state = "scheduled"
             self._timer.start()
+        self._emit_status()
 
     def _run_scheduled(self) -> None:
         with self._timer_lock:
@@ -665,9 +727,7 @@ class MobileExportManager:
         try:
             self.export(force_compact=force)
         except Exception as exc:
-            # Errors are recorded in status and emitted safely; never crash timer thread.
-            self._last_error = str(exc)
-            self._state = "error"
+            # export() already records _last_error/_state and emits mobile_export.
             with contextlib.suppress(Exception):
                 self.event_sink(
                     "warning",
@@ -680,18 +740,47 @@ class MobileExportManager:
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
+            self._pending_force_compact = False
+        with self._progress_lock:
+            self._scheduled_for = None
 
     def export(self, *, force_compact: bool = False) -> dict[str, Any]:
         with self._export_lock:
-            self._state = "exporting"
-            self._last_error = None
+            with self._timer_lock:
+                if self._timer is not None:
+                    self._timer.cancel()
+                    self._timer = None
+                force_compact = force_compact or self._pending_force_compact
+                self._pending_force_compact = False
+            with self._progress_lock:
+                self._state = "exporting"
+                self._last_error = None
+                self._progress_stage = "reading_db"
+                self._progress_done = 0
+                self._progress_total = 0
+                self._cached_count = 0
+                self._scheduled_for = None
+            self._emit_status()
             try:
-                result = self._export_locked(force_compact=force_compact)
-                self._state = "ready"
+                self._export_locked(force_compact=force_compact)
+                with self._progress_lock:
+                    self._state = "ready"
+                    self._progress_stage = None
+                    self._progress_done = 0
+                    self._progress_total = 0
+                    self._cached_count = 0
+                result = self.status()
+                self._emit_status(result)
                 return result
             except Exception as exc:
-                self._state = "error"
-                self._last_error = str(exc)
+                with self._progress_lock:
+                    self._state = "error"
+                    self._last_error = str(exc)
+                    self._progress_stage = None
+                    self._progress_done = 0
+                    self._progress_total = 0
+                    self._cached_count = 0
+                self._emit_status()
                 raise
 
     @staticmethod
@@ -723,6 +812,15 @@ class MobileExportManager:
             self._cache.hash_key(model, dim, c["embedding_text"]) for c in targets
         ]
         cached = self._cache.get_many(model, dim, hashes)
+        total_targets = len(targets)
+        cached_targets = sum(1 for h in hashes if h in cached)
+        with self._progress_lock:
+            self._progress_stage = "embedding"
+            self._progress_done = cached_targets
+            self._progress_total = total_targets
+            self._cached_count = cached_targets
+        self._emit_status()
+
         missing_by_hash: dict[str, str] = {}
         for chunk, text_hash in zip(targets, hashes, strict=True):
             if text_hash not in cached and text_hash not in missing_by_hash:
@@ -753,6 +851,10 @@ class MobileExportManager:
                 self._cache.put_many(model, dim, to_store)
                 for h, scale, vec in to_store:
                     cached[h] = (scale, vec)
+                done_targets = sum(1 for h in hashes if h in cached)
+                with self._progress_lock:
+                    self._progress_done = done_targets
+                self._emit_status()
 
         resolved: dict[int, tuple[float, bytes]] = {}
         for chunk, text_hash in zip(targets, hashes, strict=True):
@@ -857,14 +959,32 @@ class MobileExportManager:
         old_delta_name = (
             f"delta-{existing_delta_gen}.json.gz" if existing_delta_gen else None
         )
-        _write_bytes_atomic(snapshot_dir / delta_name, delta_bytes)
-        _write_bytes_atomic(
-            snapshot_dir / "manifest.json",
-            json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
+        manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode(
+            "utf-8"
         )
+        _write_bytes_atomic(snapshot_dir / delta_name, delta_bytes)
+        _write_bytes_atomic(snapshot_dir / "manifest.json", manifest_bytes)
         if old_delta_name and old_delta_name != delta_name:
             with contextlib.suppress(OSError):
                 (snapshot_dir / old_delta_name).unlink()
+
+        total_bytes = int(local.get("total_bytes") or 0)
+        computed_bytes = 0
+        all_ok = True
+        base_files = manifest.get("base_files") or {}
+        part_names: list[str] = []
+        for key in ("chunks", "lex", "vec"):
+            parts = base_files.get(key)
+            if isinstance(parts, list):
+                part_names.extend(str(name) for name in parts)
+        for name in [*part_names, delta_name, "manifest.json"]:
+            try:
+                computed_bytes += (snapshot_dir / name).stat().st_size
+            except OSError:
+                all_ok = False
+                break
+        if all_ok and computed_bytes > 0:
+            total_bytes = computed_bytes
 
         self._write_local_state(
             {
@@ -874,10 +994,10 @@ class MobileExportManager:
                 "file_count": len(snap["files"]),
                 "chunk_count": len(snap["chunks"]),
                 "delta_chunk_count": len(delta_chunks),
+                "total_bytes": total_bytes,
                 "last_exported_at": manifest["updated_at"],
             }
         )
-        self._state = "ready"
         return self.status()
 
     def _build_delta_payload(
@@ -892,6 +1012,9 @@ class MobileExportManager:
         dim: int,
     ) -> tuple[bytes, dict[str, Any], str, str]:
         embeddings = self._resolve_embeddings(model, dim, delta_chunks)
+        with self._progress_lock:
+            self._progress_stage = "writing_snapshot"
+        self._emit_status()
         chunks_by_file: dict[str, list[dict[str, Any]]] = {}
         for chunk in delta_chunks:
             chunks_by_file.setdefault(chunk["file_path"], []).append(chunk)
@@ -984,6 +1107,9 @@ class MobileExportManager:
         files: list[str] = snap["files"]
         file_idx_map = {fp: idx for idx, fp in enumerate(files)}
         embeddings = self._resolve_embeddings(model, dim, chunks)
+        with self._progress_lock:
+            self._progress_stage = "writing_snapshot"
+        self._emit_status()
 
         compact_chunks: list[list[Any]] = []
         body_docs: dict[int, Counter[str]] = {}
@@ -1100,9 +1226,16 @@ class MobileExportManager:
             "delta_chunk_count": 0,
             "updated_at": now,
         }
-        _write_bytes_atomic(
-            snapshot_dir / "manifest.json",
-            json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
+        manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode(
+            "utf-8"
+        )
+        _write_bytes_atomic(snapshot_dir / "manifest.json", manifest_bytes)
+        total_bytes = (
+            len(chunks_payload)
+            + len(lex_payload)
+            + len(vec_payload)
+            + len(delta_bytes)
+            + len(manifest_bytes)
         )
 
         # Clean up stale previous base/delta artifacts and old orphaned temp files
@@ -1132,8 +1265,8 @@ class MobileExportManager:
                 "file_count": len(files),
                 "chunk_count": len(compact_chunks),
                 "delta_chunk_count": 0,
+                "total_bytes": total_bytes,
                 "last_exported_at": now,
             }
         )
-        self._state = "ready"
         return self.status()

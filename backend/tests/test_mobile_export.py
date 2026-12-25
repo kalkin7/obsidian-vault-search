@@ -392,3 +392,186 @@ def test_service_sync_paths_does_not_schedule_export_for_noop_changes(
         assert scheduled == [False]
     finally:
         service.close()
+
+
+def test_mobile_export_emits_live_progress_events_and_total_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(mobile_export, "GEMINI_BATCH_LIMIT", 2)
+
+    cfg = _make_config(tmp_path)
+    cfg.mobile_export_auto_debounce_seconds = 30.0
+    events: list[tuple[str, dict[str, Any]]] = []
+    fake_client = _FakeGeminiClient(dim=8)
+    manager = MobileExportManager(
+        cfg,
+        event_sink=lambda event, data: events.append((event, dict(data))),
+        client_factory=lambda _k, _m, d: fake_client,
+    )
+    try:
+        _seed_db(
+            cfg,
+            [
+                ("notes/1.md", "h1", "첫 번째 테스트 문서 내용", ["제목1"]),
+                ("notes/2.md", "h2", "두 번째 테스트 문서 내용", ["제목2"]),
+                ("notes/3.md", "h3", "세 번째 테스트 문서 내용", ["제목3"]),
+                ("notes/4.md", "h4", "네 번째 테스트 문서 내용", ["제목4"]),
+                ("notes/5.md", "h5", "다섯 번째 테스트 문서 내용", ["제목5"]),
+            ],
+        )
+
+        # Pre-seed one chunk in the cache to confirm cached_count is reported.
+        h1 = manager._cache.hash_key(cfg.mobile_embedding_model, 8, "첫 번째 테스트 문서 내용")
+        s1, v1 = quantize_int8(_deterministic_vec("첫 번째 테스트 문서 내용", 8))
+        manager._cache.put_many(cfg.mobile_embedding_model, 8, [(h1, s1, v1)])
+
+        manager.schedule_export(force_compact=False)
+        assert events[-1][0] == "mobile_export"
+        assert events[-1][1]["state"] == "scheduled"
+        assert events[-1][1]["scheduled_for"] is not None
+
+        # Running export() cancels the pending debounce timer and emits stages in order.
+        result = manager.export(force_compact=False)
+        assert manager._timer is None
+        assert result["state"] == "ready"
+        assert result["exported_folder"] == cfg.mobile_snapshot_folder
+        assert result["total_bytes"] > 0
+
+        # Confirm persisted state reports "ready" even on a fresh manager instance.
+        restarted = MobileExportManager(cfg)
+        assert restarted.status()["state"] == "ready"
+        assert restarted.status()["exported_folder"] == cfg.mobile_snapshot_folder
+        assert restarted.status()["total_bytes"] == result["total_bytes"]
+        assert restarted.needs_export() is False
+
+        mobile_events = [data for event, data in events if event == "mobile_export"]
+        stages = [(e["state"], e.get("progress_stage")) for e in mobile_events]
+        assert ("scheduled", None) in stages
+        assert ("exporting", "reading_db") in stages
+        assert ("exporting", "embedding") in stages
+        assert ("exporting", "writing_snapshot") in stages
+        assert stages[-1] == ("ready", None)
+
+        embed_events = [
+            e
+            for e in mobile_events
+            if e["state"] == "exporting" and e.get("progress_stage") == "embedding"
+        ]
+        assert embed_events[0]["cached_count"] == 1
+        assert embed_events[0]["progress_done"] == 1
+        assert embed_events[0]["progress_total"] == 5
+        done_values = [e["progress_done"] for e in embed_events]
+        assert done_values == sorted(done_values)
+        assert done_values[-1] == 5
+
+        # Delta update should refresh total_bytes and keep exported_folder consistent.
+        _seed_db(
+            cfg,
+            [
+                ("notes/1.md", "h1", "첫 번째 테스트 문서 내용", ["제목1"]),
+                ("notes/2.md", "h2-mod", "두 번째 수정된 테스트 문서 내용", ["제목2"]),
+                ("notes/3.md", "h3", "세 번째 테스트 문서 내용", ["제목3"]),
+                ("notes/4.md", "h4", "네 번째 테스트 문서 내용", ["제목4"]),
+                ("notes/5.md", "h5", "다섯 번째 테스트 문서 내용", ["제목5"]),
+            ],
+        )
+        delta_result = manager.export(force_compact=False)
+        assert delta_result["state"] == "ready"
+        assert delta_result["delta_chunk_count"] == 1
+        assert delta_result["total_bytes"] > 0
+        assert delta_result["exported_folder"] == cfg.mobile_snapshot_folder
+    finally:
+        manager.close()
+
+
+def test_service_apply_config_reschedules_and_cancels_mobile_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    cfg = _make_config(tmp_path)
+    _seed_db(cfg, [("notes/a.md", "h1", "테스트 노트 내용", ["제목"])])
+
+    service = SearchService(cfg, lambda _event, _data: None)
+    try:
+        scheduled: list[bool] = []
+        cancelled: list[bool] = []
+        monkeypatch.setattr(
+            service.mobile_exporter,
+            "schedule_export",
+            lambda force_compact=False: scheduled.append(force_compact),
+        )
+        monkeypatch.setattr(
+            service.mobile_exporter,
+            "cancel_scheduled",
+            lambda: cancelled.append(True),
+        )
+
+        # Already enabled: changing folder, model, or dim triggers schedule_export.
+        service.call("apply_search_config", {"mobileSnapshotFolder": "9_System/mobile-index"})
+        assert scheduled == [False]
+        service.call("apply_search_config", {"mobileEmbeddingModel": "gemini-embedding-002"})
+        assert scheduled == [False, False]
+        service.call("apply_search_config", {"mobileEmbeddingDim": 512})
+        assert scheduled == [False, False, False]
+
+        # Disabling cancels pending scheduled export.
+        service.call("apply_search_config", {"mobileExportEnabled": False})
+        assert cancelled == [True]
+
+        # Re-enabling triggers schedule_export again.
+        service.call("apply_search_config", {"mobileExportEnabled": True})
+        assert scheduled == [False, False, False, False]
+
+        # needs_export() reflects folder/model/dim drift.
+        service.mobile_exporter._write_local_state(
+            {
+                "base_generation": "abc123",
+                "folder": "AI Vault Search/mobile-index",
+                "embedding_model": "gemini-embedding-002",
+                "embedding_dim": 512,
+            }
+        )
+        assert service.mobile_exporter.needs_export() is True
+
+        # set_llm_secrets with GEMINI_API_KEY schedules export when needs_export() is True.
+        service.call("set_llm_secrets", {"keys": {"GEMINI_API_KEY": "test-key"}})
+        assert scheduled == [False, False, False, False, False]
+
+        # When local state matches current config, set_llm_secrets does NOT reschedule.
+        service.mobile_exporter._write_local_state(
+            {
+                "base_generation": "abc123",
+                "folder": "9_System/mobile-index",
+                "embedding_model": "gemini-embedding-002",
+                "embedding_dim": 512,
+            }
+        )
+        assert service.mobile_exporter.needs_export() is False
+        service.call("set_llm_secrets", {"keys": {"GEMINI_API_KEY": "test-key"}})
+        assert scheduled == [False, False, False, False, False]
+    finally:
+        service.close()
+
+
+def test_cancel_scheduled_resets_state_and_emits_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    cfg = _make_config(tmp_path)
+    cfg.mobile_export_auto_debounce_seconds = 60.0
+    events: list[tuple[str, dict[str, Any]]] = []
+    manager = MobileExportManager(
+        cfg,
+        event_sink=lambda event, data: events.append((event, dict(data))),
+    )
+    try:
+        manager.schedule_export(force_compact=False)
+        assert manager.status()["state"] == "scheduled"
+        manager.cancel_scheduled()
+        assert manager.status()["state"] == "idle"
+        assert manager.status()["scheduled_for"] is None
+        assert events[-1][0] == "mobile_export"
+        assert events[-1][1]["state"] == "idle"
+    finally:
+        manager.close()
