@@ -238,6 +238,72 @@ export class VaultSearchSettingTab extends PluginSettingTab {
     this.heading(parent, "모바일 검색 인덱스");
     this.renderStatusCard(parent, status);
 
+    const mobileInfo = this.owner.getMobileBackendInfo?.() ?? null;
+    const seekReason = mobileInfo?.seekReason ?? "missing";
+    const seekReady = seekReason === "ready";
+    const effectiveEngine: "seek" | "snapshot" =
+      draft.mobileSearchBackend === "seek"
+        ? "seek"
+        : draft.mobileSearchBackend === "snapshot"
+          ? "snapshot"
+          : seekReady
+            ? "seek"
+            : "snapshot";
+
+    new Setting(parent)
+      .setName("모바일 검색 엔진")
+      .setDesc(
+        "자동 모드는 Seek 플러그인(searchForApi 지원)이 설치되어 있으면 온디바이스 Seek 인덱스를 사용하고, 없으면 모바일 스냅샷으로 폴백합니다.",
+      )
+      .addDropdown((dropdown) => {
+        dropdown
+          .addOption("auto", "자동 (Seek 우선, 없으면 스냅샷)")
+          .addOption("seek", "Seek 플러그인 (온디바이스 · API 불필요)")
+          .addOption("snapshot", "모바일 스냅샷 (Gemini / 키워드)")
+          .setValue(draft.mobileSearchBackend || "auto")
+          .onChange((value) => {
+            draft.mobileSearchBackend = value as typeof draft.mobileSearchBackend;
+            this.display();
+          });
+      });
+
+    if (effectiveEngine === "seek") {
+      if (seekReady) {
+        new Setting(parent)
+          .setName("Seek 브리지 활성")
+          .setDesc(
+            "Seek 플러그인의 온디바이스 인덱스를 직접 사용합니다. Gemini API 키나 데스크톱 스냅샷 내보내기가 필요하지 않으며, AI 답변 에이전트(vault_search·vault_read·vault_grep)가 그대로 동작합니다.",
+          )
+          .addButton((button) =>
+            button
+              .setButtonText("Seek 상태 새로고침")
+              .setCta()
+              .onClick(async () => {
+                button.setDisabled(true);
+                try {
+                  await this.owner.reloadMobileSnapshot();
+                  new Notice("Seek 인덱스 상태를 새로고침했습니다.");
+                  this.display();
+                } catch (error) {
+                  this.showError(error);
+                } finally {
+                  button.setDisabled(false);
+                }
+              }),
+          );
+      } else {
+        const reasonMsg =
+          seekReason === "unsupported_version"
+            ? "설치된 Seek 플러그인이 searchForApi를 지원하지 않습니다. 최신 Obsidian-Seek-knotes 빌드로 업데이트하거나, 검색 엔진을 '자동'/'모바일 스냅샷'으로 변경해 주세요."
+            : "Seek 플러그인이 설치되어 있지 않거나 비활성화되어 있습니다. Seek를 활성화하거나, 검색 엔진을 '자동'/'모바일 스냅샷'으로 변경해 주세요.";
+        parent.createEl("div", {
+          cls: "vault-search-inline-warn is-visible",
+          text: reasonMsg,
+        });
+      }
+      return;
+    }
+
     const hasGemini = Boolean(this.owner.getGeminiApiKey?.());
     new Setting(parent)
       .setName("검색 모드")

@@ -547,7 +547,14 @@ function expandWikiSources(
   }));
 }
 
-export class MobileSearchEngine {
+export interface IMobileSearchEngine {
+  search(
+    query: string,
+    options?: { topK?: number; verbose?: boolean; intent?: string },
+  ): Promise<MobileSearchOutcome>;
+}
+
+export class MobileSearchEngine implements IMobileSearchEngine {
   constructor(
     private readonly store: MobileSnapshotStore,
     private readonly getSettings: () => VaultSearchSettings,

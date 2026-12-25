@@ -65,6 +65,8 @@ export type BackendState =
   | "rebuilding_vectors"
   | "error";
 
+export type MobileSearchBackend = "auto" | "seek" | "snapshot";
+
 export interface VaultSearchSettings {
   loadPolicy: LoadPolicy;
   pythonExecutable: string;
@@ -135,6 +137,7 @@ export interface VaultSearchSettings {
   /** Migration marker: true once legacy v0.1.59~0.1.63 HTTP URLs have been migrated to secretStorage. */
   mcpHttpUrlsMigrated?: boolean;
   // --- Mobile snapshot export (Gemini Base + Delta) ---
+  mobileSearchBackend: MobileSearchBackend;
   mobileExportEnabled: boolean;
   mobileSnapshotFolder: string;
   mobileEmbeddingModel: string;

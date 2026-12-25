@@ -380,6 +380,13 @@ export default class VaultSearchPlugin extends Plugin {
         );
       }
     }
+    if (
+      !["auto", "seek", "snapshot"].includes(
+        String(this.settings.mobileSearchBackend),
+      )
+    ) {
+      this.settings.mobileSearchBackend = "auto";
+    }
     this.settings.answerModel = migrateModelId(
       String(this.settings.answerModel || DEFAULT_SETTINGS.answerModel),
       this.settings.answerProvider,
@@ -638,6 +645,18 @@ export default class VaultSearchPlugin extends Plugin {
   async reloadMobileSnapshot(): Promise<void> {
     if (!this.mobileBackend) return;
     await this.mobileBackend.reloadSnapshot();
+  }
+
+  getMobileBackendInfo(): {
+    engine: "seek" | "snapshot";
+    seekReason: "ready" | "missing" | "unsupported_version";
+  } | null {
+    if (!this.mobileBackend) return null;
+    const avail = this.mobileBackend.seekAvailability();
+    return {
+      engine: this.mobileBackend.activeEngine,
+      seekReason: avail.reason,
+    };
   }
 
   getProviderApiKey(provider: LLMProviderId): string {
@@ -1130,7 +1149,10 @@ export default class VaultSearchPlugin extends Plugin {
       if (!this.draftDirty) {
         this.syncDraftTo(this.settings);
       }
-      if (previous.mobileSnapshotFolder !== next.mobileSnapshotFolder) {
+      if (
+        previous.mobileSnapshotFolder !== next.mobileSnapshotFolder ||
+        previous.mobileSearchBackend !== next.mobileSearchBackend
+      ) {
         await this.mobileBackend?.reloadSnapshot().catch(() => undefined);
       }
       for (const view of this.aiSearchViews) view.refreshModelSelector();

@@ -25,7 +25,7 @@ import {
   type AgentMessage,
   type ToolDefinition,
 } from "./llm-client";
-import type { MobileSearchEngine } from "./search-engine";
+import type { IMobileSearchEngine } from "./search-engine";
 
 const HARD_MAX_TURNS = 40;
 const TURN_BUDGET_CALL_ID = "turn_budget";
@@ -161,7 +161,7 @@ export class MobileAgentRunner {
 
   constructor(
     private readonly app: App,
-    private readonly searchEngine: MobileSearchEngine,
+    private readonly searchEngine: IMobileSearchEngine,
     private readonly getSettings: () => VaultSearchSettings,
     private readonly getProviderApiKey: (
       provider: VaultSearchSettings["answerProvider"],

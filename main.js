@@ -442,6 +442,7 @@ var DEFAULT_SETTINGS = {
   skillsEnabled: false,
   skillRoots: [],
   enabledSkills: [],
+  mobileSearchBackend: "auto",
   mobileExportEnabled: false,
   mobileSnapshotFolder: DEFAULT_MOBILE_SNAPSHOT_FOLDER,
   mobileEmbeddingModel: GEMINI_EMBEDDING_DEFAULT_MODEL,
@@ -2417,6 +2418,99 @@ var MobileSearchEngine = class {
   }
 };
 
+// src/mobile/seek-bridge.ts
+var SeekBridgeError = class extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+    this.name = "SeekBridgeError";
+  }
+};
+function resolveSeekPlugin(app) {
+  const manager = app.plugins;
+  if (!manager) {
+    return { plugin: null, reason: "missing" };
+  }
+  if (manager.enabledPlugins instanceof Set && !manager.enabledPlugins.has("seek")) {
+    return { plugin: null, reason: "missing" };
+  }
+  const candidate = typeof manager.getPlugin === "function" ? manager.getPlugin("seek") : manager.plugins?.["seek"];
+  if (!candidate || typeof candidate !== "object") {
+    return { plugin: null, reason: "missing" };
+  }
+  if (typeof candidate.searchForApi !== "function") {
+    return { plugin: null, reason: "unsupported_version" };
+  }
+  return { plugin: candidate, reason: "ready" };
+}
+var SeekBridgeSearchEngine = class {
+  constructor(app, getSettings) {
+    this.app = app;
+    this.getSettings = getSettings;
+  }
+  inspectAvailability() {
+    const { plugin, reason } = resolveSeekPlugin(this.app);
+    return { available: plugin !== null, reason };
+  }
+  async getStats() {
+    const { plugin } = resolveSeekPlugin(this.app);
+    if (!plugin || typeof plugin.getIndexStats !== "function") return null;
+    try {
+      const stats = await plugin.getIndexStats();
+      if (!stats || typeof stats !== "object") return null;
+      return {
+        files: Number.isFinite(stats.files) ? stats.files : 0,
+        chunks: Number.isFinite(stats.chunks) ? stats.chunks : 0,
+        lastUpdatedAt: typeof stats.lastUpdatedAt === "string" ? stats.lastUpdatedAt : null
+      };
+    } catch {
+      return null;
+    }
+  }
+  async search(query, options) {
+    const { plugin, reason } = resolveSeekPlugin(this.app);
+    if (!plugin) {
+      const message = reason === "unsupported_version" ? "\uC124\uCE58\uB41C Seek \uD50C\uB7EC\uADF8\uC778\uC774 Vault Search \uC5F0\uB3D9 API(searchForApi)\uB97C \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4. \uCD5C\uC2E0 Obsidian-Seek-knotes \uBE4C\uB4DC\uB85C \uC5C5\uB370\uC774\uD2B8\uD574 \uC8FC\uC138\uC694." : "Seek \uD50C\uB7EC\uADF8\uC778\uC774 \uC124\uCE58\uB418\uC5B4 \uC788\uC9C0 \uC54A\uAC70\uB098 \uBE44\uD65C\uC131\uD654\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.";
+      throw new SeekBridgeError("SEEK_UNAVAILABLE", message);
+    }
+    const cleaned = (query || "").trim();
+    if (!cleaned) {
+      return { results: [], mode: "hybrid" };
+    }
+    const configuredTopK = Number(this.getSettings().finalTopK) || 40;
+    const rawTopK = typeof options?.topK === "number" && Number.isFinite(options.topK) ? options.topK : configuredTopK;
+    const topK = Math.max(1, Math.min(100, Math.floor(rawTopK)));
+    let response;
+    try {
+      response = await plugin.searchForApi(cleaned, { topK });
+    } catch (error) {
+      throw new SeekBridgeError(
+        "SEEK_SEARCH_FAILED",
+        `Seek \uAC80\uC0C9 \uC2E4\uD328: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+    const rawHits = Array.isArray(response?.results) ? response.results : [];
+    const results = [];
+    for (const hit of rawHits) {
+      if (!hit || typeof hit.file_path !== "string") continue;
+      const filePath = hit.file_path.replace(/\\/g, "/").trim();
+      if (!filePath) continue;
+      const startLine = typeof hit.start_line === "number" && Number.isFinite(hit.start_line) && hit.start_line > 0 ? Math.floor(hit.start_line) : 1;
+      const channels = Array.isArray(hit.channels) && hit.channels.length > 0 ? hit.channels.map(String) : ["seek"];
+      results.push({
+        rank: results.length + 1,
+        file_path: filePath,
+        score: Number.isFinite(hit.score) ? hit.score : 0,
+        content: String(hit.content || hit.snippet || "").trim(),
+        heading_path: Array.isArray(hit.heading_path) ? hit.heading_path.map(String) : [],
+        start_line: startLine,
+        channels
+      });
+    }
+    return { results, mode: "hybrid" };
+  }
+};
+
 // src/mobile/snapshot-store.ts
 var import_obsidian4 = require("obsidian");
 
@@ -3326,31 +3420,89 @@ var MobileBackendManager = class {
     this.getGeminiApiKey = getGeminiApiKey2;
     this.getProviderApiKey = getProviderApiKey;
     this.statusChanged = statusChanged;
-    this.store = new MobileSnapshotStore(app, () => this.getSettings().mobileSnapshotFolder);
+    this.store = new MobileSnapshotStore(
+      app,
+      () => this.getSettings().mobileSnapshotFolder
+    );
     this.searchEngine = new MobileSearchEngine(
       this.store,
       getSettings,
       getGeminiApiKey2
     );
+    this.seekBridge = new SeekBridgeSearchEngine(app, getSettings);
+    const delegatingEngine = {
+      search: (query, options) => this.runSearch(query, options)
+    };
     this.agentRunner = new MobileAgentRunner(
       app,
-      this.searchEngine,
+      delegatingEngine,
       getSettings,
       getProviderApiKey
     );
   }
   store;
   searchEngine;
+  seekBridge;
   agentRunner;
   statusValue = { state: "stopped" };
   get status() {
     return { ...this.statusValue };
+  }
+  get activeEngine() {
+    return this.resolveActiveEngine();
+  }
+  seekAvailability() {
+    return this.seekBridge.inspectAvailability();
+  }
+  resolveActiveEngine() {
+    const pref = this.getSettings().mobileSearchBackend || "auto";
+    if (pref === "seek") return "seek";
+    if (pref === "snapshot") return "snapshot";
+    return this.seekBridge.inspectAvailability().available ? "seek" : "snapshot";
+  }
+  async runSearch(query, options) {
+    if (this.resolveActiveEngine() === "seek") {
+      return this.seekBridge.search(query, options);
+    }
+    return this.searchEngine.search(query, options);
   }
   setStatus(next) {
     this.statusValue = next;
     this.statusChanged({ ...next });
   }
   async ensureStarted() {
+    if (this.resolveActiveEngine() === "seek") {
+      const avail = this.seekBridge.inspectAvailability();
+      if (!avail.available) {
+        const message = avail.reason === "unsupported_version" ? "\uC124\uCE58\uB41C Seek \uD50C\uB7EC\uADF8\uC778\uC774 Vault Search \uC5F0\uB3D9 API(searchForApi)\uB97C \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4. \uCD5C\uC2E0 Obsidian-Seek-knotes \uBE4C\uB4DC\uB85C \uC5C5\uB370\uC774\uD2B8\uD574 \uC8FC\uC138\uC694." : "Seek \uD50C\uB7EC\uADF8\uC778\uC774 \uC124\uCE58\uB418\uC5B4 \uC788\uC9C0 \uC54A\uAC70\uB098 \uBE44\uD65C\uC131\uD654\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.";
+        this.setStatus({ state: "error", error: message });
+        throw new BackendCallError("SEEK_UNAVAILABLE", message);
+      }
+      const stats = await this.seekBridge.getStats();
+      const parsedMs = stats?.lastUpdatedAt ? Date.parse(stats.lastUpdatedAt) : NaN;
+      const lastUpdatedEpoch = Number.isFinite(parsedMs) ? parsedMs / 1e3 : null;
+      if (stats && stats.files === 0 && stats.chunks === 0) {
+        this.setStatus({
+          state: "ready_no_index",
+          files: 0,
+          chunks: 0,
+          count_available: true,
+          model_id: "Seek (on-device)",
+          device: "seek-bridge"
+        });
+        return;
+      }
+      this.setStatus({
+        state: "ready",
+        files: stats?.files,
+        chunks: stats?.chunks,
+        last_updated_at: lastUpdatedEpoch,
+        count_available: Boolean(stats),
+        model_id: "Seek (on-device)",
+        device: "seek-bridge"
+      });
+      return;
+    }
     try {
       const loaded = await this.store.ensureLoaded();
       if (!loaded) {
@@ -3395,11 +3547,11 @@ var MobileBackendManager = class {
         if (this.statusValue.state === "ready_no_index") {
           throw new BackendCallError(
             "INDEX_MISSING",
-            "\uBAA8\uBC14\uC77C \uC778\uB371\uC2A4\uAC00 \uC544\uC9C1 \uB3D9\uAE30\uD654\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4."
+            this.resolveActiveEngine() === "seek" ? "Seek \uC778\uB371\uC2A4\uAC00 \uC544\uC9C1 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4. Seek\uC5D0\uC11C \uC778\uB371\uC2A4\uB97C \uAD6C\uCD95\uD558\uAC70\uB098 \uB3D9\uAE30\uD654\uD574 \uC8FC\uC138\uC694." : "\uBAA8\uBC14\uC77C \uC778\uB371\uC2A4\uAC00 \uC544\uC9C1 \uB3D9\uAE30\uD654\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4."
           );
         }
         const query = String(params.query || "");
-        const outcome = await this.searchEngine.search(query, {
+        const outcome = await this.runSearch(query, {
           topK: typeof params.top_k === "number" ? params.top_k : void 0,
           verbose: Boolean(params.verbose),
           intent: typeof params.intent === "string" ? params.intent : void 0
@@ -3415,7 +3567,7 @@ var MobileBackendManager = class {
         if (this.statusValue.state === "ready_no_index") {
           throw new BackendCallError(
             "INDEX_MISSING",
-            "\uBAA8\uBC14\uC77C \uC778\uB371\uC2A4\uAC00 \uC544\uC9C1 \uB3D9\uAE30\uD654\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4."
+            this.resolveActiveEngine() === "seek" ? "Seek \uC778\uB371\uC2A4\uAC00 \uC544\uC9C1 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4. Seek\uC5D0\uC11C \uC778\uB371\uC2A4\uB97C \uAD6C\uCD95\uD558\uAC70\uB098 \uB3D9\uAE30\uD654\uD574 \uC8FC\uC138\uC694." : "\uBAA8\uBC14\uC77C \uC778\uB371\uC2A4\uAC00 \uC544\uC9C1 \uB3D9\uAE30\uD654\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4."
           );
         }
         return await this.agentRunner.start({
@@ -3443,6 +3595,9 @@ var MobileBackendManager = class {
       );
     } catch (error) {
       if (error instanceof BackendCallError) throw error;
+      if (error instanceof SeekBridgeError) {
+        throw new BackendCallError(error.code, error.message);
+      }
       if (error instanceof MobileProviderError) {
         throw new BackendCallError(error.code, error.message);
       }
@@ -5799,6 +5954,7 @@ var HOT_KEYS = [
   "answerProjectRules",
   "answerProjectRulesSource",
   // Mobile snapshot export settings hot-update without restarting the sidecar.
+  "mobileSearchBackend",
   "mobileExportEnabled",
   "mobileSnapshotFolder",
   "mobileEmbeddingModel",
@@ -5912,6 +6068,10 @@ function migrateSettings(settings) {
     settings.mobileEmbeddingDim = Number(settings.mobileEmbeddingDim) || 768;
     const debounce = Number(settings.mobileExportAutoDebounceSeconds);
     settings.mobileExportAutoDebounceSeconds = Number.isFinite(debounce) && debounce >= 0 ? debounce : 45;
+    changed = true;
+  }
+  if (!["auto", "seek", "snapshot"].includes(String(settings.mobileSearchBackend))) {
+    settings.mobileSearchBackend = "auto";
     changed = true;
   }
   if (initialVersion >= SETTINGS_VERSION) return changed;
@@ -7703,6 +7863,45 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
     const draft = this.owner.draftSettings;
     this.heading(parent, "\uBAA8\uBC14\uC77C \uAC80\uC0C9 \uC778\uB371\uC2A4");
     this.renderStatusCard(parent, status);
+    const mobileInfo = this.owner.getMobileBackendInfo?.() ?? null;
+    const seekReason = mobileInfo?.seekReason ?? "missing";
+    const seekReady = seekReason === "ready";
+    const effectiveEngine = draft.mobileSearchBackend === "seek" ? "seek" : draft.mobileSearchBackend === "snapshot" ? "snapshot" : seekReady ? "seek" : "snapshot";
+    new import_obsidian11.Setting(parent).setName("\uBAA8\uBC14\uC77C \uAC80\uC0C9 \uC5D4\uC9C4").setDesc(
+      "\uC790\uB3D9 \uBAA8\uB4DC\uB294 Seek \uD50C\uB7EC\uADF8\uC778(searchForApi \uC9C0\uC6D0)\uC774 \uC124\uCE58\uB418\uC5B4 \uC788\uC73C\uBA74 \uC628\uB514\uBC14\uC774\uC2A4 Seek \uC778\uB371\uC2A4\uB97C \uC0AC\uC6A9\uD558\uACE0, \uC5C6\uC73C\uBA74 \uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7\uC73C\uB85C \uD3F4\uBC31\uD569\uB2C8\uB2E4."
+    ).addDropdown((dropdown) => {
+      dropdown.addOption("auto", "\uC790\uB3D9 (Seek \uC6B0\uC120, \uC5C6\uC73C\uBA74 \uC2A4\uB0C5\uC0F7)").addOption("seek", "Seek \uD50C\uB7EC\uADF8\uC778 (\uC628\uB514\uBC14\uC774\uC2A4 \xB7 API \uBD88\uD544\uC694)").addOption("snapshot", "\uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 (Gemini / \uD0A4\uC6CC\uB4DC)").setValue(draft.mobileSearchBackend || "auto").onChange((value) => {
+        draft.mobileSearchBackend = value;
+        this.display();
+      });
+    });
+    if (effectiveEngine === "seek") {
+      if (seekReady) {
+        new import_obsidian11.Setting(parent).setName("Seek \uBE0C\uB9AC\uC9C0 \uD65C\uC131").setDesc(
+          "Seek \uD50C\uB7EC\uADF8\uC778\uC758 \uC628\uB514\uBC14\uC774\uC2A4 \uC778\uB371\uC2A4\uB97C \uC9C1\uC811 \uC0AC\uC6A9\uD569\uB2C8\uB2E4. Gemini API \uD0A4\uB098 \uB370\uC2A4\uD06C\uD1B1 \uC2A4\uB0C5\uC0F7 \uB0B4\uBCF4\uB0B4\uAE30\uAC00 \uD544\uC694\uD558\uC9C0 \uC54A\uC73C\uBA70, AI \uB2F5\uBCC0 \uC5D0\uC774\uC804\uD2B8(vault_search\xB7vault_read\xB7vault_grep)\uAC00 \uADF8\uB300\uB85C \uB3D9\uC791\uD569\uB2C8\uB2E4."
+        ).addButton(
+          (button) => button.setButtonText("Seek \uC0C1\uD0DC \uC0C8\uB85C\uACE0\uCE68").setCta().onClick(async () => {
+            button.setDisabled(true);
+            try {
+              await this.owner.reloadMobileSnapshot();
+              new import_obsidian11.Notice("Seek \uC778\uB371\uC2A4 \uC0C1\uD0DC\uB97C \uC0C8\uB85C\uACE0\uCE68\uD588\uC2B5\uB2C8\uB2E4.");
+              this.display();
+            } catch (error) {
+              this.showError(error);
+            } finally {
+              button.setDisabled(false);
+            }
+          })
+        );
+      } else {
+        const reasonMsg = seekReason === "unsupported_version" ? "\uC124\uCE58\uB41C Seek \uD50C\uB7EC\uADF8\uC778\uC774 searchForApi\uB97C \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4. \uCD5C\uC2E0 Obsidian-Seek-knotes \uBE4C\uB4DC\uB85C \uC5C5\uB370\uC774\uD2B8\uD558\uAC70\uB098, \uAC80\uC0C9 \uC5D4\uC9C4\uC744 '\uC790\uB3D9'/'\uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7'\uC73C\uB85C \uBCC0\uACBD\uD574 \uC8FC\uC138\uC694." : "Seek \uD50C\uB7EC\uADF8\uC778\uC774 \uC124\uCE58\uB418\uC5B4 \uC788\uC9C0 \uC54A\uAC70\uB098 \uBE44\uD65C\uC131\uD654\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4. Seek\uB97C \uD65C\uC131\uD654\uD558\uAC70\uB098, \uAC80\uC0C9 \uC5D4\uC9C4\uC744 '\uC790\uB3D9'/'\uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7'\uC73C\uB85C \uBCC0\uACBD\uD574 \uC8FC\uC138\uC694.";
+        parent.createEl("div", {
+          cls: "vault-search-inline-warn is-visible",
+          text: reasonMsg
+        });
+      }
+      return;
+    }
     const hasGemini = Boolean(this.owner.getGeminiApiKey?.());
     new import_obsidian11.Setting(parent).setName("\uAC80\uC0C9 \uBAA8\uB4DC").setDesc(
       hasGemini ? "Gemini API \uD0A4\uAC00 \uC124\uC815\uB418\uC5B4 \uD0A4\uC6CC\uB4DC + \uC2DC\uB9E8\uD2F1 \uD558\uC774\uBE0C\uB9AC\uB4DC \uAC80\uC0C9\uC774 \uD65C\uC131\uD654\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4." : "Gemini API \uD0A4\uAC00 \uC5C6\uC5B4 \uD0A4\uC6CC\uB4DC \uC804\uC6A9 \uBAA8\uB4DC\uB85C \uB3D9\uC791\uD569\uB2C8\uB2E4. \uD0A4\uB97C \uC785\uB825\uD558\uBA74 \uC2DC\uB9E8\uD2F1 \uAC80\uC0C9\uC774 \uCF1C\uC9D1\uB2C8\uB2E4."
@@ -12481,6 +12680,11 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
         );
       }
     }
+    if (!["auto", "seek", "snapshot"].includes(
+      String(this.settings.mobileSearchBackend)
+    )) {
+      this.settings.mobileSearchBackend = "auto";
+    }
     this.settings.answerModel = migrateModelId(
       String(this.settings.answerModel || DEFAULT_SETTINGS.answerModel),
       this.settings.answerProvider
@@ -12711,6 +12915,14 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
   async reloadMobileSnapshot() {
     if (!this.mobileBackend) return;
     await this.mobileBackend.reloadSnapshot();
+  }
+  getMobileBackendInfo() {
+    if (!this.mobileBackend) return null;
+    const avail = this.mobileBackend.seekAvailability();
+    return {
+      engine: this.mobileBackend.activeEngine,
+      seekReason: avail.reason
+    };
   }
   getProviderApiKey(provider) {
     return getProviderSecret(this.app, provider);
@@ -13103,7 +13315,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
       if (!this.draftDirty) {
         this.syncDraftTo(this.settings);
       }
-      if (previous.mobileSnapshotFolder !== next.mobileSnapshotFolder) {
+      if (previous.mobileSnapshotFolder !== next.mobileSnapshotFolder || previous.mobileSearchBackend !== next.mobileSearchBackend) {
         await this.mobileBackend?.reloadSnapshot().catch(() => void 0);
       }
       for (const view of this.aiSearchViews) view.refreshModelSelector();

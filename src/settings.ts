@@ -63,6 +63,7 @@ const HOT_KEYS: (keyof VaultSearchSettings)[] = [
   "answerProjectRules",
   "answerProjectRulesSource",
   // Mobile snapshot export settings hot-update without restarting the sidecar.
+  "mobileSearchBackend",
   "mobileExportEnabled",
   "mobileSnapshotFolder",
   "mobileEmbeddingModel",
@@ -225,6 +226,10 @@ export function migrateSettings(settings: VaultSearchSettings): boolean {
     const debounce = Number(settings.mobileExportAutoDebounceSeconds);
     settings.mobileExportAutoDebounceSeconds =
       Number.isFinite(debounce) && debounce >= 0 ? debounce : 45;
+    changed = true;
+  }
+  if (!["auto", "seek", "snapshot"].includes(String(settings.mobileSearchBackend))) {
+    settings.mobileSearchBackend = "auto";
     changed = true;
   }
   if (initialVersion >= SETTINGS_VERSION) return changed;

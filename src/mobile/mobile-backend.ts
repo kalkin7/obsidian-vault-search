@@ -3,12 +3,22 @@ import { BackendCallError, type ISearchBackend } from "../backend-interface";
 import type { BackendStatus, ToolDecision, VaultSearchSettings } from "../types";
 import { MobileAgentRunner } from "./agent-runner";
 import { MobileProviderError } from "./llm-client";
-import { MobileSearchEngine } from "./search-engine";
+import {
+  MobileSearchEngine,
+  type IMobileSearchEngine,
+  type MobileSearchOutcome,
+} from "./search-engine";
+import {
+  SeekBridgeError,
+  SeekBridgeSearchEngine,
+  type SeekAvailabilityReason,
+} from "./seek-bridge";
 import { MobileSnapshotError, MobileSnapshotStore } from "./snapshot-store";
 
 export class MobileBackendManager implements ISearchBackend {
   readonly store: MobileSnapshotStore;
   readonly searchEngine: MobileSearchEngine;
+  readonly seekBridge: SeekBridgeSearchEngine;
   readonly agentRunner: MobileAgentRunner;
   private statusValue: BackendStatus = { state: "stopped" };
 
@@ -21,15 +31,22 @@ export class MobileBackendManager implements ISearchBackend {
     ) => string,
     private readonly statusChanged: (status: BackendStatus) => void,
   ) {
-    this.store = new MobileSnapshotStore(app, () => this.getSettings().mobileSnapshotFolder);
+    this.store = new MobileSnapshotStore(
+      app,
+      () => this.getSettings().mobileSnapshotFolder,
+    );
     this.searchEngine = new MobileSearchEngine(
       this.store,
       getSettings,
       getGeminiApiKey,
     );
+    this.seekBridge = new SeekBridgeSearchEngine(app, getSettings);
+    const delegatingEngine: IMobileSearchEngine = {
+      search: (query, options) => this.runSearch(query, options),
+    };
     this.agentRunner = new MobileAgentRunner(
       app,
-      this.searchEngine,
+      delegatingEngine,
       getSettings,
       getProviderApiKey,
     );
@@ -39,12 +56,80 @@ export class MobileBackendManager implements ISearchBackend {
     return { ...this.statusValue };
   }
 
+  get activeEngine(): "seek" | "snapshot" {
+    return this.resolveActiveEngine();
+  }
+
+  seekAvailability(): {
+    available: boolean;
+    reason: SeekAvailabilityReason;
+  } {
+    return this.seekBridge.inspectAvailability();
+  }
+
+  private resolveActiveEngine(): "seek" | "snapshot" {
+    const pref = this.getSettings().mobileSearchBackend || "auto";
+    if (pref === "seek") return "seek";
+    if (pref === "snapshot") return "snapshot";
+    return this.seekBridge.inspectAvailability().available ? "seek" : "snapshot";
+  }
+
+  private async runSearch(
+    query: string,
+    options?: { topK?: number; verbose?: boolean; intent?: string },
+  ): Promise<MobileSearchOutcome> {
+    if (this.resolveActiveEngine() === "seek") {
+      return this.seekBridge.search(query, options);
+    }
+    return this.searchEngine.search(query, options);
+  }
+
   private setStatus(next: BackendStatus): void {
     this.statusValue = next;
     this.statusChanged({ ...next });
   }
 
   async ensureStarted(): Promise<void> {
+    if (this.resolveActiveEngine() === "seek") {
+      const avail = this.seekBridge.inspectAvailability();
+      if (!avail.available) {
+        const message =
+          avail.reason === "unsupported_version"
+            ? "설치된 Seek 플러그인이 Vault Search 연동 API(searchForApi)를 지원하지 않습니다. 최신 Obsidian-Seek-knotes 빌드로 업데이트해 주세요."
+            : "Seek 플러그인이 설치되어 있지 않거나 비활성화되어 있습니다.";
+        this.setStatus({ state: "error", error: message });
+        throw new BackendCallError("SEEK_UNAVAILABLE", message);
+      }
+      const stats = await this.seekBridge.getStats();
+      const parsedMs = stats?.lastUpdatedAt
+        ? Date.parse(stats.lastUpdatedAt)
+        : NaN;
+      const lastUpdatedEpoch = Number.isFinite(parsedMs)
+        ? parsedMs / 1000
+        : null;
+      if (stats && stats.files === 0 && stats.chunks === 0) {
+        this.setStatus({
+          state: "ready_no_index",
+          files: 0,
+          chunks: 0,
+          count_available: true,
+          model_id: "Seek (on-device)",
+          device: "seek-bridge",
+        });
+        return;
+      }
+      this.setStatus({
+        state: "ready",
+        files: stats?.files,
+        chunks: stats?.chunks,
+        last_updated_at: lastUpdatedEpoch,
+        count_available: Boolean(stats),
+        model_id: "Seek (on-device)",
+        device: "seek-bridge",
+      });
+      return;
+    }
+
     try {
       const loaded = await this.store.ensureLoaded();
       if (!loaded) {
@@ -95,13 +180,14 @@ export class MobileBackendManager implements ISearchBackend {
         if (this.statusValue.state === "ready_no_index") {
           throw new BackendCallError(
             "INDEX_MISSING",
-            "모바일 인덱스가 아직 동기화되지 않았습니다.",
+            this.resolveActiveEngine() === "seek"
+              ? "Seek 인덱스가 아직 비어 있습니다. Seek에서 인덱스를 구축하거나 동기화해 주세요."
+              : "모바일 인덱스가 아직 동기화되지 않았습니다.",
           );
         }
         const query = String(params.query || "");
-        const outcome = await this.searchEngine.search(query, {
-          topK:
-            typeof params.top_k === "number" ? params.top_k : undefined,
+        const outcome = await this.runSearch(query, {
+          topK: typeof params.top_k === "number" ? params.top_k : undefined,
           verbose: Boolean(params.verbose),
           intent:
             typeof params.intent === "string" ? params.intent : undefined,
@@ -117,7 +203,9 @@ export class MobileBackendManager implements ISearchBackend {
         if (this.statusValue.state === "ready_no_index") {
           throw new BackendCallError(
             "INDEX_MISSING",
-            "모바일 인덱스가 아직 동기화되지 않았습니다.",
+            this.resolveActiveEngine() === "seek"
+              ? "Seek 인덱스가 아직 비어 있습니다. Seek에서 인덱스를 구축하거나 동기화해 주세요."
+              : "모바일 인덱스가 아직 동기화되지 않았습니다.",
           );
         }
         return (await this.agentRunner.start({
@@ -154,6 +242,9 @@ export class MobileBackendManager implements ISearchBackend {
       );
     } catch (error) {
       if (error instanceof BackendCallError) throw error;
+      if (error instanceof SeekBridgeError) {
+        throw new BackendCallError(error.code, error.message);
+      }
       if (error instanceof MobileProviderError) {
         throw new BackendCallError(error.code, error.message);
       }

@@ -117,6 +117,7 @@ export const DEFAULT_SETTINGS: VaultSearchSettings = {
   skillsEnabled: false,
   skillRoots: [],
   enabledSkills: [],
+  mobileSearchBackend: "auto",
   mobileExportEnabled: false,
   mobileSnapshotFolder: DEFAULT_MOBILE_SNAPSHOT_FOLDER,
   mobileEmbeddingModel: GEMINI_EMBEDDING_DEFAULT_MODEL,
