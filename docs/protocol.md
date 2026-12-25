@@ -2,7 +2,7 @@
 
 The service uses one JSON Lines request per TCP connection on a dynamic `127.0.0.1` port. Every request includes protocol version 1, request ID, and the random token from `runtime.json`.
 
-Methods: `health`, `status`, `load_model`, `search`, `answer`, `sync_paths`, `reconcile`, `preview_scope`, `rebuild_vectors`, `rebuild_all`, `apply_search_config`, `heartbeat`, `shutdown`.
+Methods: `health`, `status`, `load_model`, `search`, `answer`, `sync_paths`, `reconcile`, `preview_scope`, `rebuild_vectors`, `rebuild_all`, `apply_search_config`, `heartbeat`, `shutdown`, `mobile_export_status`, `export_mobile_snapshot`.
 
 Messages are limited to 2 MiB. Unknown versions and invalid tokens are rejected. No method accepts commands or unrestricted absolute file paths.
 
@@ -211,3 +211,12 @@ New error codes: `MCP_INVALID_SECRETS` (invalid handoff shape),
 `ANSWER_CANCELLED`, `LLM_TOOLS_UNSUPPORTED` (the provider rejected native
 tool calling with HTTP 400/422), `MCP_RESULT_TYPE_UNSUPPORTED`
 (image/audio/resource-only results).
+
+## Mobile snapshot export methods
+
+Both methods execute **without loading the local embedding model** (safe in `idle` state) and outside `operation_lock` so desktop search stays responsive during Gemini HTTP calls.
+
+- `mobile_export_status` — `{}` → `{ enabled, state, folder, embedding_model, embedding_dim, base_generation, delta_generation, file_count, chunk_count, delta_chunk_count, last_exported_at, last_error, has_api_key }`. `state` is `idle | exporting | ready | error`.
+- `export_mobile_snapshot` — `{ "force_compact"?: bool }` → exports an incremental Delta (or full Base when `force_compact: true`, base missing/incompatible, or delta exceeds compaction thresholds), short-circuiting unchanged DB state via `last_exported_fingerprint`. Returns the updated status object.
+- Hot config updates via `apply_search_config` accept `mobileExportEnabled`, `mobileSnapshotFolder`, `mobileEmbeddingModel`, `mobileEmbeddingDim`, and `mobileExportAutoDebounceSeconds`.
+- Error codes: `GEMINI_API_KEY_MISSING`, `GEMINI_AUTH_FAILED` (including HTTP 400 `API_KEY_INVALID` responses), `GEMINI_RATE_LIMITED`, `GEMINI_REQUEST_FAILED`, `GEMINI_UNAVAILABLE`, `GEMINI_BAD_RESPONSE`, `INVALID_SNAPSHOT_FOLDER`, `EXPORT_CANCELLED`, `INDEX_MISSING`.

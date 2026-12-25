@@ -264,3 +264,17 @@ Desktop 전용 확장으로, API provider 모델이 CLI 에이전트처럼 로�
   결과 원문은 저장되지 않습니다. `groundingKind`(vault/tool/mixed/none)로 답변의
   근거 출처를 구분할 수 있습니다.
 - 모바일에서는 MCP subprocess 실행이 불가합니다(Desktop 전용).
+
+## 모바일 동기화 인덱스 (Gemini)
+
+모바일(iOS/Android)에서 로컬 임베딩 모델 없이 하이브리드 검색을 사용하기 위한 opt-in 설정입니다. 데스크톱 **설정 → 일반 → 모바일 동기화 인덱스 (Gemini)**에서 관리합니다.
+
+- `mobileExportEnabled` (기본값 `false`) — 켜면 인덱스 변경 후 자동 디바운스(`mobileExportAutoDebounceSeconds`, 기본 `45`초)로 Base + Delta 스냅샷을 내보냅니다. 켜기 전에는 볼트 텍스트가 Gemini API로 전송되지 않습니다.
+- `mobileSnapshotFolder` (기본값 `AI Vault Search/mobile-index`) — 볼트 상대 경로(숨김 폴더 아님, `..`/절대 경로 거부). 모든 파트 파일은 **3.9 MB 이하**로 분할 저장되며 Remotely Save에서 `.obsidian` 동기화를 끄고 있어도 모바일로 전달됩니다.
+- `mobileEmbeddingModel` (기본값 `gemini-embedding-001`) — 데스크톱 내보내기와 모바일 쿼리 임베딩이 공통으로 사용하는 Gemini 모델 ID.
+- `mobileEmbeddingDim` (기본값 `768`) — Matryoshka 출력 차원(64–3072). L2 정규화 후 `int8` 양자화해 저장합니다.
+- `mobileExportAutoDebounceSeconds` (기본값 `45`, 범위 `0`–`600`) — 인덱스 갱신 직후 자동 내보내기 대기 시간(`0`은 즉시 실행).
+- **Gemini API 키 (`vault-search-gemini-api-key`)** — Obsidian `secretStorage`에만 저장되며 데스크톱 사이드카에는 `GEMINI_API_KEY` 환경 변수로 주입됩니다. `x-goog-api-key` 헤더로만 전송되며 URL 쿼리·`data.json`·`service-config.json`·로그에는 남지 않습니다. 기기 간 자동 동기화되지 않으므로 데스크톱과 모바일 각각에 입력해야 합니다.
+- **수동 복구 버튼** — **지금 동기화**(증분 Delta), **전체 다시 내보내기**(Base 강제 압축). 평상시에는 자동 갱신되므로 복구 시에만 사용합니다.
+- **모바일 설정 화면** — `일반` 탭(스냅샷 상태, 폴더, 다시 불러오기, Gemini 키), `AI 답변` 탭(데스크톱과 동일), `API 에이전트` 탭(프로젝트 규칙만 제공, 로컬 MCP/스킬은 데스크톱 전용 안내), `검색·런타임` 탭(위키 폴더, 후보 폭, RRF, 다양성, 제목 가중치, 접두사 폴백만 노출).
+- `SETTINGS_VERSION = 4` 마이그레이션은 기존 v3 데스크톱 사용자의 `modelIdleTimeoutSeconds = 0` 및 커스텀 top-K 설정을 덮어쓰지 않으며, 명시적인 `mobileExportAutoDebounceSeconds = 0`도 유지합니다.

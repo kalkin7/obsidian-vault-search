@@ -1,6 +1,6 @@
 # Obsidian Vault Search
 
-Desktop-only Obsidian plugin that owns the lifecycle of a local Python hybrid-search backend. The embedding model is loaded only while the vault plugin is active, and CLI clients query the same process.
+Cross-platform Obsidian plugin: on Desktop it owns the lifecycle of a local Python hybrid-search backend (the embedding model is loaded only while the vault plugin is active, and CLI clients query the same process); on Mobile (iOS/Android) it runs pure-JS hybrid search (BM25 + Gemini embedding API + RRF) and the AI Vault Search agentic panel against a desktop-exported Base + Delta snapshot.
 
 ## Install for development
 
@@ -130,6 +130,15 @@ list rendering without the model. See
 규칙에는 민감한 값을 넣지 마세요(내용은 provider로 전송됩니다). 자세한 내용은
 [Settings](docs/settings.md#api-에이전트-mcp--스킬--프로젝트-규칙)와
 [Protocol](docs/protocol.md) 문서를 참고하세요.
+
+## 모바일 지원 (Mobile Hybrid Search & AI Vault Search)
+
+모바일 기기(iOS/Android)에서는 무거운 로컬 임베딩 모델·Python·WASM 없이, 데스크톱에서 자동 생성한 **Base + Delta 스냅샷**을 볼트 동기화로 받아 **하이브리드 검색(BM25 + Gemini 시맨틱)**과 **AI Vault Search 에이전트 패널**을 사용할 수 있습니다.
+
+- **자동 Base + Delta 내보내기 (기본 꺼짐, opt-in)**: 데스크톱 **설정 → 일반 → 모바일 동기화 인덱스 (Gemini)**에서 Gemini API 키를 저장하고 토글을 켜면, 인덱스 변경 시 변경된 청크만 `gemini-embedding-001`(`768`차원, L2 정규화 + `int8` 양자화)으로 계산해 볼트 내 일반 폴더(기본 `AI Vault Search/mobile-index`)에 **파일당 3.9 MB 이하**로 분할 저장합니다. `.obsidian` 동기화를 끈 **Remotely Save** 환경에서도 그대로 동기화됩니다.
+- **모바일 하이브리드 검색 & 오프라인 폴백**: `manifest.json`의 Base/Delta 세대가 바뀔 때만 필요한 계층을 다시 읽습니다. Body/Heading/File Fields BM25 + Gemini 쿼리 임베딩 코사인 유사도 + 가중 RRF + 위키 `sources` 확장을 수행하며, Gemini 키가 없거나 오프라인이면 자동으로 키워드 전용(`lexical_fallback`)으로 동작합니다.
+- **모바일 AI Vault Search 패널**: `vault_search`·`vault_read`·`vault_grep`, `[S#]` 인용 정규화, 턴 한도 일시 정지(`계속 조사`/`지금 답변`), 히스토리, 프로젝트 규칙(`AGENTS.md` 스냅샷)을 지원합니다. 로컬 `stdio` MCP, 스킬, CLI 통합은 데스크톱 전용입니다.
+- **보안**: `GEMINI_API_KEY`와 답변용 LLM API 키는 각 기기의 Obsidian `secretStorage`에만 저장되며 기기 간 동기화되지 않습니다. Gemini 요청은 `x-goog-api-key` 헤더로만 전송되며 `data.json`이나 볼트 파일·URL 쿼리·로그에 남지 않습니다.
 
 ## Lifecycle guarantees
 
