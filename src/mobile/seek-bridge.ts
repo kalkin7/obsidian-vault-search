@@ -1,5 +1,10 @@
 import { TFile, type App } from "obsidian";
 import type { SearchResult, VaultSearchSettings } from "../types";
+import {
+  isObsidianConfigPath,
+  isPathInScope,
+  isSafeVaultRelativePath,
+} from "./scope";
 import type { IMobileSearchEngine, MobileSearchOutcome } from "./search-engine";
 
 const PRESERVE_RESULTS = 30;
@@ -26,12 +31,9 @@ function normalizeSourceTarget(raw: string): string | null {
   cleaned = cleaned.split("|")[0].split("#")[0].trim();
   cleaned = cleaned.replace(/\\/g, "/");
   while (cleaned.startsWith("./")) cleaned = cleaned.slice(2);
-  cleaned = cleaned.replace(/^\/+/, "");
-  if (!cleaned || /^[a-zA-Z]:/.test(cleaned)) return null;
-  const parts = cleaned.split("/");
   if (
-    parts.some((p) => p === "" || p === "." || p === "..") ||
-    parts[0].toLowerCase() === ".obsidian"
+    !isSafeVaultRelativePath(cleaned) ||
+    isObsidianConfigPath(cleaned)
   ) {
     return null;
   }
@@ -40,10 +42,10 @@ function normalizeSourceTarget(raw: string): string | null {
 
 /**
  * Extract normalized vault-relative `sources` entries from YAML frontmatter.
- * Supports CRLF/LF block lists and inline `[a, b]` lists without a YAML dep.
+ * Supports UTF-8 BOM, CRLF/LF block lists (0+ spaces), and inline `[a, b]` lists.
  */
 export function extractFrontmatterSources(markdown: string): string[] {
-  const normalized = markdown.replace(/\r\n/g, "\n");
+  const normalized = markdown.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
   if (!normalized.startsWith("---\n")) return [];
   const endIdx = normalized.indexOf("\n---", 4);
   if (endIdx < 0) return [];
@@ -78,7 +80,7 @@ export function extractFrontmatterSources(markdown: string): string[] {
       break;
     }
     for (let j = i + 1; j < fmLines.length; j++) {
-      const itemMatch = /^\s+-\s+(.+)$/.exec(fmLines[j]);
+      const itemMatch = /^\s*-\s+(.+)$/.exec(fmLines[j]);
       if (!itemMatch) {
         if (fmLines[j].trim() === "") continue;
         break;
@@ -94,7 +96,7 @@ function stripFrontmatterWithLine(markdown: string): {
   body: string;
   startLine: number;
 } {
-  const normalized = markdown.replace(/\r\n/g, "\n");
+  const normalized = markdown.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
   if (!normalized.startsWith("---\n")) {
     return { body: normalized.trim(), startLine: 1 };
   }
@@ -134,6 +136,8 @@ async function expandSeekWikiSources(
   direct: SearchResult[],
   query: string,
   wikiFolders: string[],
+  includeGlobs: string[],
+  excludeGlobs: string[],
   intent: string | undefined,
   topK: number,
   verbose: boolean,
@@ -151,11 +155,14 @@ async function expandSeekWikiSources(
     .map((f) => `${f}/`);
   if (prefixes.length === 0) return direct;
 
-  const wikiPaths = direct
-    .slice(0, PRESERVE_RESULTS)
-    .map((r) => r.file_path)
-    .filter((p) => prefixes.some((prefix) => p.startsWith(prefix)))
-    .slice(0, MAX_WIKI_FILES);
+  const wikiPaths = [
+    ...new Set(
+      direct
+        .slice(0, PRESERVE_RESULTS)
+        .map((r) => r.file_path)
+        .filter((p) => prefixes.some((prefix) => p.startsWith(prefix))),
+    ),
+  ].slice(0, MAX_WIKI_FILES);
   if (wikiPaths.length === 0) return direct;
 
   const directSet = new Set(direct.map((r) => r.file_path));
@@ -177,6 +184,13 @@ async function expandSeekWikiSources(
       const sourceFile = resolveVaultSourceFile(app, sourceTarget);
       if (!sourceFile) continue;
       const sourcePath = sourceFile.path.replace(/\\/g, "/");
+      if (
+        !isSafeVaultRelativePath(sourcePath) ||
+        isObsidianConfigPath(sourcePath) ||
+        !isPathInScope(sourcePath, includeGlobs, excludeGlobs)
+      ) {
+        continue;
+      }
       if (directSet.has(sourcePath) || seen.has(sourcePath)) continue;
       let sourceText = "";
       try {
@@ -352,16 +366,21 @@ export class SeekBridgeSearchEngine implements IMobileSearchEngine {
       return { results: [], mode: "hybrid" };
     }
 
-    const configuredTopK = Number(this.getSettings().finalTopK) || 40;
+    const settings = this.getSettings();
+    const includeGlobs = settings.includeGlobs || [];
+    const excludeGlobs = settings.excludeGlobs || [];
+    const configuredTopK = Number(settings.finalTopK) || 40;
     const rawTopK =
       typeof options?.topK === "number" && Number.isFinite(options.topK)
         ? options.topK
         : configuredTopK;
     const topK = Math.max(1, Math.min(100, Math.floor(rawTopK)));
+    const hasScopeFilter = includeGlobs.length > 0 || excludeGlobs.length > 0;
+    const fetchTopK = hasScopeFilter ? Math.min(100, topK * 2) : topK;
 
     let response: SeekApiSearchResponse;
     try {
-      response = await plugin.searchForApi(cleaned, { topK });
+      response = await plugin.searchForApi(cleaned, { topK: fetchTopK });
     } catch (error) {
       throw new SeekBridgeError(
         "SEEK_SEARCH_FAILED",
@@ -374,7 +393,13 @@ export class SeekBridgeSearchEngine implements IMobileSearchEngine {
     for (const hit of rawHits) {
       if (!hit || typeof hit.file_path !== "string") continue;
       const filePath = hit.file_path.replace(/\\/g, "/").trim();
-      if (!filePath) continue;
+      if (
+        !isSafeVaultRelativePath(filePath) ||
+        isObsidianConfigPath(filePath) ||
+        !isPathInScope(filePath, includeGlobs, excludeGlobs)
+      ) {
+        continue;
+      }
       const startLine =
         typeof hit.start_line === "number" &&
         Number.isFinite(hit.start_line) &&
@@ -396,14 +421,16 @@ export class SeekBridgeSearchEngine implements IMobileSearchEngine {
         start_line: startLine,
         channels,
       });
+      if (results.length >= topK) break;
     }
 
-    const settings = this.getSettings();
     const expanded = await expandSeekWikiSources(
       this.app,
       results,
       cleaned,
       settings.wikiFolders || [],
+      includeGlobs,
+      excludeGlobs,
       options?.intent,
       topK,
       Boolean(options?.verbose),

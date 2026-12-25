@@ -182,6 +182,10 @@ def test_resolve_snapshot_dir_rejects_traversal(tmp_path: Path) -> None:
         resolve_snapshot_dir(vault, "../escape")
     with pytest.raises(MobileExportError):
         resolve_snapshot_dir(vault, "")
+    with pytest.raises(MobileExportError):
+        resolve_snapshot_dir(vault, ".obsidian/plugins/obsidian-vault-search")
+    with pytest.raises(MobileExportError):
+        resolve_snapshot_dir(vault, ".OBSIDIAN/mobile-index")
     target = resolve_snapshot_dir(vault, "AI Vault Search/mobile-index")
     assert target == (vault / "AI Vault Search" / "mobile-index").resolve()
 
@@ -575,3 +579,26 @@ def test_cancel_scheduled_resets_state_and_emits_event(
         assert events[-1][1]["state"] == "idle"
     finally:
         manager.close()
+
+
+def test_service_emits_mobile_export_status_when_enabled_without_api_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vault_search.llm import set_runtime_api_keys
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    set_runtime_api_keys({"GEMINI_API_KEY": ""})
+    cfg = _make_config(tmp_path)
+    cfg.mobile_export_enabled = False
+    _seed_db(cfg, [("notes/a.md", "h1", "테스트 노트 내용", ["제목"])])
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    service = SearchService(cfg, lambda event, data: events.append((event, dict(data))))
+    try:
+        service.call("apply_search_config", {"mobileExportEnabled": True})
+        mobile_events = [data for event, data in events if event == "mobile_export"]
+        assert mobile_events
+        assert mobile_events[-1]["enabled"] is True
+        assert mobile_events[-1]["has_api_key"] is False
+    finally:
+        service.close()

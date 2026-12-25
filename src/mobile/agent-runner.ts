@@ -26,6 +26,7 @@ import {
   type ToolDefinition,
 } from "./llm-client";
 import type { IMobileSearchEngine } from "./search-engine";
+import { globToRegex, isPathInScope, isSafeVaultRelativePath } from "./scope";
 
 const HARD_MAX_TURNS = 40;
 const TURN_BUDGET_CALL_ID = "turn_budget";
@@ -79,57 +80,6 @@ const MAX_GREP_PATTERN_CHARS = 200;
 const MAX_GREP_MS = 2500;
 const NESTED_QUANTIFIER_RE =
   /(\([^)]*[+*][^)]*\)|\[[^\]]*\][+*]|[+*])\)?[+*]|\{[0-9]+,[0-9]*\}[+*]/;
-
-function isSafeVaultRelativePath(raw: string): boolean {
-  const slashNorm = (raw || "").trim().replace(/\\/g, "/");
-  if (!slashNorm || slashNorm.startsWith("/") || /^[a-zA-Z]:/.test(slashNorm)) {
-    return false;
-  }
-  const parts = slashNorm.split("/");
-  return parts.every((part) => part !== "" && part !== "." && part !== "..");
-}
-
-function globToRegex(glob: string): RegExp {
-  const norm = glob.replace(/\\/g, "/").trim();
-  let regex = "^";
-  let i = 0;
-  while (i < norm.length) {
-    const ch = norm[i];
-    if (ch === "*") {
-      if (norm[i + 1] === "*") {
-        if (norm[i + 2] === "/") {
-          regex += "(?:.*/)?";
-          i += 3;
-        } else {
-          regex += ".*";
-          i += 2;
-        }
-      } else {
-        regex += "[^/]*";
-        i += 1;
-      }
-    } else if (ch === "?") {
-      regex += "[^/]";
-      i += 1;
-    } else {
-      regex += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-      i += 1;
-    }
-  }
-  regex += "$";
-  return new RegExp(regex, "i");
-}
-
-function isPathInScope(
-  relPath: string,
-  includeGlobs: string[],
-  excludeGlobs: string[],
-): boolean {
-  const norm = relPath.replace(/\\/g, "/");
-  if (excludeGlobs.some((g) => globToRegex(g).test(norm))) return false;
-  if (includeGlobs.length === 0) return true;
-  return includeGlobs.some((g) => globToRegex(g).test(norm));
-}
 
 interface ActiveRunState {
   runId: string;

@@ -644,6 +644,7 @@ export default class VaultSearchPlugin extends Plugin {
 
   async reloadMobileSnapshot(): Promise<void> {
     if (!this.mobileBackend) return;
+    await this.applyDraftSettings();
     await this.mobileBackend.reloadSnapshot();
   }
 

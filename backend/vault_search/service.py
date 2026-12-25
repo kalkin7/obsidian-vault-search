@@ -2126,17 +2126,28 @@ class SearchService:
                 )
             except (TypeError, ValueError):
                 pass
+        mobile_target_changed = (
+            not was_mobile_enabled
+            or prev_mobile_folder != self.config.mobile_snapshot_folder
+            or prev_mobile_model != self.config.mobile_embedding_model
+            or prev_mobile_dim != int(self.config.mobile_embedding_dim)
+        )
+        mobile_config_changed = (
+            was_mobile_enabled != bool(self.config.mobile_export_enabled)
+            or mobile_target_changed
+        )
         if was_mobile_enabled and not self.config.mobile_export_enabled:
             self.mobile_exporter.cancel_scheduled()
-        elif self.config.mobile_export_enabled and self.config.db_path.exists():
-            mobile_target_changed = (
-                not was_mobile_enabled
-                or prev_mobile_folder != self.config.mobile_snapshot_folder
-                or prev_mobile_model != self.config.mobile_embedding_model
-                or prev_mobile_dim != int(self.config.mobile_embedding_dim)
-            )
-            if mobile_target_changed:
-                self.mobile_exporter.schedule_export(force_compact=False)
+        elif (
+            self.config.mobile_export_enabled
+            and self.config.db_path.exists()
+            and mobile_target_changed
+        ):
+            self.mobile_exporter.schedule_export(force_compact=False)
+            if not self.mobile_exporter.status().get("has_api_key"):
+                self.mobile_exporter.emit_status()
+        elif mobile_config_changed:
+            self.mobile_exporter.emit_status()
         return {"applied": True, **self.status()}
 
     def _rebuild_all(self) -> dict[str, Any]:

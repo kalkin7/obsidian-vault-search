@@ -126,7 +126,7 @@ describe("Seek bridge adapter", () => {
     );
 
     const outcome = await engine.search("전기차", { topK: 5 });
-    expect(handle.searchForApi).toHaveBeenCalledWith("전기차", { topK: 5 });
+    expect(handle.searchForApi).toHaveBeenCalledWith("전기차", { topK: 10 });
     expect(outcome.mode).toBe("hybrid");
     expect(outcome.results).toHaveLength(2);
     expect(outcome.results[0]).toMatchObject({
@@ -411,5 +411,105 @@ describe("Seek bridge adapter", () => {
       intent: "timeline",
     });
     expect(explicit.results).toHaveLength(3);
+  });
+
+  it("enforces includeGlobs/excludeGlobs/.obsidian/traversal on Seek hits and expanded wiki sources", async () => {
+    const { TFile } = await import("obsidian");
+    const files: Record<string, string> = {
+      "5_Wiki/entities/Test.md": [
+        "\uFEFF---",
+        "sources:",
+        "- [[2_Areas/public]]",
+        "- [[Private/secret]]",
+        "---",
+        "# Test",
+      ].join("\r\n"),
+      "2_Areas/public.md": "\uFEFF---\nkind: note\n---\n\n공개 본문",
+      "Private/secret.md": "비공개 본문",
+    };
+    const fileMap = new Map<string, InstanceType<typeof TFile>>();
+    for (const p of Object.keys(files)) {
+      const tf = new TFile();
+      tf.path = p;
+      fileMap.set(p, tf);
+    }
+
+    const handle = makeSeekPlugin({
+      searchForApi: vi.fn(async (query: string) => ({
+        version: 1,
+        query,
+        results: [
+          { file_path: "Private/secret.md", score: 0.99, content: "비공개", start_line: 1 },
+          { file_path: ".obsidian/plugins/x/data.json", score: 0.95, content: "cfg", start_line: 1 },
+          { file_path: "../outside.md", score: 0.94, content: "out", start_line: 1 },
+          // Duplicate wiki chunks must be deduplicated in wikiPaths.
+          { file_path: "5_Wiki/entities/Test.md", score: 0.9, content: "chunk 1", start_line: 6 },
+          { file_path: "5_Wiki/entities/Test.md", score: 0.8, content: "chunk 2", start_line: 8 },
+        ],
+      })),
+    });
+
+    const cachedRead = vi.fn(async (f: { path: string }) => files[f.path] ?? "");
+    const app = {
+      plugins: {
+        enabledPlugins: new Set(["seek"]),
+        plugins: { seek: handle },
+      },
+      vault: {
+        adapter: {
+          exists: vi.fn(async () => false),
+          read: vi.fn(async () => ""),
+          readBinary: vi.fn(async () => new ArrayBuffer(0)),
+        },
+        getAbstractFileByPath: (p: string) => fileMap.get(p) ?? null,
+        cachedRead,
+        getMarkdownFiles: () => [...fileMap.values()],
+      },
+    } as unknown as App;
+
+    const settings = cloneSettings(DEFAULT_SETTINGS);
+    settings.wikiFolders = ["5_Wiki/entities"];
+    settings.includeGlobs = ["**/*.md"];
+    settings.excludeGlobs = [".obsidian/**", "Private/**"];
+
+    const engine = new SeekBridgeSearchEngine(app, () => settings);
+    const out = await engine.search("Test 전체 경과", { topK: 5 });
+
+    // Direct hits exclude Private, .obsidian, and ../outside.
+    // Expanded sources include 2_Areas/public.md (BOM + 0-indent YAML list) and exclude Private/secret.md.
+    expect(out.results.map((r) => r.file_path)).toEqual([
+      "5_Wiki/entities/Test.md",
+      "5_Wiki/entities/Test.md",
+      "2_Areas/public.md",
+    ]);
+    // Wiki file read only once despite 2 chunks in direct hits.
+    const wikiReads = cachedRead.mock.calls.filter(
+      ([f]) => f.path === "5_Wiki/entities/Test.md",
+    );
+    expect(wikiReads).toHaveLength(1);
+  });
+
+  it("MobileBackendManager caches Seek getIndexStats across searches until reloadSnapshot()", async () => {
+    const settings = cloneSettings(DEFAULT_SETTINGS);
+    settings.mobileSearchBackend = "seek";
+    const seekHandle = makeSeekPlugin();
+    const backend = new MobileBackendManager(
+      makeApp({
+        enabledPlugins: new Set(["seek"]),
+        plugins: { seek: seekHandle },
+      }),
+      () => settings,
+      () => "",
+      () => "",
+      () => undefined,
+    );
+
+    await backend.call("search", { query: "첫번째" });
+    await backend.call("search", { query: "두번째" });
+    await backend.call("search", { query: "세번째" });
+    expect(seekHandle.getIndexStats).toHaveBeenCalledTimes(1);
+
+    await backend.reloadSnapshot();
+    expect(seekHandle.getIndexStats).toHaveBeenCalledTimes(2);
   });
 });

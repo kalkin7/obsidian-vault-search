@@ -392,6 +392,11 @@ def resolve_snapshot_dir(vault_path: Path, folder: str) -> Path:
             "INVALID_SNAPSHOT_FOLDER",
             "Mobile snapshot folder must be vault-relative",
         )
+    if parts[0].lower() == ".obsidian":
+        raise MobileExportError(
+            "INVALID_SNAPSHOT_FOLDER",
+            "Mobile snapshot folder must not target .obsidian",
+        )
     vault_root = vault_path.resolve()
     target = (vault_root / cleaned).resolve()
     try:
@@ -624,6 +629,9 @@ class MobileExportManager:
         from .llm import _resolve_api_key
 
         return (_resolve_api_key("GEMINI_API_KEY") or "").strip()
+
+    def emit_status(self) -> None:
+        self._emit_status()
 
     def _emit_status(self, payload: dict[str, Any] | None = None) -> None:
         with contextlib.suppress(Exception):

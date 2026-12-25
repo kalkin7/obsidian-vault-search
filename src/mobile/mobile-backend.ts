@@ -89,7 +89,7 @@ export class MobileBackendManager implements ISearchBackend {
     this.statusChanged({ ...next });
   }
 
-  async ensureStarted(): Promise<void> {
+  async ensureStarted(options?: { forceRefresh?: boolean }): Promise<void> {
     if (this.resolveActiveEngine() === "seek") {
       const avail = this.seekBridge.inspectAvailability();
       if (!avail.available) {
@@ -99,6 +99,13 @@ export class MobileBackendManager implements ISearchBackend {
             : "Seek 플러그인이 설치되어 있지 않거나 비활성화되어 있습니다.";
         this.setStatus({ state: "error", error: message });
         throw new BackendCallError("SEEK_UNAVAILABLE", message);
+      }
+      if (
+        !options?.forceRefresh &&
+        this.statusValue.state === "ready" &&
+        this.statusValue.device === "seek-bridge"
+      ) {
+        return;
       }
       const stats = await this.seekBridge.getStats();
       const parsedMs = stats?.lastUpdatedAt
@@ -166,7 +173,7 @@ export class MobileBackendManager implements ISearchBackend {
 
   async reloadSnapshot(): Promise<void> {
     this.store.clear();
-    await this.ensureStarted();
+    await this.ensureStarted({ forceRefresh: true });
   }
 
   async call<T>(

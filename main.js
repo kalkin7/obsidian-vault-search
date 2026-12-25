@@ -1042,6 +1042,57 @@ var MobileLLMClient = class {
   }
 };
 
+// src/mobile/scope.ts
+function isSafeVaultRelativePath(raw) {
+  const slashNorm = (raw || "").trim().replace(/\\/g, "/");
+  if (!slashNorm || slashNorm.startsWith("/") || /^[a-zA-Z]:/.test(slashNorm)) {
+    return false;
+  }
+  const parts = slashNorm.split("/");
+  return parts.every((part) => part !== "" && part !== "." && part !== "..");
+}
+function isObsidianConfigPath(relPath) {
+  const norm = (relPath || "").trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  const first = norm.split("/")[0] || "";
+  return first.toLowerCase() === ".obsidian";
+}
+function globToRegex(glob) {
+  const norm = glob.replace(/\\/g, "/").trim();
+  let regex = "^";
+  let i = 0;
+  while (i < norm.length) {
+    const ch = norm[i];
+    if (ch === "*") {
+      if (norm[i + 1] === "*") {
+        if (norm[i + 2] === "/") {
+          regex += "(?:.*/)?";
+          i += 3;
+        } else {
+          regex += ".*";
+          i += 2;
+        }
+      } else {
+        regex += "[^/]*";
+        i += 1;
+      }
+    } else if (ch === "?") {
+      regex += "[^/]";
+      i += 1;
+    } else {
+      regex += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+      i += 1;
+    }
+  }
+  regex += "$";
+  return new RegExp(regex, "i");
+}
+function isPathInScope(relPath, includeGlobs, excludeGlobs) {
+  const norm = relPath.replace(/\\/g, "/");
+  if (excludeGlobs.some((g) => globToRegex(g).test(norm))) return false;
+  if (includeGlobs.length === 0) return true;
+  return includeGlobs.some((g) => globToRegex(g).test(norm));
+}
+
 // src/mobile/agent-runner.ts
 var HARD_MAX_TURNS = 40;
 var TURN_BUDGET_CALL_ID = "turn_budget";
@@ -1090,50 +1141,6 @@ var BUILTIN_TOOLS = [
 var MAX_GREP_PATTERN_CHARS = 200;
 var MAX_GREP_MS = 2500;
 var NESTED_QUANTIFIER_RE = /(\([^)]*[+*][^)]*\)|\[[^\]]*\][+*]|[+*])\)?[+*]|\{[0-9]+,[0-9]*\}[+*]/;
-function isSafeVaultRelativePath(raw) {
-  const slashNorm = (raw || "").trim().replace(/\\/g, "/");
-  if (!slashNorm || slashNorm.startsWith("/") || /^[a-zA-Z]:/.test(slashNorm)) {
-    return false;
-  }
-  const parts = slashNorm.split("/");
-  return parts.every((part) => part !== "" && part !== "." && part !== "..");
-}
-function globToRegex(glob) {
-  const norm = glob.replace(/\\/g, "/").trim();
-  let regex = "^";
-  let i = 0;
-  while (i < norm.length) {
-    const ch = norm[i];
-    if (ch === "*") {
-      if (norm[i + 1] === "*") {
-        if (norm[i + 2] === "/") {
-          regex += "(?:.*/)?";
-          i += 3;
-        } else {
-          regex += ".*";
-          i += 2;
-        }
-      } else {
-        regex += "[^/]*";
-        i += 1;
-      }
-    } else if (ch === "?") {
-      regex += "[^/]";
-      i += 1;
-    } else {
-      regex += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-      i += 1;
-    }
-  }
-  regex += "$";
-  return new RegExp(regex, "i");
-}
-function isPathInScope(relPath, includeGlobs, excludeGlobs) {
-  const norm = relPath.replace(/\\/g, "/");
-  if (excludeGlobs.some((g) => globToRegex(g).test(norm))) return false;
-  if (includeGlobs.length === 0) return true;
-  return includeGlobs.some((g) => globToRegex(g).test(norm));
-}
 var MobileAgentRunner = class {
   constructor(app, searchEngine, getSettings, getProviderApiKey) {
     this.app = app;
@@ -2439,16 +2446,13 @@ function normalizeSourceTarget(raw) {
   cleaned = cleaned.split("|")[0].split("#")[0].trim();
   cleaned = cleaned.replace(/\\/g, "/");
   while (cleaned.startsWith("./")) cleaned = cleaned.slice(2);
-  cleaned = cleaned.replace(/^\/+/, "");
-  if (!cleaned || /^[a-zA-Z]:/.test(cleaned)) return null;
-  const parts = cleaned.split("/");
-  if (parts.some((p) => p === "" || p === "." || p === "..") || parts[0].toLowerCase() === ".obsidian") {
+  if (!isSafeVaultRelativePath(cleaned) || isObsidianConfigPath(cleaned)) {
     return null;
   }
   return cleaned;
 }
 function extractFrontmatterSources(markdown) {
-  const normalized = markdown.replace(/\r\n/g, "\n");
+  const normalized = markdown.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
   if (!normalized.startsWith("---\n")) return [];
   const endIdx = normalized.indexOf("\n---", 4);
   if (endIdx < 0) return [];
@@ -2481,7 +2485,7 @@ function extractFrontmatterSources(markdown) {
       break;
     }
     for (let j = i + 1; j < fmLines.length; j++) {
-      const itemMatch = /^\s+-\s+(.+)$/.exec(fmLines[j]);
+      const itemMatch = /^\s*-\s+(.+)$/.exec(fmLines[j]);
       if (!itemMatch) {
         if (fmLines[j].trim() === "") continue;
         break;
@@ -2493,7 +2497,7 @@ function extractFrontmatterSources(markdown) {
   return out;
 }
 function stripFrontmatterWithLine(markdown) {
-  const normalized = markdown.replace(/\r\n/g, "\n");
+  const normalized = markdown.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
   if (!normalized.startsWith("---\n")) {
     return { body: normalized.trim(), startLine: 1 };
   }
@@ -2526,7 +2530,7 @@ function resolveVaultSourceFile(app, rawTarget) {
   }
   return null;
 }
-async function expandSeekWikiSources(app, direct, query, wikiFolders, intent, topK, verbose) {
+async function expandSeekWikiSources(app, direct, query, wikiFolders, includeGlobs, excludeGlobs, intent, topK, verbose) {
   if (direct.length === 0 || direct.length >= topK && topK <= PRESERVE_RESULTS2) {
     return direct;
   }
@@ -2534,7 +2538,11 @@ async function expandSeekWikiSources(app, direct, query, wikiFolders, intent, to
   if (!shouldExpand) return direct;
   const prefixes = wikiFolders.map((f) => f.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")).filter(Boolean).map((f) => `${f}/`);
   if (prefixes.length === 0) return direct;
-  const wikiPaths = direct.slice(0, PRESERVE_RESULTS2).map((r) => r.file_path).filter((p) => prefixes.some((prefix) => p.startsWith(prefix))).slice(0, MAX_WIKI_FILES2);
+  const wikiPaths = [
+    ...new Set(
+      direct.slice(0, PRESERVE_RESULTS2).map((r) => r.file_path).filter((p) => prefixes.some((prefix) => p.startsWith(prefix)))
+    )
+  ].slice(0, MAX_WIKI_FILES2);
   if (wikiPaths.length === 0) return direct;
   const directSet = new Set(direct.map((r) => r.file_path));
   const seen = /* @__PURE__ */ new Set();
@@ -2553,6 +2561,9 @@ async function expandSeekWikiSources(app, direct, query, wikiFolders, intent, to
       const sourceFile = resolveVaultSourceFile(app, sourceTarget);
       if (!sourceFile) continue;
       const sourcePath = sourceFile.path.replace(/\\/g, "/");
+      if (!isSafeVaultRelativePath(sourcePath) || isObsidianConfigPath(sourcePath) || !isPathInScope(sourcePath, includeGlobs, excludeGlobs)) {
+        continue;
+      }
       if (directSet.has(sourcePath) || seen.has(sourcePath)) continue;
       let sourceText = "";
       try {
@@ -2652,12 +2663,17 @@ var SeekBridgeSearchEngine = class {
     if (!cleaned) {
       return { results: [], mode: "hybrid" };
     }
-    const configuredTopK = Number(this.getSettings().finalTopK) || 40;
+    const settings = this.getSettings();
+    const includeGlobs = settings.includeGlobs || [];
+    const excludeGlobs = settings.excludeGlobs || [];
+    const configuredTopK = Number(settings.finalTopK) || 40;
     const rawTopK = typeof options?.topK === "number" && Number.isFinite(options.topK) ? options.topK : configuredTopK;
     const topK = Math.max(1, Math.min(100, Math.floor(rawTopK)));
+    const hasScopeFilter = includeGlobs.length > 0 || excludeGlobs.length > 0;
+    const fetchTopK = hasScopeFilter ? Math.min(100, topK * 2) : topK;
     let response;
     try {
-      response = await plugin.searchForApi(cleaned, { topK });
+      response = await plugin.searchForApi(cleaned, { topK: fetchTopK });
     } catch (error) {
       throw new SeekBridgeError(
         "SEEK_SEARCH_FAILED",
@@ -2669,7 +2685,9 @@ var SeekBridgeSearchEngine = class {
     for (const hit of rawHits) {
       if (!hit || typeof hit.file_path !== "string") continue;
       const filePath = hit.file_path.replace(/\\/g, "/").trim();
-      if (!filePath) continue;
+      if (!isSafeVaultRelativePath(filePath) || isObsidianConfigPath(filePath) || !isPathInScope(filePath, includeGlobs, excludeGlobs)) {
+        continue;
+      }
       const startLine = typeof hit.start_line === "number" && Number.isFinite(hit.start_line) && hit.start_line > 0 ? Math.floor(hit.start_line) : 1;
       const channels = Array.isArray(hit.channels) && hit.channels.length > 0 ? hit.channels.map(String) : ["seek"];
       results.push({
@@ -2681,13 +2699,15 @@ var SeekBridgeSearchEngine = class {
         start_line: startLine,
         channels
       });
+      if (results.length >= topK) break;
     }
-    const settings = this.getSettings();
     const expanded = await expandSeekWikiSources(
       this.app,
       results,
       cleaned,
       settings.wikiFolders || [],
+      includeGlobs,
+      excludeGlobs,
       options?.intent,
       topK,
       Boolean(options?.verbose)
@@ -3655,13 +3675,16 @@ var MobileBackendManager = class {
     this.statusValue = next;
     this.statusChanged({ ...next });
   }
-  async ensureStarted() {
+  async ensureStarted(options) {
     if (this.resolveActiveEngine() === "seek") {
       const avail = this.seekBridge.inspectAvailability();
       if (!avail.available) {
         const message = avail.reason === "unsupported_version" ? "\uC124\uCE58\uB41C Seek \uD50C\uB7EC\uADF8\uC778\uC774 Vault Search \uC5F0\uB3D9 API(searchForApi)\uB97C \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4. \uCD5C\uC2E0 Obsidian-Seek-knotes \uBE4C\uB4DC\uB85C \uC5C5\uB370\uC774\uD2B8\uD574 \uC8FC\uC138\uC694." : "Seek \uD50C\uB7EC\uADF8\uC778\uC774 \uC124\uCE58\uB418\uC5B4 \uC788\uC9C0 \uC54A\uAC70\uB098 \uBE44\uD65C\uC131\uD654\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.";
         this.setStatus({ state: "error", error: message });
         throw new BackendCallError("SEEK_UNAVAILABLE", message);
+      }
+      if (!options?.forceRefresh && this.statusValue.state === "ready" && this.statusValue.device === "seek-bridge") {
+        return;
       }
       const stats = await this.seekBridge.getStats();
       const parsedMs = stats?.lastUpdatedAt ? Date.parse(stats.lastUpdatedAt) : NaN;
@@ -3723,7 +3746,7 @@ var MobileBackendManager = class {
   }
   async reloadSnapshot() {
     this.store.clear();
-    await this.ensureStarted();
+    await this.ensureStarted({ forceRefresh: true });
   }
   async call(method, params = {}, _timeoutMs) {
     try {
@@ -13099,6 +13122,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
   }
   async reloadMobileSnapshot() {
     if (!this.mobileBackend) return;
+    await this.applyDraftSettings();
     await this.mobileBackend.reloadSnapshot();
   }
   getMobileBackendInfo() {
