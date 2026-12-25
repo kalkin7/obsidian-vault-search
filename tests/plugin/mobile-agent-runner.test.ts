@@ -367,7 +367,7 @@ describe("MobileAgentRunner", () => {
               type: "function_call",
               call_id: "t5",
               name: "vault_grep",
-              arguments: JSON.stringify({ pattern: "needle" }),
+              arguments: JSON.stringify({ pattern: "n.*?dle" }),
             },
           ],
         },

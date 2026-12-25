@@ -1048,7 +1048,7 @@ var BUILTIN_TOOLS = [
 ];
 var MAX_GREP_PATTERN_CHARS = 200;
 var MAX_GREP_MS = 2500;
-var NESTED_QUANTIFIER_RE = /(\([^)]*[+*?][^)]*\)|\[[^\]]*\][+*?]|[+*?])\)?[+*?]|\{[0-9]+,[0-9]*\}[+*?]/;
+var NESTED_QUANTIFIER_RE = /(\([^)]*[+*][^)]*\)|\[[^\]]*\][+*]|[+*])\)?[+*]|\{[0-9]+,[0-9]*\}[+*]/;
 function isSafeVaultRelativePath(raw) {
   const slashNorm = (raw || "").trim().replace(/\\/g, "/");
   if (!slashNorm || slashNorm.startsWith("/") || /^[a-zA-Z]:/.test(slashNorm)) {

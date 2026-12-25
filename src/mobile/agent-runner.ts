@@ -78,7 +78,7 @@ const BUILTIN_TOOLS: ToolDefinition[] = [
 const MAX_GREP_PATTERN_CHARS = 200;
 const MAX_GREP_MS = 2500;
 const NESTED_QUANTIFIER_RE =
-  /(\([^)]*[+*?][^)]*\)|\[[^\]]*\][+*?]|[+*?])\)?[+*?]|\{[0-9]+,[0-9]*\}[+*?]/;
+  /(\([^)]*[+*][^)]*\)|\[[^\]]*\][+*]|[+*])\)?[+*]|\{[0-9]+,[0-9]*\}[+*]/;
 
 function isSafeVaultRelativePath(raw: string): boolean {
   const slashNorm = (raw || "").trim().replace(/\\/g, "/");
