@@ -4,6 +4,7 @@ import { DEFAULT_SETTINGS } from "../../src/constants";
 import { cloneSettings } from "../../src/settings";
 import { MobileBackendManager } from "../../src/mobile/mobile-backend";
 import {
+  extractFrontmatterSources,
   resolveSeekPlugin,
   SeekBridgeError,
   SeekBridgeSearchEngine,
@@ -280,5 +281,135 @@ describe("Seek bridge adapter", () => {
     expect(resp.result.citations[0].file_path).toBe("notes/electric.md");
     expect(seekHandle.searchForApi).toHaveBeenCalled();
     completeSpy.mockRestore();
+  });
+
+  it("extractFrontmatterSources parses CRLF block lists, inline lists, wikilinks, and rejects traversal", () => {
+    const crlf = [
+      "---",
+      "sources:",
+      "  - \"[[2_Areas/보험/사고1|별칭]]\"",
+      "  - '[[2_Areas/주차/규정#단속]]'",
+      "  - ../secret.md",
+      "  - .obsidian/plugins/x/data.json",
+      "  - 2_Areas/회의/회의록.md",
+      "---",
+      "본문",
+    ].join("\r\n");
+    expect(extractFrontmatterSources(crlf)).toEqual([
+      "2_Areas/보험/사고1",
+      "2_Areas/주차/규정",
+      "2_Areas/회의/회의록.md",
+    ]);
+
+    const inline = [
+      "---",
+      'sources: ["[[a/note]]", "b/doc.md", "C:/abs.md"]',
+      "---",
+      "body",
+    ].join("\n");
+    expect(extractFrontmatterSources(inline)).toEqual(["a/note", "b/doc.md"]);
+  });
+
+  it("SeekBridgeSearchEngine expands wiki_sources on timeline/relation queries only", async () => {
+    const { TFile } = await import("obsidian");
+    const files: Record<string, string> = {
+      "5_Wiki/entities/LG_U+.md": [
+        "---",
+        "sources:",
+        "  - [[2_Areas/보험/2025-배상책임사고]]",
+        "  - [[2_Areas/회의/2026-회의록|회의]]",
+        "---",
+        "# LG U+",
+      ].join("\r\n"),
+      "2_Areas/보험/2025-배상책임사고.md": [
+        "---",
+        "상태: 최종 완료",
+        "---",
+        "",
+        "손해사정사 최종 결과보고서 수령 완료",
+      ].join("\r\n"),
+      "2_Areas/회의/2026-회의록.md": "LG U+ 관련 협의 내용",
+    };
+
+    const fileMap = new Map<string, InstanceType<typeof TFile>>();
+    for (const p of Object.keys(files)) {
+      const tf = new TFile();
+      tf.path = p;
+      fileMap.set(p, tf);
+    }
+
+    const handle = makeSeekPlugin({
+      searchForApi: vi.fn(async (query: string) => ({
+        version: 1,
+        query,
+        results: [
+          {
+            file_path: "5_Wiki/entities/LG_U+.md",
+            score: 0.9,
+            content: "# LG U+",
+            start_line: 6,
+            channels: ["seek", "vector"],
+          },
+        ],
+      })),
+    });
+
+    const app = {
+      plugins: {
+        enabledPlugins: new Set(["seek"]),
+        plugins: { seek: handle },
+      },
+      vault: {
+        adapter: {
+          exists: vi.fn(async () => false),
+          read: vi.fn(async () => ""),
+          readBinary: vi.fn(async () => new ArrayBuffer(0)),
+        },
+        getAbstractFileByPath: (p: string) => fileMap.get(p) ?? null,
+        cachedRead: vi.fn(async (f: { path: string }) => files[f.path] ?? ""),
+        getMarkdownFiles: () => [...fileMap.values()],
+      },
+    } as unknown as App;
+
+    const settings = cloneSettings(DEFAULT_SETTINGS);
+    settings.wikiFolders = ["5_Wiki/entities"];
+    const engine = new SeekBridgeSearchEngine(app, () => settings);
+
+    // Non-timeline query must NOT expand.
+    const normal = await engine.search("LG U+", { topK: 5, verbose: true });
+    expect(normal.results).toHaveLength(1);
+
+    // Korean relation phrase expands frontmatter sources at tail.
+    const relation = await engine.search("LG유플러스 전체 경과", {
+      topK: 5,
+      verbose: true,
+    });
+    expect(relation.results).toHaveLength(3);
+    expect(relation.results[0].file_path).toBe("5_Wiki/entities/LG_U+.md");
+    expect(relation.results[1]).toMatchObject({
+      rank: 2,
+      file_path: "2_Areas/보험/2025-배상책임사고.md",
+      expanded: true,
+      source: "wiki_sources",
+      linked_from: "5_Wiki/entities/LG_U+.md",
+      start_line: 5,
+      channels: ["wiki_sources"],
+    });
+    expect(relation.results[1].content).toContain("손해사정사 최종 결과보고서");
+    expect(relation.results[1].score).toBeLessThan(relation.results[0].score);
+    expect(relation.results[2]).toMatchObject({
+      rank: 3,
+      file_path: "2_Areas/회의/2026-회의록.md",
+      expanded: true,
+      source: "wiki_sources",
+      start_line: 1,
+    });
+
+    // Explicit intent: "timeline" also expands.
+    const explicit = await engine.search("LG U+", {
+      topK: 5,
+      intent: "timeline",
+    });
+    expect(explicit.results).toHaveLength(3);
   });
 });

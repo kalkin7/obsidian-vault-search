@@ -294,7 +294,7 @@ Desktop 전용 확장으로, API provider 모델이 CLI 에이전트처럼 로�
 - **수동 복구 버튼** — **지금 동기화**(증분 Delta), **전체 다시 내보내기**(Base 강제 압축). 평상시에는 자동 갱신되므로 복구 시에만 사용합니다.
 - **모바일 검색 엔진 (`mobileSearchBackend`, 기본값 `auto`)**:
   - `auto` — `Obsidian-Seek-knotes`(`searchForApi` 지원)가 설치·활성화되어 있으면 Seek 온디바이스 인덱스를 우선 사용하고, 없으면 모바일 스냅샷으로 폴백합니다.
-  - `seek` — Seek 플러그인 브리지 전용 모드. Gemini API 키나 데스크톱 스냅샷 내보내기 없이 Seek의 온디바이스 하이브리드 인덱스를 그대로 사용해 검색 및 AI 답변 에이전트(`vault_search`·`vault_read`·`vault_grep`)를 실행합니다.
+  - `seek` — Seek 플러그인 브리지 전용 모드. Gemini API 키나 데스크톱 스냅샷 내보내기 없이 Seek의 온디바이스 하이브리드 인덱스를 그대로 사용해 검색 및 AI 답변 에이전트(`vault_search`·`vault_read`·`vault_grep`)를 실행합니다. 타임라인·연결 질의 시 `wikiFolders` 노트의 frontmatter `sources` 1-hop 확장도 지원합니다.
   - `snapshot` — 아래 데스크톱 내보내기 Base + Delta 스냅샷(Gemini + BM25 / 오프라인 키워드) 모드를 강제 사용합니다.
 - **모바일 설정 화면** — `일반` 탭(검색 엔진 선택, Seek 상태 새로고침 또는 스냅샷 폴더·다시 불러오기·Gemini 키), `AI 답변` 탭(데스크톱과 동일), `API 에이전트` 탭(프로젝트 규칙만 제공, 로컬 MCP/스킬은 데스크톱 전용 안내), `검색·런타임` 탭(위키 폴더, 후보 폭, RRF, 다양성, 제목 가중치, 접두사 폴백만 노출).
 - `SETTINGS_VERSION = 4` 마이그레이션은 기존 v3 데스크톱 사용자의 `modelIdleTimeoutSeconds = 0` 및 커스텀 top-K 설정을 덮어쓰지 않으며, 명시적인 `mobileExportAutoDebounceSeconds = 0`도 유지합니다.

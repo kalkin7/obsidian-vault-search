@@ -167,7 +167,9 @@ export class VaultSearchModal extends Modal {
       this.statusEl.setText("검색 서비스가 중지되어 있습니다.");
     } else if (status.state === "ready_no_index" && this.owner.isMobileMode) {
       this.statusEl.setText(
-        "모바일 인덱스가 아직 동기화되지 않았습니다. 데스크톱에서 모바일 스냅샷 내보내기를 켜고 동기화해 주세요.",
+        status.device === "seek-bridge"
+          ? "Seek 인덱스가 아직 비어 있습니다. Seek에서 인덱스를 구축하거나 동기화해 주세요."
+          : "모바일 인덱스가 아직 동기화되지 않았습니다. 데스크톱에서 모바일 스냅샷 내보내기를 켜고 동기화해 주세요.",
       );
       this.statusEl.addClass("vault-search-error");
     } else if (

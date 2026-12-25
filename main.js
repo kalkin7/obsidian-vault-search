@@ -22,7 +22,7 @@ __export(main_exports, {
   default: () => VaultSearchPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian18 = require("obsidian");
+var import_obsidian19 = require("obsidian");
 
 // src/sha256.ts
 var K = new Uint32Array([
@@ -2419,6 +2419,181 @@ var MobileSearchEngine = class {
 };
 
 // src/mobile/seek-bridge.ts
+var import_obsidian4 = require("obsidian");
+var PRESERVE_RESULTS2 = 30;
+var MAX_WIKI_FILES2 = 5;
+var MAX_SOURCE_RESULTS2 = 5;
+var MAX_WIKI_BYTES = 256 * 1024;
+var MAX_EXPANDED_CONTENT_CHARS = 1500;
+var RELATION_QUERY_RE2 = /(?:전체\s*(?:경과|이력|전말|연결)|공통\s*패턴|(?:사례|사안|문서|이슈|업체|인물|담당자).{0,12}연결)/;
+function normalizeSourceTarget(raw) {
+  let cleaned = raw.trim();
+  if (!cleaned) return null;
+  if (cleaned.startsWith('"') && cleaned.endsWith('"') || cleaned.startsWith("'") && cleaned.endsWith("'")) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  const wikiMatch = /^\[\[([^\]]+)\]\]$/.exec(cleaned);
+  if (wikiMatch) {
+    cleaned = wikiMatch[1];
+  }
+  cleaned = cleaned.split("|")[0].split("#")[0].trim();
+  cleaned = cleaned.replace(/\\/g, "/");
+  while (cleaned.startsWith("./")) cleaned = cleaned.slice(2);
+  cleaned = cleaned.replace(/^\/+/, "");
+  if (!cleaned || /^[a-zA-Z]:/.test(cleaned)) return null;
+  const parts = cleaned.split("/");
+  if (parts.some((p) => p === "" || p === "." || p === "..") || parts[0].toLowerCase() === ".obsidian") {
+    return null;
+  }
+  return cleaned;
+}
+function extractFrontmatterSources(markdown) {
+  const normalized = markdown.replace(/\r\n/g, "\n");
+  if (!normalized.startsWith("---\n")) return [];
+  const endIdx = normalized.indexOf("\n---", 4);
+  if (endIdx < 0) return [];
+  const afterClose = normalized.slice(endIdx + 4);
+  if (afterClose && afterClose[0] !== "\n") return [];
+  const fmLines = normalized.slice(4, endIdx).split("\n");
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  const push = (raw) => {
+    const target = normalizeSourceTarget(raw);
+    if (target && !seen.has(target)) {
+      seen.add(target);
+      out.push(target);
+    }
+  };
+  for (let i = 0; i < fmLines.length; i++) {
+    const line = fmLines[i];
+    const match = /^sources:\s*(.*)$/.exec(line);
+    if (!match) continue;
+    const inline = match[1].trim();
+    if (inline.startsWith("[") && inline.endsWith("]")) {
+      const inner = inline.slice(1, -1).trim();
+      if (inner) {
+        for (const item of inner.split(",")) push(item);
+      }
+      break;
+    }
+    if (inline) {
+      push(inline);
+      break;
+    }
+    for (let j = i + 1; j < fmLines.length; j++) {
+      const itemMatch = /^\s+-\s+(.+)$/.exec(fmLines[j]);
+      if (!itemMatch) {
+        if (fmLines[j].trim() === "") continue;
+        break;
+      }
+      push(itemMatch[1]);
+    }
+    break;
+  }
+  return out;
+}
+function stripFrontmatterWithLine(markdown) {
+  const normalized = markdown.replace(/\r\n/g, "\n");
+  if (!normalized.startsWith("---\n")) {
+    return { body: normalized.trim(), startLine: 1 };
+  }
+  const endIdx = normalized.indexOf("\n---", 4);
+  if (endIdx < 0) {
+    return { body: normalized.trim(), startLine: 1 };
+  }
+  const afterClose = normalized.slice(endIdx + 4);
+  if (afterClose && afterClose[0] !== "\n") {
+    return { body: normalized.trim(), startLine: 1 };
+  }
+  const fmLineCount = normalized.slice(0, endIdx + 4).split("\n").length;
+  const rawBody = afterClose.startsWith("\n") ? afterClose.slice(1) : afterClose;
+  const lines = rawBody.split("\n");
+  let leadingBlank = 0;
+  while (leadingBlank < lines.length && lines[leadingBlank].trim() === "") {
+    leadingBlank += 1;
+  }
+  return {
+    body: lines.slice(leadingBlank).join("\n").trim(),
+    startLine: fmLineCount + 1 + leadingBlank
+  };
+}
+function resolveVaultSourceFile(app, rawTarget) {
+  const direct = app.vault.getAbstractFileByPath(rawTarget);
+  if (direct instanceof import_obsidian4.TFile) return direct;
+  if (!rawTarget.toLowerCase().endsWith(".md")) {
+    const withExt = app.vault.getAbstractFileByPath(`${rawTarget}.md`);
+    if (withExt instanceof import_obsidian4.TFile) return withExt;
+  }
+  return null;
+}
+async function expandSeekWikiSources(app, direct, query, wikiFolders, intent, topK, verbose) {
+  if (direct.length === 0 || direct.length >= topK && topK <= PRESERVE_RESULTS2) {
+    return direct;
+  }
+  const shouldExpand = intent !== void 0 ? intent === "timeline" : RELATION_QUERY_RE2.test(query);
+  if (!shouldExpand) return direct;
+  const prefixes = wikiFolders.map((f) => f.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")).filter(Boolean).map((f) => `${f}/`);
+  if (prefixes.length === 0) return direct;
+  const wikiPaths = direct.slice(0, PRESERVE_RESULTS2).map((r) => r.file_path).filter((p) => prefixes.some((prefix) => p.startsWith(prefix))).slice(0, MAX_WIKI_FILES2);
+  if (wikiPaths.length === 0) return direct;
+  const directSet = new Set(direct.map((r) => r.file_path));
+  const seen = /* @__PURE__ */ new Set();
+  const expanded = [];
+  for (const wikiPath of wikiPaths) {
+    const wikiFile = app.vault.getAbstractFileByPath(wikiPath);
+    if (!(wikiFile instanceof import_obsidian4.TFile)) continue;
+    let wikiText = "";
+    try {
+      wikiText = await app.vault.cachedRead(wikiFile);
+    } catch {
+      continue;
+    }
+    if (wikiText.length > MAX_WIKI_BYTES) continue;
+    for (const sourceTarget of extractFrontmatterSources(wikiText)) {
+      const sourceFile = resolveVaultSourceFile(app, sourceTarget);
+      if (!sourceFile) continue;
+      const sourcePath = sourceFile.path.replace(/\\/g, "/");
+      if (directSet.has(sourcePath) || seen.has(sourcePath)) continue;
+      let sourceText = "";
+      try {
+        sourceText = await app.vault.cachedRead(sourceFile);
+      } catch {
+        continue;
+      }
+      const { body, startLine } = stripFrontmatterWithLine(sourceText);
+      if (!body) continue;
+      seen.add(sourcePath);
+      const entry = {
+        rank: 0,
+        file_path: sourcePath,
+        score: 0,
+        content: body.slice(0, MAX_EXPANDED_CONTENT_CHARS),
+        heading_path: [],
+        start_line: startLine,
+        expanded: true,
+        source: "wiki_sources",
+        linked_from: wikiPath
+      };
+      if (verbose) entry.channels = ["wiki_sources"];
+      expanded.push(entry);
+      if (expanded.length >= MAX_SOURCE_RESULTS2) break;
+    }
+    if (expanded.length >= MAX_SOURCE_RESULTS2) break;
+  }
+  if (expanded.length === 0) return direct;
+  const insertion = Math.min(PRESERVE_RESULTS2, direct.length);
+  const merged = [
+    ...direct.slice(0, insertion),
+    ...expanded,
+    ...direct.slice(insertion)
+  ].slice(0, topK);
+  const tailScore = Math.min(...direct.slice(0, insertion).map((r) => r.score));
+  return merged.map((item, idx) => ({
+    ...item,
+    rank: idx + 1,
+    score: item.expanded ? Number((tailScore - (idx + 1) / 1e6).toFixed(6)) : item.score
+  }));
+}
 var SeekBridgeError = class extends Error {
   constructor(code, message) {
     super(message);
@@ -2507,12 +2682,22 @@ var SeekBridgeSearchEngine = class {
         channels
       });
     }
-    return { results, mode: "hybrid" };
+    const settings = this.getSettings();
+    const expanded = await expandSeekWikiSources(
+      this.app,
+      results,
+      cleaned,
+      settings.wikiFolders || [],
+      options?.intent,
+      topK,
+      Boolean(options?.verbose)
+    );
+    return { results: expanded, mode: "hybrid" };
   }
 };
 
 // src/mobile/snapshot-store.ts
-var import_obsidian4 = require("obsidian");
+var import_obsidian5 = require("obsidian");
 
 // node_modules/fflate/esm/browser.js
 var u8 = Uint8Array;
@@ -3131,7 +3316,7 @@ function validateVaultRelativeFolder(raw) {
       `\uC2A4\uB0C5\uC0F7 \uD3F4\uB354 \uACBD\uB85C\uC5D0 \uD5C8\uC6A9\uB418\uC9C0 \uC54A\uB294 \uAD6C\uAC04\uC774 \uC788\uC2B5\uB2C8\uB2E4: ${raw}`
     );
   }
-  return (0, import_obsidian4.normalizePath)(stripped);
+  return (0, import_obsidian5.normalizePath)(stripped);
 }
 function validateSnapshotFileName(name) {
   if (typeof name !== "string" || !name || name === "." || name === ".." || name.includes("/") || name.includes("\\") || CONTROL_CHARS_RE.test(name)) {
@@ -3160,7 +3345,7 @@ var MobileSnapshotStore = class {
   }
   resolvePath(folder, fileName) {
     const safeName = validateSnapshotFileName(fileName);
-    return (0, import_obsidian4.normalizePath)(`${folder}/${safeName}`);
+    return (0, import_obsidian5.normalizePath)(`${folder}/${safeName}`);
   }
   async inspectManifest() {
     const folder = validateVaultRelativeFolder(this.getFolder());
@@ -3906,7 +4091,7 @@ async function agentIntegrationStatus(vaultPath, pluginDir) {
 }
 
 // src/backend-manager.ts
-var import_obsidian6 = require("obsidian");
+var import_obsidian7 = require("obsidian");
 
 // src/mcp-server-form.ts
 var NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$/;
@@ -4202,7 +4387,7 @@ function vaultDataDir(vaultPath) {
 }
 
 // src/llm-secrets.ts
-var import_obsidian5 = require("obsidian");
+var import_obsidian6 = require("obsidian");
 function storage(app) {
   return app.secretStorage;
 }
@@ -4327,7 +4512,7 @@ async function validateProviderApiKey(provider, apiKey) {
     max_tokens: 1
   });
   try {
-    const response = await (0, import_obsidian5.requestUrl)({
+    const response = await (0, import_obsidian6.requestUrl)({
       url: LLM_CHAT_ENDPOINTS[provider],
       method: "POST",
       contentType: "application/json",
@@ -4383,7 +4568,7 @@ async function validateGeminiApiKey(apiKey, model = GEMINI_EMBEDDING_DEFAULT_MOD
     outputDimensionality: dim
   });
   try {
-    const response = await (0, import_obsidian5.requestUrl)({
+    const response = await (0, import_obsidian6.requestUrl)({
       url,
       method: "POST",
       contentType: "application/json",
@@ -4776,7 +4961,7 @@ var BackendManager = class {
     let response;
     try {
       response = await Promise.race([
-        (0, import_obsidian6.requestUrl)({ url: zipUrl, throw: false }),
+        (0, import_obsidian7.requestUrl)({ url: zipUrl, throw: false }),
         new Promise((_, reject) => {
           setTimeout(() => reject(new Error("download timed out")), 8e3);
         })
@@ -5515,7 +5700,7 @@ function compareDottedVersion(a, b) {
 }
 
 // src/mcp-server-modal.ts
-var import_obsidian7 = require("obsidian");
+var import_obsidian8 = require("obsidian");
 
 // src/mcp-secrets.ts
 function storage2(app) {
@@ -6805,7 +6990,7 @@ var McpTransactionCoordinator = class {
 };
 
 // src/mcp-server-modal.ts
-var McpServerEditorModal = class extends import_obsidian7.Modal {
+var McpServerEditorModal = class extends import_obsidian8.Modal {
   constructor(editorOwner, working, callbacks) {
     super(editorOwner.app);
     this.editorOwner = editorOwner;
@@ -6861,7 +7046,7 @@ var McpServerEditorModal = class extends import_obsidian7.Modal {
     const container = this.contentEl.createDiv({
       cls: "vault-search-mcp-editor-basics"
     });
-    new import_obsidian7.Setting(container).setName("\uD45C\uC2DC\uBA85").addText(
+    new import_obsidian8.Setting(container).setName("\uD45C\uC2DC\uBA85").addText(
       (text) => text.setValue(this.working.name).onChange((value) => {
         this.working.name = value;
       })
@@ -6877,7 +7062,7 @@ var McpServerEditorModal = class extends import_obsidian7.Modal {
       cwdCustomField.toggleClass("is-hidden", !isCustom);
     };
     this.applyVisibility = applyTransportVisibility;
-    new import_obsidian7.Setting(container).setName("\uC5F0\uACB0 \uBC29\uC2DD").setDesc(
+    new import_obsidian8.Setting(container).setName("\uC5F0\uACB0 \uBC29\uC2DD").setDesc(
       "\uB85C\uCEEC \uBA85\uB839\uC740 \uC774 \uCEF4\uD4E8\uD130\uC5D0\uC11C \uC790\uC2DD \uD504\uB85C\uC138\uC2A4\uB85C \uC2E4\uD589\uB429\uB2C8\uB2E4. \uC6D0\uACA9 URL\uC740 \uC2A4\uD2B8\uB9AC\uBC0D HTTP MCP \uC11C\uBC84\uC5D0 \uC9C1\uC811 \uC5F0\uACB0\uD569\uB2C8\uB2E4."
     ).addDropdown(
       (dropdown) => dropdown.addOption("stdio", "\uB85C\uCEEC \uBA85\uB839 (stdio)").addOption("http", "\uC6D0\uACA9 URL (HTTP)").setValue(this.working.transport).onChange((value) => {
@@ -6887,20 +7072,20 @@ var McpServerEditorModal = class extends import_obsidian7.Modal {
     );
     const stdioFields = container.createDiv();
     const httpFields = container.createDiv();
-    new import_obsidian7.Setting(stdioFields).setName("\uC2E4\uD589 \uBA85\uB839").setDesc(
+    new import_obsidian8.Setting(stdioFields).setName("\uC2E4\uD589 \uBA85\uB839").setDesc(
       "\uC608: python, npx, C:\\tools\\server.exe \u2014 \uC178\uC744 \uAC70\uCE58\uC9C0 \uC54A\uACE0 \uC9C1\uC811 \uC2E4\uD589\uB429\uB2C8\uB2E4."
     ).addText(
       (text) => text.setValue(this.working.command).onChange((value) => {
         this.working.command = value;
       })
     );
-    new import_obsidian7.Setting(stdioFields).setName("\uC778\uC790").setDesc("\uD55C \uC904\uC5D0 \uD558\uB098\uC529 \uC785\uB825\uD569\uB2C8\uB2E4.").addTextArea((text) => {
+    new import_obsidian8.Setting(stdioFields).setName("\uC778\uC790").setDesc("\uD55C \uC904\uC5D0 \uD558\uB098\uC529 \uC785\uB825\uD569\uB2C8\uB2E4.").addTextArea((text) => {
       text.setValue(this.working.args.join("\n")).onChange((value) => {
         this.working.args = value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
       });
       text.inputEl.rows = 3;
     });
-    const cwdSetting = new import_obsidian7.Setting(stdioFields).setName("\uC791\uC5C5 \uD3F4\uB354");
+    const cwdSetting = new import_obsidian8.Setting(stdioFields).setName("\uC791\uC5C5 \uD3F4\uB354");
     const cwdCustomField = stdioFields.createDiv();
     cwdSetting.addDropdown(
       (dropdown) => dropdown.addOption("vault", "\uBCFC\uD2B8 \uB8E8\uD2B8").addOption("plugin", "\uD50C\uB7EC\uADF8\uC778 \uD3F4\uB354").addOption("custom", "\uC9C1\uC811 \uC9C0\uC815").setValue(
@@ -6916,14 +7101,14 @@ var McpServerEditorModal = class extends import_obsidian7.Modal {
         applyTransportVisibility();
       })
     );
-    new import_obsidian7.Setting(cwdCustomField).setName("\uC791\uC5C5 \uD3F4\uB354 \uACBD\uB85C").setDesc("\uC9C1\uC811 \uC9C0\uC815 \uC2DC \uC0AC\uC6A9\uD560 \uC808\uB300 \uACBD\uB85C\uC785\uB2C8\uB2E4.").addText(
+    new import_obsidian8.Setting(cwdCustomField).setName("\uC791\uC5C5 \uD3F4\uB354 \uACBD\uB85C").setDesc("\uC9C1\uC811 \uC9C0\uC815 \uC2DC \uC0AC\uC6A9\uD560 \uC808\uB300 \uACBD\uB85C\uC785\uB2C8\uB2E4.").addText(
       (text) => text.setPlaceholder("\uC608: C:\\tools\\mcp-server").setValue(
         this.working.cwd !== "vault" && this.working.cwd !== "plugin" ? this.working.cwd : ""
       ).onChange((value) => {
         if (value.trim()) this.working.cwd = value.trim();
       })
     );
-    const httpSetting = new import_obsidian7.Setting(httpFields).setName("\uC11C\uBC84 URL").setDesc(
+    const httpSetting = new import_obsidian8.Setting(httpFields).setName("\uC11C\uBC84 URL").setDesc(
       "\uC11C\uBE44\uC2A4\uC5D0\uC11C \uBC1C\uAE09\uD55C \uC804\uCCB4 \uC811\uC18D URL\uC744 \uC785\uB825\uD558\uC138\uC694. \uC804\uCCB4 URL\uC740 Obsidian \uBCF4\uC548 \uC800\uC7A5\uC18C\uC5D0\uB9CC \uBCF4\uAD00\uB418\uBA70, \uC124\uC815 \uD30C\uC77C\uACFC \uC0C1\uD0DC \uBAA9\uB85D\uC5D0\uB294 \uB3C4\uBA54\uC778(\uC624\uB9AC\uC9C4)\uB9CC \uD45C\uC2DC\uB429\uB2C8\uB2E4."
     );
     const httpWarningEl = httpFields.createDiv({
@@ -6985,7 +7170,7 @@ var McpServerEditorModal = class extends import_obsidian7.Modal {
         this.working.url = "";
         if (urlInputEl) urlInputEl.value = "";
         renderHttpField();
-        new import_obsidian7.Notice("\uC6D0\uACA9 URL\uC774 \uC0AD\uC81C \uB300\uAE30 \uC0C1\uD0DC\uB85C \uC124\uC815\uB418\uC5C8\uC2B5\uB2C8\uB2E4. '\uC800\uC7A5' \uC2DC \uC644\uC804\uD788 \uC0AD\uC81C\uB429\uB2C8\uB2E4.", 4e3);
+        new import_obsidian8.Notice("\uC6D0\uACA9 URL\uC774 \uC0AD\uC81C \uB300\uAE30 \uC0C1\uD0DC\uB85C \uC124\uC815\uB418\uC5C8\uC2B5\uB2C8\uB2E4. '\uC800\uC7A5' \uC2DC \uC644\uC804\uD788 \uC0AD\uC81C\uB429\uB2C8\uB2E4.", 4e3);
       })
     );
     renderHttpField();
@@ -7026,7 +7211,7 @@ var McpServerEditorModal = class extends import_obsidian7.Modal {
           this.stagedEnvValues.set(envName, val);
           input.value = "";
           renderRows();
-          new import_obsidian7.Notice(
+          new import_obsidian8.Notice(
             `${envName} \uAC12\uC774 \uC900\uBE44\uB418\uC5C8\uC2B5\uB2C8\uB2E4. \uBAA8\uB2EC\uC758 '\uC800\uC7A5' \uBC84\uD2BC\uC744 \uB204\uB974\uBA74 \uBCF4\uC548 \uC800\uC7A5\uC18C\uC5D0 \uBC18\uC601\uB429\uB2C8\uB2E4.`,
             4e3
           );
@@ -7055,11 +7240,11 @@ var McpServerEditorModal = class extends import_obsidian7.Modal {
     addRow.createEl("button", { text: "\uBCC0\uC218 \uCD94\uAC00", attr: { type: "button" } }).addEventListener("click", () => {
       const name = nameInput.value.trim();
       if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(name)) {
-        new import_obsidian7.Notice("\uD658\uACBD \uBCC0\uC218 \uC774\uB984 \uD615\uC2DD\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.", 5e3);
+        new import_obsidian8.Notice("\uD658\uACBD \uBCC0\uC218 \uC774\uB984 \uD615\uC2DD\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.", 5e3);
         return;
       }
       if (this.working.envNames.includes(name)) {
-        new import_obsidian7.Notice("\uC774\uBBF8 \uB4F1\uB85D\uB41C \uC774\uB984\uC785\uB2C8\uB2E4.", 5e3);
+        new import_obsidian8.Notice("\uC774\uBBF8 \uB4F1\uB85D\uB41C \uC774\uB984\uC785\uB2C8\uB2E4.", 5e3);
         return;
       }
       this.working.envNames = [...this.working.envNames, name];
@@ -7161,7 +7346,7 @@ var McpServerEditorModal = class extends import_obsidian7.Modal {
     });
     let saveButton = null;
     let cancelButton = null;
-    new import_obsidian7.Setting(bar).addButton((button) => {
+    new import_obsidian8.Setting(bar).addButton((button) => {
       cancelButton = button;
       button.setButtonText("\uCDE8\uC18C").onClick(() => {
         if (this.isSaving) return;
@@ -7176,7 +7361,7 @@ var McpServerEditorModal = class extends import_obsidian7.Modal {
           stagedRawUrl: this.stagedHttpUrl
         });
         if (problem) {
-          new import_obsidian7.Notice(problem, 5e3);
+          new import_obsidian8.Notice(problem, 5e3);
           return;
         }
         this.isSaving = true;
@@ -7229,7 +7414,7 @@ var McpServerEditorModal = class extends import_obsidian7.Modal {
             this.stagedHttpUrl,
             ...envVals
           ]);
-          new import_obsidian7.Notice(sanitized, 8e3);
+          new import_obsidian8.Notice(sanitized, 8e3);
         }
       });
     });
@@ -7291,7 +7476,7 @@ var McpServerEditorModal = class extends import_obsidian7.Modal {
 };
 
 // src/settings-tab.ts
-var import_obsidian11 = require("obsidian");
+var import_obsidian12 = require("obsidian");
 
 // src/model-catalog.ts
 var OPENAI_NON_CHAT_MARKERS = [
@@ -7343,7 +7528,7 @@ function chooseProviderModel(availableModels, rememberedModel, fallbackModel) {
 }
 
 // src/api-agent-settings.ts
-var import_obsidian8 = require("obsidian");
+var import_obsidian9 = require("obsidian");
 function renderApiAgentSettings(containerEl, owner, draft) {
   containerEl.createEl("h3", { text: "API \uC5D0\uC774\uC804\uD2B8 \uADDC\uCE59" });
   const metaText = () => {
@@ -7363,7 +7548,7 @@ function renderApiAgentSettings(containerEl, owner, draft) {
     }
     return parts.join(" \xB7 ");
   };
-  const rulesSetting = new import_obsidian8.Setting(containerEl).setName("\uD504\uB85C\uC81D\uD2B8 \uADDC\uCE59").setDesc(
+  const rulesSetting = new import_obsidian9.Setting(containerEl).setName("\uD504\uB85C\uC81D\uD2B8 \uADDC\uCE59").setDesc(
     "API provider\uC5D0 \uC804\uC1A1\uB418\uB294 \uD504\uB85C\uC81D\uD2B8 \uC9C0\uCE68\uC785\uB2C8\uB2E4. \uC81C\uD488 \uBCF4\uC548 \uADDC\uCE59\xB7\uB3C4\uAD6C \uC2B9\uC778\xB7\uBCFC\uD2B8 \uACBD\uACC4\uBCF4\uB2E4 \uC6B0\uC120\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4. \uBBFC\uAC10\uD55C \uAC12(API \uD0A4, \uBE44\uBC00\uBC88\uD638 \uB4F1)\uC740 \uB123\uC9C0 \uB9C8\uC138\uC694."
   ).setClass("vault-search-project-rules");
   const control = rulesSetting.controlEl;
@@ -7383,7 +7568,7 @@ function renderApiAgentSettings(containerEl, owner, draft) {
     if (value.length > MAX_PROJECT_RULES_CHARS2) {
       value = value.slice(0, MAX_PROJECT_RULES_CHARS2);
       textarea.value = value;
-      new import_obsidian8.Notice(
+      new import_obsidian9.Notice(
         `\uD504\uB85C\uC81D\uD2B8 \uADDC\uCE59\uC740 \uCD5C\uB300 ${MAX_PROJECT_RULES_CHARS2}\uC790\uAE4C\uC9C0 \uC785\uB825\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4.`,
         5e3
       );
@@ -7395,7 +7580,7 @@ function renderApiAgentSettings(containerEl, owner, draft) {
     counter.setText(metaText());
   });
   control.appendChild(textarea);
-  new import_obsidian8.Setting(containerEl).setName("AGENTS.md \uAC00\uC838\uC624\uAE30").setDesc(
+  new import_obsidian9.Setting(containerEl).setName("AGENTS.md \uAC00\uC838\uC624\uAE30").setDesc(
     "\uBCFC\uD2B8 \uB8E8\uD2B8\uC758 AGENTS.md \uB0B4\uC6A9\uC744 \uC704 \uC785\uB825\uCC3D\uC73C\uB85C \uBCF5\uC0AC\uD569\uB2C8\uB2E4(\uC2A4\uB0C5\uC0F7). \uC774\uD6C4 \uD30C\uC77C\uC774 \uBC14\uB00C\uC5B4\uB3C4 \uC790\uB3D9 \uBC18\uC601\uB418\uC9C0 \uC54A\uC73C\uBA70, \uC124\uC815 \uC801\uC6A9 \uC2DC \uC800\uC7A5\uB429\uB2C8\uB2E4."
   ).addButton(
     (button) => button.setButtonText("\uAC00\uC838\uC624\uAE30").onClick(async () => {
@@ -7404,7 +7589,7 @@ function renderApiAgentSettings(containerEl, owner, draft) {
         textarea.value = draft.answerProjectRules || "";
         counter.setText(metaText());
       } catch (error) {
-        new import_obsidian8.Notice(
+        new import_obsidian9.Notice(
           error instanceof Error ? error.message : String(error),
           8e3
         );
@@ -7420,7 +7605,7 @@ function renderApiAgentSettings(containerEl, owner, draft) {
 }
 
 // src/mcp-settings.ts
-var import_obsidian9 = require("obsidian");
+var import_obsidian10 = require("obsidian");
 var STATE_LABELS = {
   disabled: "\uBE44\uD65C\uC131",
   awaiting_secret: "\uD658\uACBD \uBCC0\uC218 \uB300\uAE30",
@@ -7430,7 +7615,7 @@ var STATE_LABELS = {
 };
 function renderMcpSettings(containerEl, owner, draft) {
   containerEl.createEl("h3", { text: "MCP \uC11C\uBC84" });
-  new import_obsidian9.Setting(containerEl).setName("\uB85C\uCEEC/\uC6D0\uACA9 MCP \uC11C\uBC84 \uC0AC\uC6A9").setDesc(
+  new import_obsidian10.Setting(containerEl).setName("\uB85C\uCEEC/\uC6D0\uACA9 MCP \uC11C\uBC84 \uC0AC\uC6A9").setDesc(
     "\uB4F1\uB85D\uD55C MCP \uC11C\uBC84\uC758 \uB3C4\uAD6C\uB97C API \uBAA8\uB378\uC774 \uBC1C\uACAC\uD558\uACE0 \uD638\uCD9C\uD569\uB2C8\uB2E4. \uC0C8 \uB3C4\uAD6C\uB294 \uAE30\uBCF8\uC801\uC73C\uB85C \uC2E4\uD589 \uC804 \uC2B9\uC778\uC744 \uC694\uAD6C\uD569\uB2C8\uB2E4."
   ).addToggle(
     (toggle) => toggle.setValue(draft.mcpEnabled).onChange((value) => {
@@ -7449,10 +7634,10 @@ function renderMcpSettings(containerEl, owner, draft) {
   for (const server of draft.mcpServers || []) {
     renderServerRow(containerEl, owner, server);
   }
-  new import_obsidian9.Setting(containerEl).setName("\uC11C\uBC84 \uCD94\uAC00").setDesc(`\uCD5C\uB300 ${MAX_MCP_SERVERS}\uAC1C\uAE4C\uC9C0 \uB4F1\uB85D\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4. \uC800\uC7A5\uC740 \uC785\uB825\uCC3D\uC5D0\uC11C \uC644\uB8CC\uD569\uB2C8\uB2E4.`).addButton(
+  new import_obsidian10.Setting(containerEl).setName("\uC11C\uBC84 \uCD94\uAC00").setDesc(`\uCD5C\uB300 ${MAX_MCP_SERVERS}\uAC1C\uAE4C\uC9C0 \uB4F1\uB85D\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4. \uC800\uC7A5\uC740 \uC785\uB825\uCC3D\uC5D0\uC11C \uC644\uB8CC\uD569\uB2C8\uB2E4.`).addButton(
     (button) => button.setButtonText("\uCD94\uAC00").onClick(() => {
       if ((draft.mcpServers || []).length >= MAX_MCP_SERVERS) {
-        new import_obsidian9.Notice(`MCP \uC11C\uBC84\uB294 \uCD5C\uB300 ${MAX_MCP_SERVERS}\uAC1C\uC785\uB2C8\uB2E4.`, 5e3);
+        new import_obsidian10.Notice(`MCP \uC11C\uBC84\uB294 \uCD5C\uB300 ${MAX_MCP_SERVERS}\uAC1C\uC785\uB2C8\uB2E4.`, 5e3);
         return;
       }
       owner.openMcpServerEditor();
@@ -7461,7 +7646,7 @@ function renderMcpSettings(containerEl, owner, draft) {
 }
 function renderServerRow(containerEl, owner, server) {
   const kindLabel = server.transport === "http" ? "\uC6D0\uACA9 URL" : "\uB85C\uCEEC \uBA85\uB839";
-  new import_obsidian9.Setting(containerEl).setName(server.name || "(\uC774\uB984 \uC5C6\uC74C)").setDesc(`${kindLabel} \xB7 ${describeMcpServer(server)}`).addToggle(
+  new import_obsidian10.Setting(containerEl).setName(server.name || "(\uC774\uB984 \uC5C6\uC74C)").setDesc(`${kindLabel} \xB7 ${describeMcpServer(server)}`).addToggle(
     (toggle) => toggle.setValue(server.enabled).onChange((value) => {
       owner.draftSettings.mcpServers = (owner.draftSettings.mcpServers || []).map(
         (s) => s.id === server.id ? { ...s, enabled: value } : s
@@ -7479,7 +7664,7 @@ function renderServerRow(containerEl, owner, server) {
       } catch (err2) {
         button.setDisabled(false);
         const msg = err2 instanceof Error ? err2.message : String(err2);
-        new import_obsidian9.Notice(`MCP \uC11C\uBC84 \uC0AD\uC81C \uC2E4\uD328: ${msg}`, 6e3);
+        new import_obsidian10.Notice(`MCP \uC11C\uBC84 \uC0AD\uC81C \uC2E4\uD328: ${msg}`, 6e3);
       }
     })
   );
@@ -7514,7 +7699,7 @@ function renderStatusLine(box, status) {
 }
 
 // src/skill-settings.ts
-var import_obsidian10 = require("obsidian");
+var import_obsidian11 = require("obsidian");
 var PROJECT_ROOT_SUGGESTIONS = [
   { id: "project:.claude", path: ".claude/skills", label: "Claude Code (.claude/skills)" },
   { id: "project:.agents", path: ".agents/skills", label: "\uBC94\uC6A9 \uC5D0\uC774\uC804\uD2B8 (.agents/skills)" },
@@ -7528,7 +7713,7 @@ var STATE_LABELS2 = {
 };
 function renderSkillSettings(containerEl, owner, draft) {
   containerEl.createEl("h3", { text: "\uC2A4\uD0AC" });
-  new import_obsidian10.Setting(containerEl).setName("\uC2A4\uD0AC \uC0AC\uC6A9").setDesc(
+  new import_obsidian11.Setting(containerEl).setName("\uC2A4\uD0AC \uC0AC\uC6A9").setDesc(
     "\uBCFC\uD2B8\uC640 \uC0AC\uC6A9\uC790\uAC00 \uC9C0\uC815\uD55C \uACBD\uB85C\uC758 SKILL.md\uB97C \uCE74\uD0C8\uB85C\uADF8\uB85C \uC81C\uACF5\uD558\uACE0, \uBAA8\uB378\uC774 \uD544\uC694\uD55C \uC2A4\uD0AC\uB9CC \uC810\uC9C4\uC801\uC73C\uB85C \uBD88\uB7EC\uC635\uB2C8\uB2E4. \uC2A4\uD06C\uB9BD\uD2B8\uB294 \uC2E4\uD589\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4."
   ).addToggle(
     (toggle) => toggle.setValue(draft.skillsEnabled).onChange((value) => {
@@ -7569,10 +7754,10 @@ function renderSkillSettings(containerEl, owner, draft) {
   };
   void owner.refreshSkillsStatus().then(renderStatus).catch(() => renderStatus(null));
   renderRoots(rootsContainer, owner, draft);
-  new import_obsidian10.Setting(containerEl).setName("\uC2A4\uD0AC \uB8E8\uD2B8 \uCD94\uAC00").setDesc("\uBCFC\uD2B8 \uAE30\uC900 \uC0C1\uB300 \uACBD\uB85C(\uAD8C\uC7A5) \uB610\uB294 \uC808\uB300 \uACBD\uB85C. \uB8E8\uD2B8 \uBC14\uB85C \uC544\uB798\uC758 */SKILL.md\uC744 \uD0D0\uC0C9\uD569\uB2C8\uB2E4.").addButton(
+  new import_obsidian11.Setting(containerEl).setName("\uC2A4\uD0AC \uB8E8\uD2B8 \uCD94\uAC00").setDesc("\uBCFC\uD2B8 \uAE30\uC900 \uC0C1\uB300 \uACBD\uB85C(\uAD8C\uC7A5) \uB610\uB294 \uC808\uB300 \uACBD\uB85C. \uB8E8\uD2B8 \uBC14\uB85C \uC544\uB798\uC758 */SKILL.md\uC744 \uD0D0\uC0C9\uD569\uB2C8\uB2E4.").addButton(
     (button) => button.setButtonText("\uB8E8\uD2B8 \uCD94\uAC00").onClick(() => {
       if ((draft.skillRoots || []).length >= MAX_SKILL_ROOTS) {
-        new import_obsidian10.Notice(`\uC2A4\uD0AC \uB8E8\uD2B8\uB294 \uCD5C\uB300 ${MAX_SKILL_ROOTS}\uAC1C\uC785\uB2C8\uB2E4.`, 5e3);
+        new import_obsidian11.Notice(`\uC2A4\uD0AC \uB8E8\uD2B8\uB294 \uCD5C\uB300 ${MAX_SKILL_ROOTS}\uAC1C\uC785\uB2C8\uB2E4.`, 5e3);
         return;
       }
       const pathInput = document.createElement("input");
@@ -7594,14 +7779,14 @@ function renderSkillSettings(containerEl, owner, draft) {
       });
     })
   );
-  new import_obsidian10.Setting(containerEl).setName("\uB2E4\uC2DC \uAC80\uC0C9").setDesc("\uBC31\uC5D4\uB4DC\uC758 \uC2A4\uD0AC \uB808\uC9C0\uC2A4\uD2B8\uB9AC\uB97C \uB2E4\uC2DC \uC2A4\uCE94\uD569\uB2C8\uB2E4.").addButton(
+  new import_obsidian11.Setting(containerEl).setName("\uB2E4\uC2DC \uAC80\uC0C9").setDesc("\uBC31\uC5D4\uB4DC\uC758 \uC2A4\uD0AC \uB808\uC9C0\uC2A4\uD2B8\uB9AC\uB97C \uB2E4\uC2DC \uC2A4\uCE94\uD569\uB2C8\uB2E4.").addButton(
     (button) => button.setButtonText("\uAC80\uC0C9").onClick(async () => {
       try {
         const status = await owner.rescanSkills();
         renderStatus(status);
-        new import_obsidian10.Notice("\uC2A4\uD0AC \uD0D0\uC0C9\uC744 \uC644\uB8CC\uD588\uC2B5\uB2C8\uB2E4.", 4e3);
+        new import_obsidian11.Notice("\uC2A4\uD0AC \uD0D0\uC0C9\uC744 \uC644\uB8CC\uD588\uC2B5\uB2C8\uB2E4.", 4e3);
       } catch (error) {
-        new import_obsidian10.Notice(error instanceof Error ? error.message : String(error), 8e3);
+        new import_obsidian11.Notice(error instanceof Error ? error.message : String(error), 8e3);
       }
     })
   );
@@ -7612,7 +7797,7 @@ function renderRoots(container, owner, draft) {
     const existing = (draft.skillRoots || []).find(
       (root) => root.id === suggestion.id || root.path === suggestion.path
     );
-    const setting = new import_obsidian10.Setting(container).setName(suggestion.label).setDesc(
+    const setting = new import_obsidian11.Setting(container).setName(suggestion.label).setDesc(
       existing ? existing.enabled ? "\uC0AC\uC6A9 \uC911" : "\uBE44\uD65C\uC131" : "\uBC1C\uACAC\uB41C \uD504\uB85C\uC81D\uD2B8 \uC2A4\uD0AC \uB8E8\uD2B8"
     );
     if (existing) {
@@ -7649,7 +7834,7 @@ function renderRoots(container, owner, draft) {
   for (const root of draft.skillRoots || []) {
     if (suggestionIds.has(root.id)) continue;
     if (PROJECT_ROOT_SUGGESTIONS.some((s) => s.path === root.path)) continue;
-    new import_obsidian10.Setting(container).setName(root.path).setDesc(root.enabled ? "\uD65C\uC131" : "\uBE44\uD65C\uC131").addToggle(
+    new import_obsidian11.Setting(container).setName(root.path).setDesc(root.enabled ? "\uD65C\uC131" : "\uBE44\uD65C\uC131").addToggle(
       (toggle) => toggle.setValue(root.enabled).onChange((value) => {
         root.enabled = value;
         draft.skillRoots = [...draft.skillRoots || []];
@@ -7696,7 +7881,7 @@ function renderCatalog(container, owner, draft, status) {
     owner.settingTab?.display();
   });
   for (const skill of status.skills) {
-    const setting = new import_obsidian10.Setting(container).setName(skill.name).setDesc(`${skill.description || "(\uC124\uBA85 \uC5C6\uC74C)"}`);
+    const setting = new import_obsidian11.Setting(container).setName(skill.name).setDesc(`${skill.description || "(\uC124\uBA85 \uC5C6\uC74C)"}`);
     setting.addToggle(
       (toggle) => toggle.setValue(selected.has(skill.id)).onChange((value) => {
         const next = new Set(draft.enabledSkills || []);
@@ -7709,7 +7894,7 @@ function renderCatalog(container, owner, draft, status) {
 }
 
 // src/settings-tab.ts
-var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
+var VaultSearchSettingTab = class extends import_obsidian12.PluginSettingTab {
   constructor(owner) {
     super(owner.app, owner);
     this.owner = owner;
@@ -7798,12 +7983,12 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
     }
     this.heading(parent, "\uC778\uB371\uC2A4");
     this.renderStatusCard(parent, status);
-    new import_obsidian11.Setting(parent).setName("\uC804\uCCB4 \uC7AC\uAD6C\uCD95").setDesc("\uC778\uB371\uC2A4\uB97C \uCC98\uC74C\uBD80\uD130 \uB2E4\uC2DC \uB9CC\uB4ED\uB2C8\uB2E4.").addButton(
+    new import_obsidian12.Setting(parent).setName("\uC804\uCCB4 \uC7AC\uAD6C\uCD95").setDesc("\uC778\uB371\uC2A4\uB97C \uCC98\uC74C\uBD80\uD130 \uB2E4\uC2DC \uB9CC\uB4ED\uB2C8\uB2E4.").addButton(
       (button) => button.setButtonText("\uC7AC\uAD6C\uCD95...").setWarning().onClick(() => {
         void this.owner.rebuildAll().catch((error) => this.showError(error));
       })
     );
-    new import_obsidian11.Setting(parent).setName("\uC11C\uBE44\uC2A4 \uC81C\uC5B4").setDesc(
+    new import_obsidian12.Setting(parent).setName("\uC11C\uBE44\uC2A4 \uC81C\uC5B4").setDesc(
       "\uC124\uC815 \uBCC0\uACBD\uC740 \uC785\uB825 \uD6C4 \uC790\uB3D9\uC73C\uB85C \uC800\uC7A5\xB7\uC801\uC6A9\uB429\uB2C8\uB2E4 (\uC57D 1\uCD08). \uBAA8\uB378\uC740 \uC774 \uBCFC\uD2B8\uC5D0\uC11C\uB9CC \uC0C1\uC8FC\uD569\uB2C8\uB2E4."
     ).addButton(
       (button) => button.setButtonText("\uC2DC\uC791").onClick(async () => {
@@ -7818,11 +8003,11 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
         void this.owner.stopBackend().catch((error) => this.showError(error));
       })
     );
-    new import_obsidian11.Setting(parent).setName("\uC778\uB371\uC2A4 \uAD00\uB9AC").setDesc("\uBC94\uC704\uB97C \uD655\uC778\uD558\uAC70\uB098 \uBCA1\uD130\uB9CC \uB2E4\uC2DC \uB9CC\uB4ED\uB2C8\uB2E4.").addButton(
+    new import_obsidian12.Setting(parent).setName("\uC778\uB371\uC2A4 \uAD00\uB9AC").setDesc("\uBC94\uC704\uB97C \uD655\uC778\uD558\uAC70\uB098 \uBCA1\uD130\uB9CC \uB2E4\uC2DC \uB9CC\uB4ED\uB2C8\uB2E4.").addButton(
       (button) => button.setButtonText("\uBC94\uC704 \uBBF8\uB9AC\uBCF4\uAE30").onClick(async () => {
         try {
           const result = await this.owner.previewScope();
-          new import_obsidian11.Notice(`\uAC80\uC0C9 \uB300\uC0C1: ${result.count}\uAC1C \uD30C\uC77C`);
+          new import_obsidian12.Notice(`\uAC80\uC0C9 \uB300\uC0C1: ${result.count}\uAC1C \uD30C\uC77C`);
         } catch (error) {
           this.showError(error);
         }
@@ -7846,7 +8031,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
     );
     const install = this.owner.backendInstall;
     const backendStateText = install.expected ? install.installed ? install.version === install.expected ? `\uC124\uCE58\uB428 (v${install.version}, \uCD5C\uC2E0)` : `\uC124\uCE58\uB428 (v${install.version}) \u2014 \uD50C\uB7EC\uADF8\uC778 v${install.expected}\uC640 \uBD88\uC77C\uCE58` : "\uBBF8\uC124\uCE58" : "\uD655\uC778 \uC911\u2026";
-    new import_obsidian11.Setting(parent).setName("Python \uBC31\uC5D4\uB4DC").setDesc(
+    new import_obsidian12.Setting(parent).setName("Python \uBC31\uC5D4\uB4DC").setDesc(
       `\uD604\uC7AC \uC0C1\uD0DC: ${backendStateText}. BRAT \uC124\uCE58\uB294 main.js/manifest/styles.css\uB9CC \uB123\uC73C\uBBC0\uB85C, \uBC31\uC5D4\uB4DC\uB294 GitHub \uB9B4\uB9AC\uC2A4\uC5D0\uC11C \uC790\uB3D9\uC73C\uB85C \uBC1B\uC2B5\uB2C8\uB2E4. \uC774 \uBC84\uD2BC\uC73C\uB85C \uB2E4\uC2DC \uBC1B\uAC70\uB098 \uBC84\uC804\uC744 \uB9DE\uCDA5\uB2C8\uB2E4.`
     ).addButton(
       (button) => button.setButtonText("\uBC31\uC5D4\uB4DC \uC124\uCE58/\uBCF5\uAD6C").onClick(async () => {
@@ -7867,7 +8052,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
     const seekReason = mobileInfo?.seekReason ?? "missing";
     const seekReady = seekReason === "ready";
     const effectiveEngine = draft.mobileSearchBackend === "seek" ? "seek" : draft.mobileSearchBackend === "snapshot" ? "snapshot" : seekReady ? "seek" : "snapshot";
-    new import_obsidian11.Setting(parent).setName("\uBAA8\uBC14\uC77C \uAC80\uC0C9 \uC5D4\uC9C4").setDesc(
+    new import_obsidian12.Setting(parent).setName("\uBAA8\uBC14\uC77C \uAC80\uC0C9 \uC5D4\uC9C4").setDesc(
       "\uC790\uB3D9 \uBAA8\uB4DC\uB294 Seek \uD50C\uB7EC\uADF8\uC778(searchForApi \uC9C0\uC6D0)\uC774 \uC124\uCE58\uB418\uC5B4 \uC788\uC73C\uBA74 \uC628\uB514\uBC14\uC774\uC2A4 Seek \uC778\uB371\uC2A4\uB97C \uC0AC\uC6A9\uD558\uACE0, \uC5C6\uC73C\uBA74 \uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7\uC73C\uB85C \uD3F4\uBC31\uD569\uB2C8\uB2E4."
     ).addDropdown((dropdown) => {
       dropdown.addOption("auto", "\uC790\uB3D9 (Seek \uC6B0\uC120, \uC5C6\uC73C\uBA74 \uC2A4\uB0C5\uC0F7)").addOption("seek", "Seek \uD50C\uB7EC\uADF8\uC778 (\uC628\uB514\uBC14\uC774\uC2A4 \xB7 API \uBD88\uD544\uC694)").addOption("snapshot", "\uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 (Gemini / \uD0A4\uC6CC\uB4DC)").setValue(draft.mobileSearchBackend || "auto").onChange((value) => {
@@ -7877,14 +8062,14 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
     });
     if (effectiveEngine === "seek") {
       if (seekReady) {
-        new import_obsidian11.Setting(parent).setName("Seek \uBE0C\uB9AC\uC9C0 \uD65C\uC131").setDesc(
+        new import_obsidian12.Setting(parent).setName("Seek \uBE0C\uB9AC\uC9C0 \uD65C\uC131").setDesc(
           "Seek \uD50C\uB7EC\uADF8\uC778\uC758 \uC628\uB514\uBC14\uC774\uC2A4 \uC778\uB371\uC2A4\uB97C \uC9C1\uC811 \uC0AC\uC6A9\uD569\uB2C8\uB2E4. Gemini API \uD0A4\uB098 \uB370\uC2A4\uD06C\uD1B1 \uC2A4\uB0C5\uC0F7 \uB0B4\uBCF4\uB0B4\uAE30\uAC00 \uD544\uC694\uD558\uC9C0 \uC54A\uC73C\uBA70, AI \uB2F5\uBCC0 \uC5D0\uC774\uC804\uD2B8(vault_search\xB7vault_read\xB7vault_grep)\uAC00 \uADF8\uB300\uB85C \uB3D9\uC791\uD569\uB2C8\uB2E4."
         ).addButton(
           (button) => button.setButtonText("Seek \uC0C1\uD0DC \uC0C8\uB85C\uACE0\uCE68").setCta().onClick(async () => {
             button.setDisabled(true);
             try {
               await this.owner.reloadMobileSnapshot();
-              new import_obsidian11.Notice("Seek \uC778\uB371\uC2A4 \uC0C1\uD0DC\uB97C \uC0C8\uB85C\uACE0\uCE68\uD588\uC2B5\uB2C8\uB2E4.");
+              new import_obsidian12.Notice("Seek \uC778\uB371\uC2A4 \uC0C1\uD0DC\uB97C \uC0C8\uB85C\uACE0\uCE68\uD588\uC2B5\uB2C8\uB2E4.");
               this.display();
             } catch (error) {
               this.showError(error);
@@ -7903,22 +8088,22 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
       return;
     }
     const hasGemini = Boolean(this.owner.getGeminiApiKey?.());
-    new import_obsidian11.Setting(parent).setName("\uAC80\uC0C9 \uBAA8\uB4DC").setDesc(
+    new import_obsidian12.Setting(parent).setName("\uAC80\uC0C9 \uBAA8\uB4DC").setDesc(
       hasGemini ? "Gemini API \uD0A4\uAC00 \uC124\uC815\uB418\uC5B4 \uD0A4\uC6CC\uB4DC + \uC2DC\uB9E8\uD2F1 \uD558\uC774\uBE0C\uB9AC\uB4DC \uAC80\uC0C9\uC774 \uD65C\uC131\uD654\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4." : "Gemini API \uD0A4\uAC00 \uC5C6\uC5B4 \uD0A4\uC6CC\uB4DC \uC804\uC6A9 \uBAA8\uB4DC\uB85C \uB3D9\uC791\uD569\uB2C8\uB2E4. \uD0A4\uB97C \uC785\uB825\uD558\uBA74 \uC2DC\uB9E8\uD2F1 \uAC80\uC0C9\uC774 \uCF1C\uC9D1\uB2C8\uB2E4."
     );
-    new import_obsidian11.Setting(parent).setName("\uC2A4\uB0C5\uC0F7 \uD3F4\uB354").setDesc(
+    new import_obsidian12.Setting(parent).setName("\uC2A4\uB0C5\uC0F7 \uD3F4\uB354").setDesc(
       "\uB370\uC2A4\uD06C\uD1B1\uC5D0\uC11C \uB0B4\uBCF4\uB0B8 \uBAA8\uBC14\uC77C \uC778\uB371\uC2A4\uAC00 \uB3D9\uAE30\uD654\uB418\uB294 \uBCFC\uD2B8 \uC0C1\uB300 \uACBD\uB85C\uC785\uB2C8\uB2E4 (Remotely Save \uD638\uD658, \uC228\uAE40 \uD3F4\uB354 \uC0AC\uC6A9 \uC548 \uD568)."
     ).addText(
       (text) => text.setPlaceholder(DEFAULT_MOBILE_SNAPSHOT_FOLDER).setValue(draft.mobileSnapshotFolder).onChange((value) => {
         draft.mobileSnapshotFolder = value.trim() || DEFAULT_MOBILE_SNAPSHOT_FOLDER;
       })
     );
-    new import_obsidian11.Setting(parent).setName("\uC778\uB371\uC2A4 \uC0C8\uB85C\uACE0\uCE68").setDesc("\uB3D9\uAE30\uD654\uB41C \uCD5C\uC2E0 Base/Delta \uC2A4\uB0C5\uC0F7\uC744 \uBA54\uBAA8\uB9AC\uB85C \uB2E4\uC2DC \uBD88\uB7EC\uC635\uB2C8\uB2E4.").addButton(
+    new import_obsidian12.Setting(parent).setName("\uC778\uB371\uC2A4 \uC0C8\uB85C\uACE0\uCE68").setDesc("\uB3D9\uAE30\uD654\uB41C \uCD5C\uC2E0 Base/Delta \uC2A4\uB0C5\uC0F7\uC744 \uBA54\uBAA8\uB9AC\uB85C \uB2E4\uC2DC \uBD88\uB7EC\uC635\uB2C8\uB2E4.").addButton(
       (button) => button.setButtonText("\uC778\uB371\uC2A4 \uB2E4\uC2DC \uBD88\uB7EC\uC624\uAE30").setCta().onClick(async () => {
         button.setDisabled(true);
         try {
           await this.owner.reloadMobileSnapshot();
-          new import_obsidian11.Notice("\uBAA8\uBC14\uC77C \uAC80\uC0C9 \uC778\uB371\uC2A4\uB97C \uB2E4\uC2DC \uBD88\uB7EC\uC654\uC2B5\uB2C8\uB2E4.");
+          new import_obsidian12.Notice("\uBAA8\uBC14\uC77C \uAC80\uC0C9 \uC778\uB371\uC2A4\uB97C \uB2E4\uC2DC \uBD88\uB7EC\uC654\uC2B5\uB2C8\uB2E4.");
           this.display();
         } catch (error) {
           this.showError(error);
@@ -7932,7 +8117,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
   renderMobileExportSection(parent) {
     const draft = this.owner.draftSettings;
     this.heading(parent, "\uBAA8\uBC14\uC77C \uB3D9\uAE30\uD654 \uC778\uB371\uC2A4 (Gemini)");
-    new import_obsidian11.Setting(parent).setName("\uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 \uC790\uB3D9 \uB0B4\uBCF4\uB0B4\uAE30").setDesc(
+    new import_obsidian12.Setting(parent).setName("\uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 \uC790\uB3D9 \uB0B4\uBCF4\uB0B4\uAE30").setDesc(
       "\uD65C\uC131\uD654\uD558\uBA74 \uC778\uB371\uC2A4 \uBCC0\uACBD \uC2DC \uBCC0\uACBD\uB41C \uCCAD\uD06C\uB9CC Gemini \uC784\uBCA0\uB529 API\uB85C \uACC4\uC0B0\uD574 Base + Delta \uC2A4\uB0C5\uC0F7(\uD30C\uC77C\uB2F9 3.9MB \uC774\uD558)\uC744 \uBCFC\uD2B8 \uD3F4\uB354\uC5D0 \uC790\uB3D9 \uC800\uC7A5\uD569\uB2C8\uB2E4. \uAE30\uBCF8\uAC12\uC740 \uAEBC\uC9D0\uC785\uB2C8\uB2E4."
     ).addToggle(
       (toggle) => toggle.setValue(draft.mobileExportEnabled).onChange((value) => {
@@ -7941,14 +8126,14 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
       })
     );
     this.renderGeminiKeySetting(parent);
-    new import_obsidian11.Setting(parent).setName("\uC2A4\uB0C5\uC0F7 \uC800\uC7A5 \uD3F4\uB354").setDesc(
+    new import_obsidian12.Setting(parent).setName("\uC2A4\uB0C5\uC0F7 \uC800\uC7A5 \uD3F4\uB354").setDesc(
       "Remotely Save \uB4F1\uC5D0\uC11C .obsidian \uB3D9\uAE30\uD654\uB97C \uB044\uACE0 \uC788\uC5B4\uB3C4 \uC804\uB2EC\uB418\uB3C4\uB85D \uC77C\uBC18 \uBCFC\uD2B8 \uD3F4\uB354\uC5D0 \uC800\uC7A5\uD569\uB2C8\uB2E4 (\uAE30\uBCF8: AI Vault Search/mobile-index)."
     ).addText(
       (text) => text.setPlaceholder(DEFAULT_MOBILE_SNAPSHOT_FOLDER).setValue(draft.mobileSnapshotFolder).onChange((value) => {
         draft.mobileSnapshotFolder = value.trim() || DEFAULT_MOBILE_SNAPSHOT_FOLDER;
       })
     );
-    new import_obsidian11.Setting(parent).setName("\uC784\uBCA0\uB529 \uBAA8\uB378 / \uCC28\uC6D0").setDesc("\uBAA8\uBC14\uC77C \uC2DC\uB9E8\uD2F1 \uAC80\uC0C9\uACFC \uB3D9\uC77C\uD55C \uBAA8\uB378\xB7\uCC28\uC6D0\uC744 \uC0AC\uC6A9\uD569\uB2C8\uB2E4.").addText(
+    new import_obsidian12.Setting(parent).setName("\uC784\uBCA0\uB529 \uBAA8\uB378 / \uCC28\uC6D0").setDesc("\uBAA8\uBC14\uC77C \uC2DC\uB9E8\uD2F1 \uAC80\uC0C9\uACFC \uB3D9\uC77C\uD55C \uBAA8\uB378\xB7\uCC28\uC6D0\uC744 \uC0AC\uC6A9\uD569\uB2C8\uB2E4.").addText(
       (text) => text.setPlaceholder(GEMINI_EMBEDDING_DEFAULT_MODEL).setValue(draft.mobileEmbeddingModel).onChange((value) => {
         draft.mobileEmbeddingModel = value.trim() || GEMINI_EMBEDDING_DEFAULT_MODEL;
       })
@@ -8024,20 +8209,20 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
         this.stopMobileExportPolling();
         this.updateMobileExportStatus(info);
         const prefix = forceCompact ? "\uBAA8\uBC14\uC77C Base \uC2A4\uB0C5\uC0F7 \uC7AC\uC0DD\uC131 \uC644\uB8CC" : "\uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 \uB3D9\uAE30\uD654 \uC644\uB8CC";
-        new import_obsidian11.Notice(
+        new import_obsidian12.Notice(
           `${prefix}: \uD30C\uC77C ${Number(info.file_count ?? 0).toLocaleString()}\uAC1C, \uCCAD\uD06C ${Number(info.chunk_count ?? 0).toLocaleString()}\uAC1C${formatSize(info.total_bytes)}`,
           8e3
         );
       } catch (error) {
         this.stopMobileExportPolling();
-        new import_obsidian11.Notice(
+        new import_obsidian12.Notice(
           `Vault Search \uC624\uB958: ${error instanceof Error ? error.message : String(error)}`,
           8e3
         );
         void this.refreshMobileExportStatus();
       }
     };
-    new import_obsidian11.Setting(parent).setName("\uC218\uB3D9 \uB3D9\uAE30\uD654 / \uBCF5\uAD6C").setDesc("\uD3C9\uC18C\uC5D0\uB294 \uC790\uB3D9\uC73C\uB85C \uAC31\uC2E0\uB429\uB2C8\uB2E4. \uC989\uC2DC \uB3D9\uAE30\uD654\uD558\uAC70\uB098 Base \uC2A4\uB0C5\uC0F7\uC744 \uC0C8\uB85C \uC555\uCD95\uD560 \uB54C\uB9CC \uC0AC\uC6A9\uD558\uC138\uC694.").addButton((button) => {
+    new import_obsidian12.Setting(parent).setName("\uC218\uB3D9 \uB3D9\uAE30\uD654 / \uBCF5\uAD6C").setDesc("\uD3C9\uC18C\uC5D0\uB294 \uC790\uB3D9\uC73C\uB85C \uAC31\uC2E0\uB429\uB2C8\uB2E4. \uC989\uC2DC \uB3D9\uAE30\uD654\uD558\uAC70\uB098 Base \uC2A4\uB0C5\uC0F7\uC744 \uC0C8\uB85C \uC555\uCD95\uD560 \uB54C\uB9CC \uC0AC\uC6A9\uD558\uC138\uC694.").addButton((button) => {
       if (this.mobileExportEls) this.mobileExportEls.syncBtn = button;
       button.setButtonText("\uC9C0\uAE08 \uB3D9\uAE30\uD654").onClick(() => runManualExport(false));
     }).addButton((button) => {
@@ -8225,7 +8410,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
   renderGeminiKeySetting(parent) {
     const savedGeminiKey = this.owner.getGeminiApiKey?.() ?? "";
     let inputEl = null;
-    new import_obsidian11.Setting(parent).setName("Gemini API \uD0A4 (\uC784\uBCA0\uB529 \uC804\uC6A9)").setDesc(
+    new import_obsidian12.Setting(parent).setName("Gemini API \uD0A4 (\uC784\uBCA0\uB529 \uC804\uC6A9)").setDesc(
       savedGeminiKey ? "Obsidian \uBCF4\uC548 \uC800\uC7A5\uC18C\uC5D0 \uC800\uC7A5\uB428. \uAE30\uAE30 \uAC04 \uB3D9\uAE30\uD654\uB418\uC9C0 \uC54A\uC73C\uBBC0\uB85C \uB370\uC2A4\uD06C\uD1B1\uACFC \uBAA8\uBC14\uC77C\uC5D0 \uAC01\uAC01 \uC785\uB825\uD574 \uC8FC\uC138\uC694." : "x-goog-api-key \uD5E4\uB354\uB85C\uB9CC \uC804\uC1A1\uB418\uBA70 data.json\uC774\uB098 \uBCFC\uD2B8 \uD30C\uC77C\uC5D0 \uAE30\uB85D\uB418\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4."
     ).addText((text) => {
       text.inputEl.type = "password";
@@ -8238,7 +8423,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
       (button) => button.setButtonText("\uD14C\uC2A4\uD2B8").onClick(async () => {
         const key = inputEl?.value.trim() || savedGeminiKey || "";
         if (!key) {
-          new import_obsidian11.Notice("\uC800\uC7A5\uB41C Gemini API \uD0A4\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
+          new import_obsidian12.Notice("\uC800\uC7A5\uB41C Gemini API \uD0A4\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
           return;
         }
         button.setDisabled(true);
@@ -8249,11 +8434,11 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
             this.owner.draftSettings.mobileEmbeddingDim
           );
           if (probe.status === "valid") {
-            new import_obsidian11.Notice("Gemini API \uD0A4 \uD655\uC778 \uC644\uB8CC: \uC815\uC0C1 \uB3D9\uC791\uD569\uB2C8\uB2E4.");
+            new import_obsidian12.Notice("Gemini API \uD0A4 \uD655\uC778 \uC644\uB8CC: \uC815\uC0C1 \uB3D9\uC791\uD569\uB2C8\uB2E4.");
           } else if (probe.status === "invalid") {
-            new import_obsidian11.Notice(`Gemini API \uD0A4 \uAC70\uBD80\uB428: ${probe.detail}`, 8e3);
+            new import_obsidian12.Notice(`Gemini API \uD0A4 \uAC70\uBD80\uB428: ${probe.detail}`, 8e3);
           } else {
-            new import_obsidian11.Notice(
+            new import_obsidian12.Notice(
               `Gemini API \uD0A4 \uD655\uC778 \uBCF4\uB958 (${probe.status}): ${probe.detail}`,
               8e3
             );
@@ -8266,13 +8451,13 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
       (button) => button.setButtonText("\uC800\uC7A5").setCta().onClick(async () => {
         const value = inputEl?.value.trim() || "";
         if (!value) {
-          new import_obsidian11.Notice("\uC800\uC7A5\uD560 Gemini API \uD0A4\uB97C \uC785\uB825\uD574 \uC8FC\uC138\uC694.");
+          new import_obsidian12.Notice("\uC800\uC7A5\uD560 Gemini API \uD0A4\uB97C \uC785\uB825\uD574 \uC8FC\uC138\uC694.");
           return;
         }
         button.setDisabled(true);
         try {
           await this.owner.saveGeminiApiKey(value);
-          new import_obsidian11.Notice("Gemini API \uD0A4\uB97C \uBCF4\uC548 \uC800\uC7A5\uC18C\uC5D0 \uC800\uC7A5\uD588\uC2B5\uB2C8\uB2E4.");
+          new import_obsidian12.Notice("Gemini API \uD0A4\uB97C \uBCF4\uC548 \uC800\uC7A5\uC18C\uC5D0 \uC800\uC7A5\uD588\uC2B5\uB2C8\uB2E4.");
           this.display();
         } catch (error) {
           this.showError(error);
@@ -8286,7 +8471,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
         button.setDisabled(true);
         try {
           await this.owner.saveGeminiApiKey("");
-          new import_obsidian11.Notice("Gemini API \uD0A4\uB97C \uC0AD\uC81C\uD588\uC2B5\uB2C8\uB2E4.");
+          new import_obsidian12.Notice("Gemini API \uD0A4\uB97C \uC0AD\uC81C\uD588\uC2B5\uB2C8\uB2E4.");
           this.display();
         } catch (error) {
           this.showError(error);
@@ -8299,7 +8484,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
   renderAnswer(parent) {
     const draft = this.owner.draftSettings;
     this.heading(parent, "AI Vault \uB2F5\uBCC0");
-    new import_obsidian11.Setting(parent).setName("\uB2F5\uBCC0 provider").setDesc(
+    new import_obsidian12.Setting(parent).setName("\uB2F5\uBCC0 provider").setDesc(
       "\uAC80\uC0C9 \uADFC\uAC70\uB9CC provider\uC5D0 \uC804\uB2EC\uD569\uB2C8\uB2E4. API key\uB294 \uD50C\uB7EC\uADF8\uC778\uC5D0 \uC800\uC7A5\uD558\uC9C0 \uC54A\uACE0 sidecar\uAC00 \uD658\uACBD\uBCC0\uC218\uC5D0\uC11C \uC77D\uC2B5\uB2C8\uB2E4."
     ).addDropdown((dropdown) => {
       for (const [id, provider] of Object.entries(LLM_PROVIDER_DEFAULTS))
@@ -8326,7 +8511,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
     const answerProvider = LLM_PROVIDER_DEFAULTS[draft.answerProvider];
     const savedApiKey = this.owner.getProviderApiKey(draft.answerProvider);
     let apiKeyInput = null;
-    new import_obsidian11.Setting(parent).setName(`API \uD0A4 (${answerProvider.name})`).setDesc(
+    new import_obsidian12.Setting(parent).setName(`API \uD0A4 (${answerProvider.name})`).setDesc(
       savedApiKey ? "Obsidian \uBCF4\uC548 \uC800\uC7A5\uC18C\uC5D0 \uC800\uC7A5\uB428. \uD14C\uC2A4\uD2B8\uB85C \uC720\uD6A8\uC131\uC744 \uD655\uC778\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4." : "Obsidian \uBCF4\uC548 \uC800\uC7A5\uC18C\uC5D0 \uC800\uC7A5\uD569\uB2C8\uB2E4"
     ).addText((text) => {
       text.inputEl.type = "password";
@@ -8341,7 +8526,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
         const targetProviderInfo = LLM_PROVIDER_DEFAULTS[targetProvider];
         const key = apiKeyInput?.value.trim() || savedApiKey || "";
         if (!key) {
-          new import_obsidian11.Notice("\uC800\uC7A5\uB41C \uD0A4\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
+          new import_obsidian12.Notice("\uC800\uC7A5\uB41C \uD0A4\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
           return;
         }
         button.setDisabled(true);
@@ -8357,7 +8542,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
           } else {
             message = `${targetProviderInfo.name} \uD0A4 \uC778\uC99D\uC744 \uD655\uC778\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4 (\uB124\uD2B8\uC6CC\uD06C/provider \uC0C1\uD0DC). \uC800\uC7A5\uC740 \uAC00\uB2A5\uD569\uB2C8\uB2E4.`;
           }
-          new import_obsidian11.Notice(message, 8e3);
+          new import_obsidian12.Notice(message, 8e3);
         } catch (error) {
           this.showError(error);
         } finally {
@@ -8370,12 +8555,12 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
         const targetProviderInfo = LLM_PROVIDER_DEFAULTS[targetProvider];
         const value = apiKeyInput?.value.trim() || "";
         if (!value) {
-          new import_obsidian11.Notice("\uC800\uC7A5\uD560 API \uD0A4\uB97C \uC785\uB825\uD574 \uC8FC\uC138\uC694.");
+          new import_obsidian12.Notice("\uC800\uC7A5\uD560 API \uD0A4\uB97C \uC785\uB825\uD574 \uC8FC\uC138\uC694.");
           return;
         }
         try {
           await this.owner.saveProviderApiKey(targetProvider, value);
-          new import_obsidian11.Notice(`${targetProviderInfo.name} API \uD0A4\uB97C \uC800\uC7A5\uD588\uC2B5\uB2C8\uB2E4.`);
+          new import_obsidian12.Notice(`${targetProviderInfo.name} API \uD0A4\uB97C \uC800\uC7A5\uD588\uC2B5\uB2C8\uB2E4.`);
           this.display();
         } catch (error) {
           this.showError(error);
@@ -8387,7 +8572,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
         const targetProviderInfo = LLM_PROVIDER_DEFAULTS[targetProvider];
         try {
           await this.owner.saveProviderApiKey(targetProvider, "");
-          new import_obsidian11.Notice(`${targetProviderInfo.name} API \uD0A4\uB97C \uC0AD\uC81C\uD588\uC2B5\uB2C8\uB2E4.`);
+          new import_obsidian12.Notice(`${targetProviderInfo.name} API \uD0A4\uB97C \uC0AD\uC81C\uD588\uC2B5\uB2C8\uB2E4.`);
           this.display();
         } catch (error) {
           this.showError(error);
@@ -8400,7 +8585,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
       modelOptions = [draft.answerModel, ...modelOptions];
     }
     const favorites = Array.isArray(draft.favoriteAnswerModels) ? [...draft.favoriteAnswerModels] : [];
-    const modelSetting = new import_obsidian11.Setting(parent).setName("\uB2F5\uBCC0 \uBAA8\uB378").setDesc(
+    const modelSetting = new import_obsidian12.Setting(parent).setName("\uB2F5\uBCC0 \uBAA8\uB378").setDesc(
       fetchedModels.length ? `${fetchedModels.length}\uAC1C \uBAA8\uB378\uC744 \uD655\uC778\uD588\uC2B5\uB2C8\uB2E4. \uBAA8\uB378\uC744 \uD074\uB9AD\uD574 \uC120\uD0DD\uD558\uACE0, \u2605\uB85C \uC990\uACA8\uCC3E\uAE30\uB97C \uC9C0\uC815\uD558\uC138\uC694. \uC990\uACA8\uCC3E\uAE30 \uBAA8\uB378\uC740 \uBAA8\uB4E0 provider\uC5D0\uC11C \uBAA8\uC544\uC838 AI Vault Search \uD328\uB110\uC758 \uBAA8\uB378 \uC120\uD0DD\uC5D0 \uD45C\uC2DC\uB429\uB2C8\uB2E4.` : `\uBA3C\uC800 \uBAA8\uB378 \uCD5C\uC2E0\uD654\uB97C \uB20C\uB7EC \uC120\uD0DD\uC9C0\uB97C \uAC00\uC838\uC624\uC138\uC694. \uC120\uD0DD\uD558\uAE30 \uC804\uC5D0\uB294 \uBAA8\uB378\uC774 \uC9C0\uC815\uB418\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.`
     ).setClass("vault-search-model-setting");
     const modelList = modelSetting.controlEl.createDiv({
@@ -8547,7 +8732,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
           const models = await this.owner.fetchProviderModels(targetProvider);
           await this.owner.setProviderModels(targetProvider, models);
           this.providerModelSelections[targetProvider] = draft.answerProvider === targetProvider ? draft.answerModel : this.providerModelSelections[targetProvider] || "";
-          new import_obsidian11.Notice(
+          new import_obsidian12.Notice(
             models.length ? `${targetProviderInfo.name}: \uC120\uD0DD \uAC00\uB2A5\uD55C \uBAA8\uB378 ${models.length}\uAC1C\uB97C \uD655\uC778\uD588\uC2B5\uB2C8\uB2E4.` : targetProvider === "openai" ? "OpenAI API\uAC00 \uC120\uD0DD \uAC00\uB2A5\uD55C \uCC44\uD305 \uBAA8\uB378\uC744 \uBC18\uD658\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4. API \uD0A4\uC758 \uBAA8\uB378 \uAD8C\uD55C\uC744 \uD655\uC778\uD574 \uC8FC\uC138\uC694." : `${targetProviderInfo.name}: \uC120\uD0DD \uAC00\uB2A5\uD55C \uBAA8\uB378\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4. API \uD0A4\uC758 \uBAA8\uB378 \uAD8C\uD55C\uC744 \uD655\uC778\uD574 \uC8FC\uC138\uC694.`
           );
           if (draft.answerProvider === targetProvider) {
@@ -8560,7 +8745,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
         }
       })
     );
-    new import_obsidian11.Setting(parent).setName("\uB2F5\uBCC0 context \uBB38\uC790 \uC218").setDesc("8,000~32,000\uC790").addText(
+    new import_obsidian12.Setting(parent).setName("\uB2F5\uBCC0 context \uBB38\uC790 \uC218").setDesc("8,000~32,000\uC790").addText(
       (text) => text.setValue(String(draft.answerMaxContextChars)).onChange((value) => {
         draft.answerMaxContextChars = Math.max(
           8e3,
@@ -8571,7 +8756,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
         );
       })
     );
-    new import_obsidian11.Setting(parent).setName("\uB2F5\uBCC0 \uCD9C\uB825 \uD1A0\uD070").setDesc("128~8,000 \uD1A0\uD070").addText(
+    new import_obsidian12.Setting(parent).setName("\uB2F5\uBCC0 \uCD9C\uB825 \uD1A0\uD070").setDesc("128~8,000 \uD1A0\uD070").addText(
       (text) => text.setValue(String(draft.answerMaxOutputTokens)).onChange((value) => {
         draft.answerMaxOutputTokens = Math.max(
           128,
@@ -8582,7 +8767,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
         );
       })
     );
-    new import_obsidian11.Setting(parent).setName("\uB2F5\uBCC0 timeout (\uCD08)").setDesc("provider \uC694\uCCAD timeout\uC740 \uCD5C\uB300 120\uCD08\uC785\uB2C8\uB2E4.").addText(
+    new import_obsidian12.Setting(parent).setName("\uB2F5\uBCC0 timeout (\uCD08)").setDesc("provider \uC694\uCCAD timeout\uC740 \uCD5C\uB300 120\uCD08\uC785\uB2C8\uB2E4.").addText(
       (text) => text.setValue(String(draft.answerTimeoutSeconds)).onChange((value) => {
         draft.answerTimeoutSeconds = Math.max(
           5,
@@ -8593,7 +8778,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
         );
       })
     );
-    new import_obsidian11.Setting(parent).setName("\uB525 \uB2F5\uBCC0 \uC870\uC0AC \uD69F\uC218").setDesc(
+    new import_obsidian12.Setting(parent).setName("\uB525 \uB2F5\uBCC0 \uC870\uC0AC \uD69F\uC218").setDesc(
       "1~30\uD68C. \uD55C\uB3C4\uC5D0 \uB3C4\uB2EC\uD558\uBA74 \uACC4\uC18D \uC870\uC0AC\uD560\uC9C0 \uC9C0\uAE08\uAE4C\uC9C0 \uBAA8\uC740 \uC790\uB8CC\uB85C \uB2F5\uBCC0\uD560\uC9C0 \uBB3B\uC2B5\uB2C8\uB2E4."
     ).addText(
       (text) => text.setValue(String(draft.answerDeepMaxTurns)).onChange((value) => {
@@ -8606,7 +8791,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
         );
       })
     );
-    new import_obsidian11.Setting(parent).setName("\uD134\uB2F9 \uB3C4\uAD6C \uD638\uCD9C \uC218").setDesc("1~16\uAC1C. \uD55C \uC870\uC0AC \uD134\uC5D0\uC11C \uC2E4\uD589\uD560 \uCD5C\uB300 \uB3C4\uAD6C \uD638\uCD9C \uC218\uC785\uB2C8\uB2E4.").addText(
+    new import_obsidian12.Setting(parent).setName("\uD134\uB2F9 \uB3C4\uAD6C \uD638\uCD9C \uC218").setDesc("1~16\uAC1C. \uD55C \uC870\uC0AC \uD134\uC5D0\uC11C \uC2E4\uD589\uD560 \uCD5C\uB300 \uB3C4\uAD6C \uD638\uCD9C \uC218\uC785\uB2C8\uB2E4.").addText(
       (text) => text.setValue(String(draft.answerDeepMaxToolCallsPerTurn)).onChange((value) => {
         draft.answerDeepMaxToolCallsPerTurn = Math.max(
           1,
@@ -8621,19 +8806,19 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
       })
     );
     this.heading(parent, "AI Vault \uD788\uC2A4\uD1A0\uB9AC");
-    new import_obsidian11.Setting(parent).setName("\uD788\uC2A4\uD1A0\uB9AC \uD3F4\uB354").setDesc(
+    new import_obsidian12.Setting(parent).setName("\uD788\uC2A4\uD1A0\uB9AC \uD3F4\uB354").setDesc(
       "\uB300\uD654\uAC00 \uB9C8\uD06C\uB2E4\uC6B4 \uB178\uD2B8\uB85C \uC800\uC7A5\uB418\uB294 \uBCFC\uD2B8 \uB0B4 \uACBD\uB85C\uC785\uB2C8\uB2E4. \uB178\uD2B8\uB294 \uC5B8\uC81C\uB4E0 \uC9C1\uC811 \uC77D\uACE0 \uD3B8\uC9D1\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4. \uCC38\uACE0: \uD788\uC2A4\uD1A0\uB9AC \uB178\uD2B8\uB3C4 \uAC80\uC0C9 \uC778\uB371\uC2A4\uC5D0 \uD3EC\uD568\uB420 \uC218 \uC788\uC73C\uBBC0\uB85C \uC81C\uC678\uD558\uB824\uBA74 \uC81C\uC678 \uBAA9\uB85D\uC5D0 \uC774 \uD3F4\uB354\uB97C \uCD94\uAC00\uD558\uC138\uC694."
     ).addText(
       (text) => text.setPlaceholder("AI Vault Search/history").setValue(draft.historyFolder).onChange((value) => {
         draft.historyFolder = value.trim() || "AI Vault Search/history";
       })
     );
-    new import_obsidian11.Setting(parent).setName("\uC790\uB3D9 \uC800\uC7A5").setDesc("\uB2F5\uBCC0\uC774 \uC644\uB8CC\uB420 \uB54C\uB9C8\uB2E4 \uD604\uC7AC \uB300\uD654\uB97C \uD788\uC2A4\uD1A0\uB9AC\uC5D0 \uC790\uB3D9 \uC800\uC7A5\uD569\uB2C8\uB2E4.").addToggle(
+    new import_obsidian12.Setting(parent).setName("\uC790\uB3D9 \uC800\uC7A5").setDesc("\uB2F5\uBCC0\uC774 \uC644\uB8CC\uB420 \uB54C\uB9C8\uB2E4 \uD604\uC7AC \uB300\uD654\uB97C \uD788\uC2A4\uD1A0\uB9AC\uC5D0 \uC790\uB3D9 \uC800\uC7A5\uD569\uB2C8\uB2E4.").addToggle(
       (toggle) => toggle.setValue(draft.historyAutosave).onChange((value) => {
         draft.historyAutosave = value;
       })
     );
-    new import_obsidian11.Setting(parent).setName("\uCD5C\uB300 \uBCF4\uC874 \uAC1C\uC218").setDesc("\uBCF4\uAD00\uD560 \uD788\uC2A4\uD1A0\uB9AC \uB178\uD2B8 \uC218\uC785\uB2C8\uB2E4. 0\uC774\uBA74 \uBB34\uC81C\uD55C\uC73C\uB85C \uBCF4\uAD00\uD569\uB2C8\uB2E4.").addText(
+    new import_obsidian12.Setting(parent).setName("\uCD5C\uB300 \uBCF4\uC874 \uAC1C\uC218").setDesc("\uBCF4\uAD00\uD560 \uD788\uC2A4\uD1A0\uB9AC \uB178\uD2B8 \uC218\uC785\uB2C8\uB2E4. 0\uC774\uBA74 \uBB34\uC81C\uD55C\uC73C\uB85C \uBCF4\uAD00\uD569\uB2C8\uB2E4.").addText(
       (text) => text.setValue(String(draft.historyMaxEntries)).onChange((value) => {
         draft.historyMaxEntries = this.nonnegativeNumber(
           value,
@@ -8653,13 +8838,13 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
       return;
     }
     const agent = this.owner.agentIntegration;
-    new import_obsidian11.Setting(parent).setName("\uC5D0\uC774\uC804\uD2B8 \uD1B5\uD569").setDesc(
+    new import_obsidian12.Setting(parent).setName("\uC5D0\uC774\uC804\uD2B8 \uD1B5\uD569").setDesc(
       "AI \uC5D0\uC774\uC804\uD2B8(Claude Code, Codex, Antigravity, OpenCode \uB4F1)\uAC00 \uC774 \uBCFC\uD2B8\uC5D0\uC11C vault-search\uB97C \uC0AC\uC6A9\uD558\uB3C4\uB85D \uB3D5\uC2B5\uB2C8\uB2E4. \uADDC\uCE59 \uD30C\uC77C\uC744 \uBCC4\uB3C4 \uC2DC\uC2A4\uD15C\uC73C\uB85C \uAD00\uB9AC\uD55C\uB2E4\uBA74 '\uB798\uD37C \uC124\uCE58/\uAC31\uC2E0'\uC73C\uB85C search.ps1\uB9CC \uC124\uCE58\uD558\uACE0, '\uADDC\uCE59 \uBCF5\uC0AC'\uB85C \uADDC\uCE59 \uB0B4\uC6A9\uC744 \uD074\uB9BD\uBCF4\uB4DC\uC5D0 \uBCF5\uC0AC\uD574 \uC9C1\uC811 \uCD94\uAC00\uD558\uC138\uC694. '\uC9C1\uC811 \uC124\uCE58'\uB294 \uBCFC\uD2B8\uC758 AGENTS.md, CLAUDE.md, \uC2A4\uD0AC, \uB798\uD37C\uB97C \uD55C \uBC88\uC5D0 \uC124\uCE58\uD569\uB2C8\uB2E4(\uAE30\uC874 \uAC80\uC0C9 \uC9C0\uC2DC\uAC00 \uC788\uC73C\uBA74 \uC790\uB3D9\uC73C\uB85C \uAC74\uB108\uB700). " + (agent ? this.agentStatusText(agent) : "\uC0C1\uD0DC \uD655\uC778 \uC911\u2026")
     ).addButton(
       (button) => button.setButtonText("\uB798\uD37C \uC124\uCE58/\uAC31\uC2E0").setTooltip("\uADDC\uCE59 \uD30C\uC77C\uC740 \uAC74\uB4DC\uB9AC\uC9C0 \uC54A\uACE0 search.ps1\uB9CC \uC124\uCE58/\uAC31\uC2E0\uD569\uB2C8\uB2E4.").setCta().onClick(async () => {
         try {
           const result = await this.owner.runSearchWrapperInstall();
-          new import_obsidian11.Notice(wrapperInstallNotice(result), 8e3);
+          new import_obsidian12.Notice(wrapperInstallNotice(result), 8e3);
         } catch (error) {
           this.showError(error);
         }
@@ -8680,7 +8865,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
       ).onClick(async () => {
         try {
           const result = await this.owner.runAgentIntegrationInstall();
-          new import_obsidian11.Notice(agentIntegrationNotice(result), 8e3);
+          new import_obsidian12.Notice(agentIntegrationNotice(result), 8e3);
         } catch (error) {
           this.showError(error);
         }
@@ -8698,7 +8883,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
     }
     const status = this.owner.backend?.status || { state: "stopped" };
     this.heading(parent, "Compute");
-    const device = new import_obsidian11.Setting(parent).setName("\uC5F0\uC0B0").setDesc(
+    const device = new import_obsidian12.Setting(parent).setName("\uC5F0\uC0B0").setDesc(
       "\uC774 \uAE30\uAE30\uC5D0\uC11C \uC784\uBCA0\uB529 \uBAA8\uB378\uC774 \uC2E4\uD589\uB418\uB294 \uBC29\uC2DD\uC785\uB2C8\uB2E4. \uC790\uB3D9\uC740 GPU\uC640 \uAC80\uC99D\uB41C CUDA \uB7F0\uD0C0\uC784\uC774 \uC788\uC73C\uBA74 GPU\uB97C, \uC5C6\uC73C\uBA74 CPU\uB97C \uC0AC\uC6A9\uD569\uB2C8\uB2E4. \uBCF4\uD1B5\uC740 \uBC14\uAFC0 \uD544\uC694\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4."
     );
     this.addSegmented(
@@ -8714,7 +8899,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
         this.display();
       }
     );
-    const engine = new import_obsidian11.Setting(parent).setName("\uC784\uBCA0\uB529 \uBC31\uC5D4\uB4DC").setDesc(
+    const engine = new import_obsidian12.Setting(parent).setName("\uC784\uBCA0\uB529 \uBC31\uC5D4\uB4DC").setDesc(
       "ONNX Runtime(\uAE30\uBCF8): \uC9C1\uC811 ONNX \uACBD\uB85C\uB85C \uC2DC\uC791\uC774 \uBE60\uB974\uACE0 \uC720\uD734 \uC2DC VRAM/RAM\uC744 \uD574\uC81C\uD569\uB2C8\uB2E4. GPU\uAC00 \uC788\uC73C\uBA74 TensorRT/CUDA\uB97C, \uC5C6\uC73C\uBA74 CPU\uB97C \uC790\uB3D9 \uC0AC\uC6A9\uD569\uB2C8\uB2E4. PyTorch: \uBC8C\uD06C \uC778\uB371\uC2F1\uC774 \uAC00\uC7A5 \uBE60\uB974\uC9C0\uB9CC \uC2DC\uC791\uC774 \uB290\uB9BD\uB2C8\uB2E4. \uBC31\uC5D4\uB4DC\uB97C \uBC14\uAFB8\uBA74 \uC2DC\uC791 \uC815\uCC45 \uAE30\uBCF8\uAC12\uB3C4 \uD568\uAED8 \uC870\uC815\uB429\uB2C8\uB2E4."
     );
     this.addSegmented(
@@ -8735,7 +8920,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
     );
     const caps = status.capabilities;
     if (draft.engine === "onnx" && caps && caps.derived_model_available === false) {
-      new import_obsidian11.Setting(parent).setName("ONNX \uD30C\uC0DD \uBAA8\uB378 \uC900\uBE44").setDesc(
+      new import_obsidian12.Setting(parent).setName("ONNX \uD30C\uC0DD \uBAA8\uB378 \uC900\uBE44").setDesc(
         caps.model_available === false ? "e5-base \uBAA8\uB378 \uC2A4\uB0C5\uC0F7\uC774 \uB85C\uCEEC\uC5D0 \uC5C6\uC2B5\uB2C8\uB2E4. \uBA3C\uC800 intfloat/multilingual-e5-base\uB97C \uBC1B\uC544 \uC8FC\uC138\uC694." : "\uB85C\uCEEC \uC2A4\uB0C5\uC0F7\uC5D0 \uD30C\uC0DD \uD480\uB9C1 \uADF8\uB798\uD504(onnx/model-pooled-normalized.onnx)\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4. \uC0DD\uC131\uC744 \uC2E4\uD589\uD558\uBA74 ONNX \uC5D4\uC9C4\uC744 \uC0AC\uC6A9\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4."
       ).addButton((button) => {
         button.setButtonText("\uD30C\uC0DD \uBAA8\uB378 \uC0DD\uC131").setCta();
@@ -8768,7 +8953,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
       ]);
     }
     const supported = caps ? [caps.cuda_available && "CUDA", caps.tensorrt_available && "TensorRT"].filter(Boolean).join(", ") || "CPU\uB9CC" : "\uC11C\uBE44\uC2A4 \uC2DC\uC791 \uD6C4 \uD655\uC778";
-    new import_obsidian11.Setting(parent).setName("ONNX \uC2E4\uD589 \uC81C\uACF5\uC790 (provider)").setDesc(
+    new import_obsidian12.Setting(parent).setName("ONNX \uC2E4\uD589 \uC81C\uACF5\uC790 (provider)").setDesc(
       `CUDA \uC2E4\uD589 \uC2DC\uC5D0\uB9CC \uC801\uC6A9\uB429\uB2C8\uB2E4 (device=cuda \uB610\uB294 auto\uAC00 CUDA\uB85C \uD574\uC11D\uB420 \uB54C). \uC774 \uBA38\uC2E0 \uC9C0\uC6D0: ${supported}. auto\uB294 TensorRT\uAC00 \uC124\uCE58\uB418\uC5B4 \uC788\uC73C\uBA74 \uC6B0\uC120\uD558\uACE0, \uC544\uB2C8\uBA74 CUDA\uB85C \uD3F4\uBC31\uD569\uB2C8\uB2E4.`
     ).addDropdown((dropdown) => {
       for (const [value, label] of providerOptions)
@@ -8778,7 +8963,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
       });
     });
     const cudaInstalled = caps?.cuda_available === true;
-    new import_obsidian11.Setting(parent).setName("CUDA \uB7F0\uD0C0\uC784").setDesc(
+    new import_obsidian12.Setting(parent).setName("CUDA \uB7F0\uD0C0\uC784").setDesc(
       cudaInstalled ? "CUDA \uB7F0\uD0C0\uC784\uC774 \uC124\uCE58\uB418\uC5B4 \uC0AC\uC6A9 \uAC00\uB2A5\uD569\uB2C8\uB2E4. \uC7AC\uC124\uCE58\uAC00 \uD544\uC694\uD558\uBA74 \uB7F0\uD0C0\uC784 \uD3F4\uB354\uB97C \uC815\uB9AC\uD55C \uB4A4 \uB2E4\uC2DC \uC124\uCE58\uD558\uC138\uC694." : "NVIDIA GPU\uC6A9 PyTorch\uC640 onnxruntime-gpu\uB97C \uBCC4\uB3C4 \uC124\uCE58\uD569\uB2C8\uB2E4. \uC218 GB \uB2E4\uC6B4\uB85C\uB4DC\uC640 \uBCA1\uD130 \uC7AC\uAD6C\uCD95\uC73C\uB85C \uC218 \uBD84 \uC774\uC0C1 \uAC78\uB9B4 \uC218 \uC788\uC2B5\uB2C8\uB2E4."
     ).addButton((button) => {
       button.setButtonText(
@@ -8792,7 +8977,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
       });
     });
     this.heading(parent, "\uC2DC\uC791\xB7\uBAA8\uB378");
-    new import_obsidian11.Setting(parent).setName("\uC2DC\uC791 \uC815\uCC45").setDesc(
+    new import_obsidian12.Setting(parent).setName("\uC2DC\uC791 \uC815\uCC45").setDesc(
       "\uAE30\uBCF8\uAC12\uC740 \uC5D4\uC9C4\uC5D0 \uB530\uB77C \uC790\uB3D9 \uC870\uC815\uB429\uB2C8\uB2E4: ONNX\uB294 \uCCAB \uAC80\uC0C9 \uC2DC \uB85C\uB4DC, PyTorch\uB294 \uBCFC\uD2B8 \uC5F4 \uB54C \uB85C\uB4DC. \uC5EC\uAE30\uC11C \uC9C1\uC811 \uC120\uD0DD\uD558\uBA74 \uADF8 \uAC12\uC774 \uC720\uC9C0\uB429\uB2C8\uB2E4."
     ).addDropdown(
       (dropdown) => dropdown.addOption("vault-open", "\uBCFC\uD2B8\uB97C \uC5F4 \uB54C \uBAA8\uB378 \uB85C\uB4DC").addOption("first-search", "\uCCAB \uAC80\uC0C9 \uB54C \uBAA8\uB378 \uB85C\uB4DC").addOption("manual", "\uC218\uB3D9 \uC2DC\uC791").setValue(draft.loadPolicy).onChange((value) => {
@@ -8800,7 +8985,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
         this.display();
       })
     );
-    new import_obsidian11.Setting(parent).setName("\uC720\uD734 \uBAA8\uB378 \uC5B8\uB85C\uB4DC (\uCD08)").setDesc(
+    new import_obsidian12.Setting(parent).setName("\uC720\uD734 \uBAA8\uB378 \uC5B8\uB85C\uB4DC (\uCD08)").setDesc(
       "\uAE30\uBCF8\uAC12 300\uCD08. 0\uC774\uBA74 \uBE44\uD65C\uC131(\uB85C\uB4DC \uD6C4 \uC0C1\uC8FC). \uAC80\uC0C9\uC774 \uC5C6\uC73C\uBA74 \uC774 \uC2DC\uAC04 \uD6C4 \uBAA8\uB378\uC744 \uC5B8\uB85C\uB4DC\uD569\uB2C8\uB2E4. ONNX \uC5D4\uC9C4\uC740 ORT \uC138\uC158\uC744 \uD574\uC81C\uD574 VRAM/RAM\uC744 \uBC18\uD658\uD558\uACE0, \uB2E4\uC74C \uAC80\uC0C9 \uC2DC \uB2E4\uC2DC \uB85C\uB4DC\uD569\uB2C8\uB2E4. PyTorch \uC5D4\uC9C4\uC740 \uCC38\uC870\uB97C \uD574\uC81C\uD558\uB418 CUDA \uCE90\uC2DC\uB85C VRAM \uC77C\uBD80\uAC00 \uB0A8\uC744 \uC218 \uC788\uC2B5\uB2C8\uB2E4."
     ).addText(
       (text) => text.setValue(String(draft.modelIdleTimeoutSeconds)).onChange((value) => {
@@ -8811,14 +8996,14 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
       })
     );
     const autoPython = isAutoPython(draft.pythonExecutable);
-    new import_obsidian11.Setting(parent).setName("Python \uC2E4\uD589 \uD30C\uC77C").setDesc(
+    new import_obsidian12.Setting(parent).setName("Python \uC2E4\uD589 \uD30C\uC77C").setDesc(
       "\uBE44\uC6CC\uB450\uBA74(\uB610\uB294 python) \uAD00\uB9AC\uD615 \uB7F0\uD0C0\uC784(venv)\uC744 \uC790\uB3D9\uC73C\uB85C \uCC3E\uC544 \uC124\uC815\uD569\uB2C8\uB2E4. \uC9C1\uC811 \uC785\uB825\uD558\uBA74 \uADF8 Python\uC744 \uC0AC\uC6A9\uD569\uB2C8\uB2E4. " + (autoPython ? "\uD604\uC7AC: \uC790\uB3D9 \uC120\uD0DD" : `\uD604\uC7AC: ${draft.pythonExecutable}`)
     ).addText(
       (text) => text.setValue(autoPython ? "" : draft.pythonExecutable).setPlaceholder("\uC790\uB3D9 (\uAD00\uB9AC\uD615 venv \uC6B0\uC120)").onChange((value) => {
         draft.pythonExecutable = value.trim() || "python";
       })
     );
-    new import_obsidian11.Setting(parent).setName("\uC784\uBCA0\uB529 \uBAA8\uB378").addDropdown((dropdown) => {
+    new import_obsidian12.Setting(parent).setName("\uC784\uBCA0\uB529 \uBAA8\uB378").addDropdown((dropdown) => {
       for (const [id, profile] of Object.entries(MODEL_PROFILES))
         dropdown.addOption(id, profile.name);
       dropdown.setValue(draft.modelProfile).onChange((id) => {
@@ -8832,44 +9017,44 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
         this.display();
       });
     });
-    new import_obsidian11.Setting(parent).setName("\uBAA8\uB378 ID").setDesc(
+    new import_obsidian12.Setting(parent).setName("\uBAA8\uB378 ID").setDesc(
       MODEL_PROFILES[draft.modelProfile]?.note || "Sentence Transformers \uBAA8\uB378 ID"
     ).addText(
       (text) => text.setValue(draft.modelId).onChange((value) => {
         draft.modelId = value.trim();
       })
     );
-    new import_obsidian11.Setting(parent).setName("\uC784\uBCA0\uB529 \uC815\uADDC\uD654").addToggle(
+    new import_obsidian12.Setting(parent).setName("\uC784\uBCA0\uB529 \uC815\uADDC\uD654").addToggle(
       (toggle) => toggle.setValue(draft.normalizeEmbeddings).onChange((value) => {
         draft.normalizeEmbeddings = value;
       })
     );
-    new import_obsidian11.Setting(parent).setName("Query prefix").addText(
+    new import_obsidian12.Setting(parent).setName("Query prefix").addText(
       (text) => text.setValue(draft.queryPrefix).onChange((value) => {
         draft.queryPrefix = value;
       })
     );
-    new import_obsidian11.Setting(parent).setName("Document prefix").addText(
+    new import_obsidian12.Setting(parent).setName("Document prefix").addText(
       (text) => text.setValue(draft.documentPrefix).onChange((value) => {
         draft.documentPrefix = value;
       })
     );
     this.heading(parent, "\uC778\uB371\uC2A4 \uBC94\uC704");
-    new import_obsidian11.Setting(parent).setName("Include globs").setDesc("\uBCFC\uD2B8 \uC0C1\uB300 \uACBD\uB85C, \uD55C \uC904\uC5D0 \uD558\uB098").setClass("vault-search-textarea").addTextArea((area) => {
+    new import_obsidian12.Setting(parent).setName("Include globs").setDesc("\uBCFC\uD2B8 \uC0C1\uB300 \uACBD\uB85C, \uD55C \uC904\uC5D0 \uD558\uB098").setClass("vault-search-textarea").addTextArea((area) => {
       area.setValue(draft.includeGlobs.join("\n"));
       area.inputEl.rows = 7;
       area.onChange((value) => {
         draft.includeGlobs = this.lines(value);
       });
     });
-    new import_obsidian11.Setting(parent).setName("Exclude globs").setDesc("\uBCFC\uD2B8 \uC0C1\uB300 \uACBD\uB85C, \uD55C \uC904\uC5D0 \uD558\uB098").setClass("vault-search-textarea").addTextArea((area) => {
+    new import_obsidian12.Setting(parent).setName("Exclude globs").setDesc("\uBCFC\uD2B8 \uC0C1\uB300 \uACBD\uB85C, \uD55C \uC904\uC5D0 \uD558\uB098").setClass("vault-search-textarea").addTextArea((area) => {
       area.setValue(draft.excludeGlobs.join("\n"));
       area.inputEl.rows = 7;
       area.onChange((value) => {
         draft.excludeGlobs = this.lines(value);
       });
     });
-    new import_obsidian11.Setting(parent).setName("\uC704\uD0A4 \uD3F4\uB354").setDesc(
+    new import_obsidian12.Setting(parent).setName("\uC704\uD0A4 \uD3F4\uB354").setDesc(
       "\uD0C0\uC784\uB77C\uC778/\uAD00\uACC4 \uAC80\uC0C9\uC5D0\uC11C sources \uCC38\uC870\uB97C \uB530\uB77C\uAC00\uB294 \uC704\uD0A4 \uD3F4\uB354 \uBAA9\uB85D\uC785\uB2C8\uB2E4 (\uBCFC\uD2B8 \uC0C1\uB300 \uACBD\uB85C, \uD55C \uC904\uC5D0 \uD558\uB098). \uAE30\uBCF8\uAC12(5_Wiki/\u2026)\uC740 K_Notes \uBC30\uCE58\uC785\uB2C8\uB2E4. \uC704\uD0A4\uAC00 \uB2E4\uB978 \uD3F4\uB354\uC5D0 \uC788\uC73C\uBA74 \uC5EC\uAE30\uC11C \uC9C0\uC815\uD558\uACE0, \uC704\uD0A4\uAC00 \uC5C6\uC73C\uBA74 \uBE44\uC6CC \uB450\uBA74 \uD655\uC7A5\uC774 \uB3D9\uC791\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4."
     ).setClass("vault-search-textarea").addTextArea((area) => {
       area.setValue(draft.wikiFolders.join("\n"));
@@ -8901,7 +9086,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
         }
       ]
     );
-    new import_obsidian11.Setting(parent).setName("\uCCAD\uD0B9 \uC804\uB7B5").setDesc(
+    new import_obsidian12.Setting(parent).setName("\uCCAD\uD0B9 \uC804\uB7B5").setDesc(
       "Markdown \uAD6C\uC870 \uC778\uC2DD \uC804\uB7B5\uC744 \uD3EC\uD568\uD574 \uBCC0\uACBD \uC2DC \uC804\uCCB4 \uC778\uB371\uC2A4 \uC7AC\uAD6C\uCD95\uC774 \uD544\uC694\uD569\uB2C8\uB2E4."
     ).addDropdown(
       (dropdown) => dropdown.addOption("paragraph-v1", "\uBB38\uB2E8 \uAE30\uBC18 (\uAE30\uBCF8\uAC12)").addOption("markdown-v2", "Markdown \uAD6C\uC870 \uC778\uC2DD").setValue(draft.chunkingStrategy).onChange((value) => {
@@ -8974,24 +9159,24 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
       cls: "vault-search-setting-hint",
       text: "\u2022 maxChunksPerFile: \uD55C \uD30C\uC77C\uC774 \uCD5C\uC885 \uACB0\uACFC\uC5D0\uC11C \uCC28\uC9C0\uD560 \uC218 \uC788\uB294 \uCCAD\uD06C \uC218. 1\uC774\uBA74 \uAC01 \uD30C\uC77C\uC740 \uACB0\uACFC 1\uAC1C\uB85C \uC81C\uD55C\uB418\uC5B4 \uB2E4\uB978 \uD30C\uC77C\uB3C4 \uBCFC \uC218 \uC788\uC2B5\uB2C8\uB2E4. \uD55C \uD30C\uC77C\uC758 \uC5EC\uB7EC \uAD6C\uC808\uC744 \uBCF4\uB824\uBA74 \uB298\uB824 \uBCF4\uC138\uC694.\n\u2022 titleRrfWeight: \uD30C\uC77C\uBA85\xB7\uACBD\uB85C\xB7\uD5E4\uB529 \uB9E4\uCE58\uAC00 \uACB0\uACFC \uC21C\uC704\uC5D0 \uBBF8\uCE58\uB294 \uAC00\uC911\uCE58. \uD30C\uC77C \uC81C\uBAA9\uC744 \uC911\uC694\uD558\uAC8C \uC5EC\uAE30\uB824\uBA74 \uC62C\uB9AC\uC138\uC694."
     });
-    new import_obsidian11.Setting(parent).setName("\uC811\uB450\uC0AC \uAC80\uC0C9 \uD3F4\uBC31").setDesc(
+    new import_obsidian12.Setting(parent).setName("\uC811\uB450\uC0AC \uAC80\uC0C9 \uD3F4\uBC31").setDesc(
       "\uC815\uD655 BM25 \uACB0\uACFC\uAC00 \uC5C6\uC744 \uB54C \uD1A0\uD070 \uC811\uB450\uC0AC \uAC80\uC0C9\uC73C\uB85C \uD55C \uBC88 \uB354 \uCC3E\uC2B5\uB2C8\uB2E4."
     ).addToggle(
       (toggle) => toggle.setValue(draft.prefixFallback).onChange((value) => {
         draft.prefixFallback = value;
       })
     );
-    new import_obsidian11.Setting(parent).setName("\uB3D9\uAE30\uD654 debounce (ms)").addText(
+    new import_obsidian12.Setting(parent).setName("\uB3D9\uAE30\uD654 debounce (ms)").addText(
       (text) => text.setValue(String(draft.syncDebounceMs)).onChange((value) => {
         draft.syncDebounceMs = this.positiveNumber(value, draft.syncDebounceMs);
       })
     );
-    new import_obsidian11.Setting(parent).setName("\uC790\uB3D9 \uC99D\uBD84 \uB3D9\uAE30\uD654").addToggle(
+    new import_obsidian12.Setting(parent).setName("\uC790\uB3D9 \uC99D\uBD84 \uB3D9\uAE30\uD654").addToggle(
       (toggle) => toggle.setValue(draft.autoSync).onChange((value) => {
         draft.autoSync = value;
       })
     );
-    new import_obsidian11.Setting(parent).setName("\uC2DC\uC791 \uC2DC \uC804\uCCB4 \uB300\uC870").addToggle(
+    new import_obsidian12.Setting(parent).setName("\uC2DC\uC791 \uC2DC \uC804\uCCB4 \uB300\uC870").addToggle(
       (toggle) => toggle.setValue(draft.startupReconcile).onChange((value) => {
         draft.startupReconcile = value;
       })
@@ -9000,7 +9185,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
   renderMobileSearchSettings(parent) {
     const draft = this.owner.draftSettings;
     this.heading(parent, "\uBAA8\uBC14\uC77C \uAC80\uC0C9 \uD29C\uB2DD");
-    new import_obsidian11.Setting(parent).setName("\uC704\uD0A4 \uD3F4\uB354").setDesc(
+    new import_obsidian12.Setting(parent).setName("\uC704\uD0A4 \uD3F4\uB354").setDesc(
       "\uD0C0\uC784\uB77C\uC778/\uAD00\uACC4 \uAC80\uC0C9\uC5D0\uC11C sources \uCC38\uC870\uB97C \uB530\uB77C\uAC00\uB294 \uC704\uD0A4 \uD3F4\uB354 \uBAA9\uB85D\uC785\uB2C8\uB2E4 (\uBCFC\uD2B8 \uC0C1\uB300 \uACBD\uB85C, \uD55C \uC904\uC5D0 \uD558\uB098)."
     ).setClass("vault-search-textarea").addTextArea((area) => {
       area.setValue(draft.wikiFolders.join("\n"));
@@ -9066,7 +9251,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
         }
       ]
     );
-    new import_obsidian11.Setting(parent).setName("\uC811\uB450\uC0AC \uAC80\uC0C9 \uD3F4\uBC31").setDesc("\uC815\uD655 BM25 \uACB0\uACFC\uAC00 \uC5C6\uC744 \uB54C \uD1A0\uD070 \uC811\uB450\uC0AC \uAC80\uC0C9\uC73C\uB85C \uD55C \uBC88 \uB354 \uCC3E\uC2B5\uB2C8\uB2E4.").addToggle(
+    new import_obsidian12.Setting(parent).setName("\uC811\uB450\uC0AC \uAC80\uC0C9 \uD3F4\uBC31").setDesc("\uC815\uD655 BM25 \uACB0\uACFC\uAC00 \uC5C6\uC744 \uB54C \uD1A0\uD070 \uC811\uB450\uC0AC \uAC80\uC0C9\uC73C\uB85C \uD55C \uBC88 \uB354 \uCC3E\uC2B5\uB2C8\uB2E4.").addToggle(
       (toggle) => toggle.setValue(draft.prefixFallback).onChange((value) => {
         draft.prefixFallback = value;
       })
@@ -9165,7 +9350,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
     }
   }
   heading(parent, name) {
-    new import_obsidian11.Setting(parent).setName(name).setHeading();
+    new import_obsidian12.Setting(parent).setName(name).setHeading();
   }
   addSegmented(setting, opts, selected, onPick) {
     const seg = setting.controlEl.createDiv({ cls: "vault-search-seg" });
@@ -9184,7 +9369,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
    *  instead of squeezing several fields into the right control column (which
    *  runs out of space for 4+ fields). */
   numericFields(parent, name, desc, fields) {
-    const setting = new import_obsidian11.Setting(parent).setName(name).setDesc(desc).setClass("vault-search-fields-below");
+    const setting = new import_obsidian12.Setting(parent).setName(name).setDesc(desc).setClass("vault-search-fields-below");
     const control = setting.controlEl;
     control.addClass("vault-search-num-fields");
     for (const field of fields) {
@@ -9232,7 +9417,7 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
   }
   showError(error) {
-    new import_obsidian11.Notice(
+    new import_obsidian12.Notice(
       `Vault Search \uC624\uB958: ${error instanceof Error ? error.message : String(error)}`,
       8e3
     );
@@ -9323,7 +9508,7 @@ var VaultEventQueue = class {
 };
 
 // src/search-modal.ts
-var import_obsidian14 = require("obsidian");
+var import_obsidian15 = require("obsidian");
 
 // src/search-session.ts
 function selectedTextQuery(editor) {
@@ -9435,10 +9620,10 @@ var SearchApi = class {
 };
 
 // src/note-actions.ts
-var import_obsidian13 = require("obsidian");
+var import_obsidian14 = require("obsidian");
 
 // src/history.ts
-var import_obsidian12 = require("obsidian");
+var import_obsidian13 = require("obsidian");
 
 // src/answer-renderer.ts
 var HEADING_TAGS = ["h3", "h4", "h5", "h6", "h6", "h6"];
@@ -9867,7 +10052,7 @@ function normalizeHistoryFolder(folder) {
   if (cleaned === "" || cleaned === "." || cleaned.split("/").includes("..")) {
     return DEFAULT_HISTORY_FOLDER;
   }
-  return (0, import_obsidian12.normalizePath)(cleaned || DEFAULT_HISTORY_FOLDER);
+  return (0, import_obsidian13.normalizePath)(cleaned || DEFAULT_HISTORY_FOLDER);
 }
 function historyFileName(query, created) {
   const date = new Date(created);
@@ -10119,7 +10304,7 @@ async function listHistory(vault, folder) {
 }
 async function saveHistory(vault, folder, session, maxEntries = 0) {
   const dir = normalizeHistoryFolder(folder);
-  const filePath = (0, import_obsidian12.normalizePath)(
+  const filePath = (0, import_obsidian13.normalizePath)(
     `${dir}/${historyFileName(session.title, session.created)}`
   );
   const content = buildHistoryNote(session);
@@ -10243,13 +10428,13 @@ ${content}`;
 function getUniqueFilePath(app, folderPath, baseTitle) {
   const cleanFolder = folderPath.trim().replace(/^[/\\]+|[/\\]+$/g, "");
   let fileName = `${baseTitle}.md`;
-  let fullPath = (0, import_obsidian13.normalizePath)(
+  let fullPath = (0, import_obsidian14.normalizePath)(
     cleanFolder ? `${cleanFolder}/${fileName}` : fileName
   );
   let counter = 1;
   while (app.vault.getAbstractFileByPath(fullPath) && counter <= 1e3) {
     fileName = `${baseTitle} ${counter}.md`;
-    fullPath = (0, import_obsidian13.normalizePath)(
+    fullPath = (0, import_obsidian14.normalizePath)(
       cleanFolder ? `${cleanFolder}/${fileName}` : fileName
     );
     counter++;
@@ -10264,7 +10449,7 @@ function resolveTargetFolder(app, explicitFolder) {
     const activeFile = app.workspace?.getActiveFile?.();
     const parent = app.fileManager?.getNewFileParent?.(activeFile?.path || "");
     if (parent && parent.path && parent.path !== "/" && parent.path !== ".") {
-      return (0, import_obsidian13.normalizePath)(parent.path);
+      return (0, import_obsidian14.normalizePath)(parent.path);
     }
   } catch {
   }
@@ -10287,7 +10472,7 @@ async function createNoteFromMarkdown(app, options) {
     }
     const fullPath = getUniqueFilePath(app, cleanFolder, cleanTitle);
     const file = await app.vault.create(fullPath, contentWithFrontmatter);
-    new import_obsidian13.Notice(`\uC0C8 \uB178\uD2B8\uB97C \uC0DD\uC131\uD588\uC2B5\uB2C8\uB2E4: ${file.basename}`);
+    new import_obsidian14.Notice(`\uC0C8 \uB178\uD2B8\uB97C \uC0DD\uC131\uD588\uC2B5\uB2C8\uB2E4: ${file.basename}`);
     if (openInNewTab) {
       const leaf = app.workspace.getLeaf("tab");
       await leaf.openFile(file, { active: true });
@@ -10295,14 +10480,14 @@ async function createNoteFromMarkdown(app, options) {
     return file;
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
-    new import_obsidian13.Notice(`\uC0C8 \uB178\uD2B8 \uC0DD\uC131 \uC2E4\uD328: ${msg}`, 8e3);
+    new import_obsidian14.Notice(`\uC0C8 \uB178\uD2B8 \uC0DD\uC131 \uC2E4\uD328: ${msg}`, 8e3);
     return null;
   }
 }
 function insertMarkdownToActiveNote(app, content) {
-  const activeView = app.workspace.getActiveViewOfType(import_obsidian13.MarkdownView);
+  const activeView = app.workspace.getActiveViewOfType(import_obsidian14.MarkdownView);
   if (!activeView || !activeView.editor) {
-    new import_obsidian13.Notice("\uD604\uC7AC \uC5F4\uB824 \uC788\uB294 \uB9C8\uD06C\uB2E4\uC6B4 \uB178\uD2B8\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
+    new import_obsidian14.Notice("\uD604\uC7AC \uC5F4\uB824 \uC788\uB294 \uB9C8\uD06C\uB2E4\uC6B4 \uB178\uD2B8\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
     return false;
   }
   const editor = activeView.editor;
@@ -10322,11 +10507,11 @@ ${content}
 `, pos);
     }
   }
-  new import_obsidian13.Notice("\uD604\uC7AC \uB178\uD2B8\uC5D0 \uB0B4\uC6A9\uC744 \uCD94\uAC00\uD588\uC2B5\uB2C8\uB2E4.");
+  new import_obsidian14.Notice("\uD604\uC7AC \uB178\uD2B8\uC5D0 \uB0B4\uC6A9\uC744 \uCD94\uAC00\uD588\uC2B5\uB2C8\uB2E4.");
   return true;
 }
 async function copyMarkdownToClipboard(text, onNotify) {
-  const notify = onNotify ?? ((ok) => new import_obsidian13.Notice(ok ? "\uBCF5\uC0AC\uD588\uC2B5\uB2C8\uB2E4." : "\uBCF5\uC0AC\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4."));
+  const notify = onNotify ?? ((ok) => new import_obsidian14.Notice(ok ? "\uBCF5\uC0AC\uD588\uC2B5\uB2C8\uB2E4." : "\uBCF5\uC0AC\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4."));
   const hasNavigator = typeof navigator !== "undefined" && Boolean(navigator.clipboard);
   const isSecure = typeof window === "undefined" || window.isSecureContext;
   if (hasNavigator && isSecure) {
@@ -10364,7 +10549,7 @@ function fallbackCopyText(text, notify) {
 }
 
 // src/search-modal.ts
-var VaultSearchModal = class extends import_obsidian14.Modal {
+var VaultSearchModal = class extends import_obsidian15.Modal {
   constructor(owner, initialQuery = "") {
     super(owner.app);
     this.owner = owner;
@@ -10502,7 +10687,7 @@ var VaultSearchModal = class extends import_obsidian14.Modal {
       this.statusEl.setText("\uAC80\uC0C9 \uC11C\uBE44\uC2A4\uAC00 \uC911\uC9C0\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.");
     } else if (status.state === "ready_no_index" && this.owner.isMobileMode) {
       this.statusEl.setText(
-        "\uBAA8\uBC14\uC77C \uC778\uB371\uC2A4\uAC00 \uC544\uC9C1 \uB3D9\uAE30\uD654\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4. \uB370\uC2A4\uD06C\uD1B1\uC5D0\uC11C \uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 \uB0B4\uBCF4\uB0B4\uAE30\uB97C \uCF1C\uACE0 \uB3D9\uAE30\uD654\uD574 \uC8FC\uC138\uC694."
+        status.device === "seek-bridge" ? "Seek \uC778\uB371\uC2A4\uAC00 \uC544\uC9C1 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4. Seek\uC5D0\uC11C \uC778\uB371\uC2A4\uB97C \uAD6C\uCD95\uD558\uAC70\uB098 \uB3D9\uAE30\uD654\uD574 \uC8FC\uC138\uC694." : "\uBAA8\uBC14\uC77C \uC778\uB371\uC2A4\uAC00 \uC544\uC9C1 \uB3D9\uAE30\uD654\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4. \uB370\uC2A4\uD06C\uD1B1\uC5D0\uC11C \uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 \uB0B4\uBCF4\uB0B4\uAE30\uB97C \uCF1C\uACE0 \uB3D9\uAE30\uD654\uD574 \uC8FC\uC138\uC694."
       );
       this.statusEl.addClass("vault-search-error");
     } else if (status.state === "ready" && this.owner.isMobileMode && status.device === "lexical-only") {
@@ -10516,8 +10701,8 @@ var VaultSearchModal = class extends import_obsidian14.Modal {
 };
 
 // src/runtime-install-modal.ts
-var import_obsidian15 = require("obsidian");
-var RuntimeInstallModal = class extends import_obsidian15.Modal {
+var import_obsidian16 = require("obsidian");
+var RuntimeInstallModal = class extends import_obsidian16.Modal {
   constructor(app, explicitCuda, resolveChoice) {
     super(app);
     this.explicitCuda = explicitCuda;
@@ -10529,7 +10714,7 @@ var RuntimeInstallModal = class extends import_obsidian15.Modal {
     this.contentEl.createEl("p", { text: "NVIDIA GPU\uAC00 \uAC10\uC9C0\uB410\uC9C0\uB9CC CUDA\uC6A9 PyTorch \uB7F0\uD0C0\uC784\uC774 \uC124\uCE58\uB418\uC5B4 \uC788\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4." });
     this.contentEl.createEl("p", { text: "\uCD5C\uCD08 \uC124\uCE58\uB294 \uC218 GB\uB97C \uB2E4\uC6B4\uB85C\uB4DC\uD558\uBBC0\uB85C \uB124\uD2B8\uC6CC\uD06C\uC640 PC \uC131\uB2A5\uC5D0 \uB530\uB77C \uC218 \uBD84 \uC774\uC0C1 \uAC78\uB9B4 \uC218 \uC788\uC2B5\uB2C8\uB2E4. \uC124\uCE58 \uD6C4 \uBCA1\uD130 \uC778\uB371\uC2A4\uB97C \uB2E4\uC2DC \uAD6C\uCD95\uD569\uB2C8\uB2E4." });
     if (this.explicitCuda) this.contentEl.createEl("p", { text: "CUDA\uB97C \uBA85\uC2DC\uC801\uC73C\uB85C \uC120\uD0DD\uD588\uC73C\uBBC0\uB85C \uC124\uCE58\uD558\uC9C0 \uC54A\uC73C\uBA74 \uC124\uC815\uC744 \uC801\uC6A9\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4." });
-    new import_obsidian15.Setting(this.contentEl).addButton((button) => button.setButtonText("\uB098\uC911\uC5D0").onClick(() => this.finish(false))).addButton((button) => button.setButtonText("\uC124\uCE58").setCta().onClick(() => this.finish(true)));
+    new import_obsidian16.Setting(this.contentEl).addButton((button) => button.setButtonText("\uB098\uC911\uC5D0").onClick(() => this.finish(false))).addButton((button) => button.setButtonText("\uC124\uCE58").setCta().onClick(() => this.finish(true)));
   }
   onClose() {
     this.contentEl.empty();
@@ -10574,7 +10759,7 @@ function selectRuntime(device, current, cpu, cuda, hasNvidiaGpu) {
 }
 
 // src/search-item-view.ts
-var import_obsidian17 = require("obsidian");
+var import_obsidian18 = require("obsidian");
 
 // src/answer-session.ts
 var AnswerSession = class {
@@ -11554,14 +11739,14 @@ function renderToolActivity(container, entries) {
 }
 
 // src/icons.ts
-var import_obsidian16 = require("obsidian");
+var import_obsidian17 = require("obsidian");
 var ICON_LIGHTNING = "vault-search-lightning";
 var ICON_HISTORY = "vault-search-history";
 var LIGHTNING_BOLT = '<polygon points="54.2 8.3 12.5 58.3 50 58.3 45.8 91.7 87.5 41.7 50 41.7 54.2 8.3" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>';
 var HISTORY_CLOCK = '<path d="M12.5 50a37.5 37.5 0 1 0 37.5-37.5 40.6 40.6 0 0 0-28.1 11.4L12.5 33.3" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 12.5v20.8h20.8" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/><path d="M50 29.2v20.8l16.7 8.3" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>';
 function registerLightningIcon() {
-  (0, import_obsidian16.addIcon)(ICON_LIGHTNING, LIGHTNING_BOLT);
-  (0, import_obsidian16.addIcon)(ICON_HISTORY, HISTORY_CLOCK);
+  (0, import_obsidian17.addIcon)(ICON_LIGHTNING, LIGHTNING_BOLT);
+  (0, import_obsidian17.addIcon)(ICON_HISTORY, HISTORY_CLOCK);
 }
 
 // src/search-item-view.ts
@@ -11622,7 +11807,7 @@ var SAMPLE_CITATIONS = [
     score: 0.03
   }
 ];
-var VaultSearchItemView = class extends import_obsidian17.ItemView {
+var VaultSearchItemView = class extends import_obsidian18.ItemView {
   constructor(viewLeaf, owner) {
     super(viewLeaf);
     this.owner = owner;
@@ -11683,7 +11868,7 @@ var VaultSearchItemView = class extends import_obsidian17.ItemView {
       cls: "vault-ai-search-history-button",
       attr: { type: "button", "aria-label": "AI Vault Search \uD788\uC2A4\uD1A0\uB9AC" }
     });
-    (0, import_obsidian17.setIcon)(this.historyButton, ICON_HISTORY);
+    (0, import_obsidian18.setIcon)(this.historyButton, ICON_HISTORY);
     this.historyButton.addEventListener("click", () => {
       void this.toggleHistoryPopover();
     });
@@ -11730,7 +11915,7 @@ var VaultSearchItemView = class extends import_obsidian17.ItemView {
         try {
           await this.owner.setAnswerReasoningEffort(value);
         } catch (error) {
-          new import_obsidian17.Notice(
+          new import_obsidian18.Notice(
             `\uCD94\uB860 \uAC15\uB3C4 \uC124\uC815 \uC2E4\uD328: ${error instanceof Error ? error.message : String(error)}`,
             8e3
           );
@@ -11764,7 +11949,7 @@ var VaultSearchItemView = class extends import_obsidian17.ItemView {
       const query = this.inputEl.value;
       if (query.trim().length < 2) return;
       if (!this.owner.settings.answerModel) {
-        new import_obsidian17.Notice("\uB2F5\uBCC0 \uBAA8\uB378\uC744 \uBA3C\uC800 \uC120\uD0DD\uD574 \uC8FC\uC138\uC694. (\uC124\uC815\uC5D0\uC11C \u2605\uB85C \uC9C0\uC815)");
+        new import_obsidian18.Notice("\uB2F5\uBCC0 \uBAA8\uB378\uC744 \uBA3C\uC800 \uC120\uD0DD\uD574 \uC8FC\uC138\uC694. (\uC124\uC815\uC5D0\uC11C \u2605\uB85C \uC9C0\uC815)");
         return;
       }
       this.submitQuestion(query);
@@ -11813,7 +11998,7 @@ var VaultSearchItemView = class extends import_obsidian17.ItemView {
         try {
           await this.owner.setAnswerModel(provider, model);
         } catch (error) {
-          new import_obsidian17.Notice(
+          new import_obsidian18.Notice(
             `\uBAA8\uB378 \uBCC0\uACBD \uC2E4\uD328: ${error instanceof Error ? error.message : String(error)}`,
             8e3
           );
@@ -12172,7 +12357,7 @@ var VaultSearchItemView = class extends import_obsidian17.ItemView {
     }
     if (this.owner.settings.historyAutosave) {
       void this.saveCurrentSession().catch((error) => {
-        new import_obsidian17.Notice(`\uD788\uC2A4\uD1A0\uB9AC \uC800\uC7A5 \uC2E4\uD328: ${String(error)}`, 8e3);
+        new import_obsidian18.Notice(`\uD788\uC2A4\uD1A0\uB9AC \uC800\uC7A5 \uC2E4\uD328: ${String(error)}`, 8e3);
       });
     }
     this.scrollToBottom();
@@ -12210,9 +12395,9 @@ var VaultSearchItemView = class extends import_obsidian17.ItemView {
         try {
           const saved = await this.saveCurrentSession(true);
           this.hideHistoryPopover();
-          if (saved) new import_obsidian17.Notice("\uD788\uC2A4\uD1A0\uB9AC\uC5D0 \uC800\uC7A5\uD588\uC2B5\uB2C8\uB2E4.");
+          if (saved) new import_obsidian18.Notice("\uD788\uC2A4\uD1A0\uB9AC\uC5D0 \uC800\uC7A5\uD588\uC2B5\uB2C8\uB2E4.");
         } catch (error) {
-          new import_obsidian17.Notice(`\uD788\uC2A4\uD1A0\uB9AC \uC800\uC7A5 \uC2E4\uD328: ${String(error)}`, 8e3);
+          new import_obsidian18.Notice(`\uD788\uC2A4\uD1A0\uB9AC \uC800\uC7A5 \uC2E4\uD328: ${String(error)}`, 8e3);
         }
       })();
     });
@@ -12263,7 +12448,7 @@ var VaultSearchItemView = class extends import_obsidian17.ItemView {
   async loadSessionFromHistory(meta) {
     const session = await loadHistory(this.app.vault, meta.file);
     if (!session) {
-      new import_obsidian17.Notice("\uD788\uC2A4\uD1A0\uB9AC\uB97C \uC77D\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      new import_obsidian18.Notice("\uD788\uC2A4\uD1A0\uB9AC\uB97C \uC77D\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
       return;
     }
     this.restoreSession(session);
@@ -12318,7 +12503,7 @@ var VaultSearchItemView = class extends import_obsidian17.ItemView {
   async saveCurrentSession(manual = false) {
     const messages = this.transcript.at(-1)?.role === "user" ? this.transcript.slice(0, -1) : this.transcript;
     if (messages.length === 0) {
-      if (manual) new import_obsidian17.Notice("\uC800\uC7A5\uD560 \uB300\uD654\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      if (manual) new import_obsidian18.Notice("\uC800\uC7A5\uD560 \uB300\uD654\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.");
       return false;
     }
     if (!this.sessionCreated) {
@@ -12394,7 +12579,7 @@ var VaultSearchItemView = class extends import_obsidian17.ItemView {
       this.statusEl.setText("\uAC80\uC0C9 \uBAA8\uB378\uC744 \uB85C\uB4DC\uD558\uACE0 \uC788\uC2B5\uB2C8\uB2E4\u2026");
     } else if (status.state === "ready_no_index" && this.owner.isMobileMode) {
       this.statusEl.setText(
-        "\uBAA8\uBC14\uC77C \uC778\uB371\uC2A4\uAC00 \uC544\uC9C1 \uB3D9\uAE30\uD654\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4. \uB370\uC2A4\uD06C\uD1B1\uC5D0\uC11C \uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 \uB0B4\uBCF4\uB0B4\uAE30\uB97C \uCF1C\uACE0 \uB3D9\uAE30\uD654\uD574 \uC8FC\uC138\uC694."
+        status.device === "seek-bridge" ? "Seek \uC778\uB371\uC2A4\uAC00 \uC544\uC9C1 \uBE44\uC5B4 \uC788\uC2B5\uB2C8\uB2E4. Seek\uC5D0\uC11C \uC778\uB371\uC2A4\uB97C \uAD6C\uCD95\uD558\uAC70\uB098 \uB3D9\uAE30\uD654\uD574 \uC8FC\uC138\uC694." : "\uBAA8\uBC14\uC77C \uC778\uB371\uC2A4\uAC00 \uC544\uC9C1 \uB3D9\uAE30\uD654\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4. \uB370\uC2A4\uD06C\uD1B1\uC5D0\uC11C \uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 \uB0B4\uBCF4\uB0B4\uAE30\uB97C \uCF1C\uACE0 \uB3D9\uAE30\uD654\uD574 \uC8FC\uC138\uC694."
       );
     } else if (status.state === "ready" && this.owner.isMobileMode && status.device === "lexical-only") {
       this.statusEl.setText(
@@ -12407,7 +12592,7 @@ var VaultSearchItemView = class extends import_obsidian17.ItemView {
   copyAnswer(text) {
     return copyMarkdownToClipboard(
       text,
-      (ok) => new import_obsidian17.Notice(ok ? "\uB2F5\uBCC0\uC744 \uBCF5\uC0AC\uD588\uC2B5\uB2C8\uB2E4." : "\uB2F5\uBCC0 \uBCF5\uC0AC\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4.")
+      (ok) => new import_obsidian18.Notice(ok ? "\uB2F5\uBCC0\uC744 \uBCF5\uC0AC\uD588\uC2B5\uB2C8\uB2E4." : "\uB2F5\uBCC0 \uBCF5\uC0AC\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4.")
     );
   }
   async createAnswerNote(title, markdown) {
@@ -12451,12 +12636,12 @@ function normalizeFavoriteModels(raw, fallbackProvider) {
 }
 function isObsidianMobilePlatform() {
   try {
-    return Boolean(import_obsidian18.Platform?.isMobile);
+    return Boolean(import_obsidian19.Platform?.isMobile);
   } catch {
     return false;
   }
 }
-var VaultSearchPlugin = class extends import_obsidian18.Plugin {
+var VaultSearchPlugin = class extends import_obsidian19.Plugin {
   draftSettings;
   backend;
   desktopBackend = null;
@@ -12499,7 +12684,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     registerLightningIcon();
     await this.loadSettings();
     const adapter = this.app.vault.adapter;
-    this.isMobileMode = isObsidianMobilePlatform() || !(adapter instanceof import_obsidian18.FileSystemAdapter);
+    this.isMobileMode = isObsidianMobilePlatform() || !(adapter instanceof import_obsidian19.FileSystemAdapter);
     if (this.isMobileMode) {
       this.mobileBackend = new MobileBackendManager(
         this.app,
@@ -12557,7 +12742,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
       console.warn(
         "[vault-search] Failed to write sanitized service-config during startup (SERVICE_CONFIG_WRITE_FAILED)"
       );
-      new import_obsidian18.Notice(
+      new import_obsidian19.Notice(
         "Vault Search \uCD08\uAE30\uD654 \uC2E4\uD328: SERVICE_CONFIG_WRITE_FAILED",
         1e4
       );
@@ -12578,28 +12763,28 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     );
     this.registerEvent(
       this.app.vault.on("create", (file) => {
-        if (file instanceof import_obsidian18.TFile && !this.isMobileSnapshotPath(file.path)) {
+        if (file instanceof import_obsidian19.TFile && !this.isMobileSnapshotPath(file.path)) {
           this.queue.markChanged(file.path);
         }
       })
     );
     this.registerEvent(
       this.app.vault.on("modify", (file) => {
-        if (file instanceof import_obsidian18.TFile && !this.isMobileSnapshotPath(file.path)) {
+        if (file instanceof import_obsidian19.TFile && !this.isMobileSnapshotPath(file.path)) {
           this.queue.markChanged(file.path);
         }
       })
     );
     this.registerEvent(
       this.app.vault.on("delete", (file) => {
-        if (file instanceof import_obsidian18.TFile && !this.isMobileSnapshotPath(file.path)) {
+        if (file instanceof import_obsidian19.TFile && !this.isMobileSnapshotPath(file.path)) {
           this.queue.markDeleted(file.path);
         }
       })
     );
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => {
-        if (file instanceof import_obsidian18.TFile) {
+        if (file instanceof import_obsidian19.TFile) {
           if (!this.isMobileSnapshotPath(oldPath)) {
             this.queue.markDeleted(oldPath);
           }
@@ -12633,14 +12818,14 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
       }
       if (this.settings.loadPolicy === "vault-open") {
         void this.startBackend().catch(
-          (error) => new import_obsidian18.Notice(
+          (error) => new import_obsidian19.Notice(
             `Vault Search \uC2DC\uC791 \uC2E4\uD328: ${this.errorMessage(error)}`,
             1e4
           )
         );
       } else if (this.settings.loadPolicy === "first-search") {
         void this.startLazyBackend().catch(
-          (error) => new import_obsidian18.Notice(
+          (error) => new import_obsidian19.Notice(
             `Vault Search \uB300\uAE30 \uC11C\uBE44\uC2A4 \uC2DC\uC791 \uC2E4\uD328: ${this.errorMessage(error)}`,
             1e4
           )
@@ -12732,13 +12917,13 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     const mcpMigration = migrateMcpHttpUrls(this.app, this.settings);
     const failedIds = new Set(mcpMigration.failedServers.map((s) => s.id));
     if (mcpMigration.failedServers.length > 0) {
-      new import_obsidian18.Notice(
+      new import_obsidian19.Notice(
         `\uC77C\uBD80 \uC6D0\uACA9 MCP \uC11C\uBC84(${mcpMigration.failedServers.length}\uAC1C)\uC758 URL \uBCF4\uC548 \uC800\uC7A5\uC18C \uC774\uC804\uC5D0 \uC2E4\uD328\uD558\uC5EC \uD574\uB2F9 \uC11C\uBC84\uAC00 \uBE44\uD65C\uC131\uD654\uB418\uC5C8\uC2B5\uB2C8\uB2E4. \uC124\uC815\uC744 \uD655\uC778\uD574 \uC8FC\uC138\uC694.`,
         8e3
       );
     }
     if (mcpMigration.migratedCount > 0) {
-      new import_obsidian18.Notice(
+      new import_obsidian19.Notice(
         "\uC6D0\uACA9 MCP \uC11C\uBC84 URL\uC774 \uBCF4\uC548 \uC800\uC7A5\uC18C\uB85C \uC548\uC804\uD558\uAC8C \uC774\uC804\uB418\uC5C8\uC2B5\uB2C8\uB2E4. \uBCF4\uC548\uC744 \uC704\uD574 \uC6D0\uACA9 \uC11C\uBE44\uC2A4\uC758 \uD1A0\uD070\uC744 \uC7AC\uBC1C\uAE09(\uD68C\uC804)\uD558\uB294 \uAC83\uC744 \uAD8C\uC7A5\uD569\uB2C8\uB2E4.",
         8e3
       );
@@ -12846,12 +13031,12 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     if (!this.manualMobileExportInFlight && prevState === "exporting") {
       if (status.state === "ready") {
         const sizeText = status.total_bytes && status.total_bytes > 0 ? ` \xB7 ${(status.total_bytes / (1024 * 1024)).toFixed(1)} MB` : "";
-        new import_obsidian18.Notice(
+        new import_obsidian19.Notice(
           `\uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 \uB0B4\uBCF4\uB0B4\uAE30 \uC644\uB8CC: \uD30C\uC77C ${Number(status.file_count ?? 0).toLocaleString()}\uAC1C \xB7 \uCCAD\uD06C ${Number(status.chunk_count ?? 0).toLocaleString()}\uAC1C${sizeText}`,
           8e3
         );
       } else if (status.state === "error" && status.last_error) {
-        new import_obsidian18.Notice(`\uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 \uB0B4\uBCF4\uB0B4\uAE30 \uC2E4\uD328: ${status.last_error}`, 1e4);
+        new import_obsidian19.Notice(`\uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 \uB0B4\uBCF4\uB0B4\uAE30 \uC2E4\uD328: ${status.last_error}`, 1e4);
       }
     }
   }
@@ -12971,7 +13156,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     if (provider === "command-code") {
       headers["CommandCode-Session-Id"] = createSessionId();
     }
-    const response = await (0, import_obsidian18.requestUrl)({
+    const response = await (0, import_obsidian19.requestUrl)({
       url: LLM_MODEL_ENDPOINTS[provider],
       method: "GET",
       headers
@@ -13098,7 +13283,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     }
     for (const view of this.aiSearchViews) view.refreshModelSelector();
     if (options?.notify ?? true) {
-      new import_obsidian18.Notice(
+      new import_obsidian19.Notice(
         provider === previousProvider ? `\uB2F5\uBCC0 \uBAA8\uB378\uC744 ${value}(\uC73C)\uB85C \uBCC0\uACBD\uD588\uC2B5\uB2C8\uB2E4.` : `\uB2F5\uBCC0 provider\uB97C ${provider}\uB85C \uC804\uD658\uD558\uACE0 \uBAA8\uB378\uC744 ${value}(\uC73C)\uB85C \uBCC0\uACBD\uD588\uC2B5\uB2C8\uB2E4.`
       );
     }
@@ -13283,7 +13468,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     this.draftApplyTimer = window.setTimeout(() => {
       this.draftApplyTimer = null;
       void this.applyDraftSettings().catch((error) => {
-        new import_obsidian18.Notice(`\uC124\uC815 \uC801\uC6A9 \uC2E4\uD328: ${this.errorMessage(error)}`, 8e3);
+        new import_obsidian19.Notice(`\uC124\uC815 \uC801\uC6A9 \uC2E4\uD328: ${this.errorMessage(error)}`, 8e3);
       });
     }, 700);
   }
@@ -13351,7 +13536,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
         this.syncDraftTo(this.settings);
       }
       if (impact === "all" || impact === "vectors" || impact === "restart") {
-        new import_obsidian18.Notice(
+        new import_obsidian19.Notice(
           impact === "all" ? "\uC124\uC815\uC744 \uC801\uC6A9\uD558\uACE0 \uC804\uCCB4 \uC778\uB371\uC2A4\uB97C \uC7AC\uAD6C\uCD95\uD588\uC2B5\uB2C8\uB2E4." : impact === "vectors" ? "\uC124\uC815\uC744 \uC801\uC6A9\uD558\uACE0 \uBCA1\uD130 \uC778\uB371\uC2A4\uB97C \uC7AC\uAD6C\uCD95\uD588\uC2B5\uB2C8\uB2E4." : "\uC124\uC815\uC744 \uC801\uC6A9\uD558\uACE0 \uC11C\uBE44\uC2A4\uB97C \uC7AC\uC2DC\uC791\uD588\uC2B5\uB2C8\uB2E4."
         );
       }
@@ -13380,7 +13565,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
         await desktop.persistServiceConfig();
         this.startupConfigSanitized = true;
       } catch {
-        new import_obsidian18.Notice(
+        new import_obsidian19.Notice(
           "Vault Search \uC2DC\uC791 \uC2E4\uD328: SERVICE_CONFIG_WRITE_FAILED",
           1e4
         );
@@ -13399,7 +13584,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     }
     this.settingTab?.display();
     void desktop.ensureStarted().then(() => this.completeStartup()).catch(
-      (error) => new import_obsidian18.Notice(
+      (error) => new import_obsidian19.Notice(
         `Vault Search \uC2DC\uC791 \uC2E4\uD328: ${this.errorMessage(error)}`,
         1e4
       )
@@ -13421,7 +13606,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     );
     const cuda = await desktop.managedRuntime("cuda");
     if (current?.cudaAvailable || cuda?.cudaAvailable) {
-      new import_obsidian18.Notice(
+      new import_obsidian19.Notice(
         current?.cudaAvailable ? "\uD604\uC7AC \uB7F0\uD0C0\uC784\uC774 \uC774\uBBF8 CUDA\uB97C \uC0AC\uC6A9 \uC911\uC785\uB2C8\uB2E4." : "\uC124\uCE58\uB41C CUDA \uB7F0\uD0C0\uC784\uC774 \uC774\uBBF8 \uC0AC\uC6A9 \uAC00\uB2A5\uD569\uB2C8\uB2E4.",
         8e3
       );
@@ -13434,7 +13619,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     if (!await confirmRuntimeInstall(this.app, true)) return;
     const cpu = await desktop.managedRuntime("cpu");
     const basePython = current?.baseExecutable || cpu?.baseExecutable || "python";
-    new import_obsidian18.Notice(
+    new import_obsidian19.Notice(
       "CUDA \uB7F0\uD0C0\uC784\uC744 \uC124\uCE58\uD558\uACE0 \uC788\uC2B5\uB2C8\uB2E4. \uC218 \uBD84 \uC774\uC0C1 \uAC78\uB9B4 \uC218 \uC788\uC2B5\uB2C8\uB2E4.",
       1e4
     );
@@ -13451,7 +13636,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     if (this.settings.device === "cpu") {
       const active = current || cpu;
       this.runtimeSummary = active ? `\uB7F0\uD0C0\uC784: CPU / PyTorch ${active.torchVersion} (CUDA \uB7F0\uD0C0\uC784 \uC124\uCE58\uB428)` : "\uB7F0\uD0C0\uC784: CPU (CUDA \uB7F0\uD0C0\uC784 \uC124\uCE58\uB428)";
-      new import_obsidian18.Notice(
+      new import_obsidian19.Notice(
         "CUDA \uB7F0\uD0C0\uC784\uC744 \uC124\uCE58\uD588\uC2B5\uB2C8\uB2E4. \uD604\uC7AC CPU \uBA85\uC2DC \uC124\uC815\uC740 \uC720\uC9C0\uB429\uB2C8\uB2E4.",
         1e4
       );
@@ -13481,7 +13666,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
       }
       throw error;
     }
-    new import_obsidian18.Notice("CUDA \uB7F0\uD0C0\uC784 \uC124\uCE58\uC640 \uC801\uC6A9\uC744 \uC644\uB8CC\uD588\uC2B5\uB2C8\uB2E4.", 1e4);
+    new import_obsidian19.Notice("CUDA \uB7F0\uD0C0\uC784 \uC124\uCE58\uC640 \uC801\uC6A9\uC744 \uC644\uB8CC\uD588\uC2B5\uB2C8\uB2E4.", 1e4);
     this.settingTab?.display();
   }
   async startLazyBackend() {
@@ -13517,7 +13702,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     }
     const result = await desktop.call("provision_onnx", {}, 6e5);
     if (!result.provisioned) throw new Error("ONNX \uD30C\uC0DD \uBAA8\uB378 \uC0DD\uC131 \uC2E4\uD328");
-    new import_obsidian18.Notice("ONNX \uD30C\uC0DD \uBAA8\uB378\uC744 \uC0DD\uC131\uD588\uC2B5\uB2C8\uB2E4. \uC11C\uBE44\uC2A4\uB97C \uC7AC\uC2DC\uC791\uD569\uB2C8\uB2E4.", 8e3);
+    new import_obsidian19.Notice("ONNX \uD30C\uC0DD \uBAA8\uB378\uC744 \uC0DD\uC131\uD588\uC2B5\uB2C8\uB2E4. \uC11C\uBE44\uC2A4\uB97C \uC7AC\uC2DC\uC791\uD569\uB2C8\uB2E4.", 8e3);
     await this.restartBackend();
   }
   async provisionBackend() {
@@ -13526,7 +13711,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     await desktop.stop();
     await desktop.ensureBackendProvisioned({ force: true });
     await this.refreshBackendInstall();
-    new import_obsidian18.Notice("Python \uBC31\uC5D4\uB4DC\uB97C \uC124\uCE58\uD588\uC2B5\uB2C8\uB2E4. \uC11C\uBE44\uC2A4\uB97C \uC7AC\uC2DC\uC791\uD569\uB2C8\uB2E4.", 8e3);
+    new import_obsidian19.Notice("Python \uBC31\uC5D4\uB4DC\uB97C \uC124\uCE58\uD588\uC2B5\uB2C8\uB2E4. \uC11C\uBE44\uC2A4\uB97C \uC7AC\uC2DC\uC791\uD569\uB2C8\uB2E4.", 8e3);
     await this.restartBackend();
   }
   async stopBackend() {
@@ -13542,7 +13727,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     await desktop.restart();
     await this.completeStartup();
     this.settingTab?.display();
-    new import_obsidian18.Notice("Vault Search Service\uB97C \uC7AC\uC2DC\uC791\uD588\uC2B5\uB2C8\uB2E4.");
+    new import_obsidian19.Notice("Vault Search Service\uB97C \uC7AC\uC2DC\uC791\uD588\uC2B5\uB2C8\uB2E4.");
   }
   async previewScope() {
     await this.ensureSearchStarted();
@@ -13555,7 +13740,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
       { mode },
       6e5
     );
-    new import_obsidian18.Notice(
+    new import_obsidian19.Notice(
       result.rebuild_required ? `\uC7AC\uAD6C\uCD95 \uD544\uC694: ${result.reason}` : "\uC778\uB371\uC2A4 \uC99D\uBD84 \uB300\uC870\uB97C \uC644\uB8CC\uD588\uC2B5\uB2C8\uB2E4.",
       8e3
     );
@@ -13563,15 +13748,15 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
   }
   async rebuildAll() {
     await this.ensureSearchStarted();
-    new import_obsidian18.Notice("\uC804\uCCB4 \uC778\uB371\uC2A4 \uC7AC\uAD6C\uCD95\uC744 \uC2DC\uC791\uD569\uB2C8\uB2E4. \uBC31\uADF8\uB77C\uC6B4\uB4DC\uC5D0\uC11C \uC9C4\uD589\uB429\uB2C8\uB2E4.");
+    new import_obsidian19.Notice("\uC804\uCCB4 \uC778\uB371\uC2A4 \uC7AC\uAD6C\uCD95\uC744 \uC2DC\uC791\uD569\uB2C8\uB2E4. \uBC31\uADF8\uB77C\uC6B4\uB4DC\uC5D0\uC11C \uC9C4\uD589\uB429\uB2C8\uB2E4.");
     void this.backend.call("rebuild_all", {}, 36e5).then((result) => {
-      new import_obsidian18.Notice(
+      new import_obsidian19.Notice(
         `\uC804\uCCB4 \uC7AC\uAD6C\uCD95 \uC644\uB8CC: \uD30C\uC77C ${result.files}\uAC1C, \uCCAD\uD06C ${result.chunks}\uAC1C`,
         1e4
       );
       this.settingTab?.display();
     }).catch(
-      (error) => new import_obsidian18.Notice(
+      (error) => new import_obsidian19.Notice(
         `Vault Search \uC7AC\uAD6C\uCD95 \uC2E4\uD328: ${this.errorMessage(error)}`,
         1e4
       )
@@ -13579,13 +13764,13 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
   }
   async rebuildVectors() {
     await this.ensureSearchStarted();
-    new import_obsidian18.Notice("\uBCA1\uD130 \uC778\uB371\uC2A4 \uC7AC\uAD6C\uCD95\uC744 \uC2DC\uC791\uD569\uB2C8\uB2E4.");
+    new import_obsidian19.Notice("\uBCA1\uD130 \uC778\uB371\uC2A4 \uC7AC\uAD6C\uCD95\uC744 \uC2DC\uC791\uD569\uB2C8\uB2E4.");
     const result = await this.backend.call(
       "rebuild_vectors",
       {},
       36e5
     );
-    new import_obsidian18.Notice(`\uBCA1\uD130 \uC7AC\uAD6C\uCD95 \uC644\uB8CC: \uCCAD\uD06C ${result.chunks}\uAC1C`, 1e4);
+    new import_obsidian19.Notice(`\uBCA1\uD130 \uC7AC\uAD6C\uCD95 \uC644\uB8CC: \uCCAD\uD06C ${result.chunks}\uAC1C`, 1e4);
     this.settingTab?.display();
   }
   /** Clamp the agent-extension settings to their protocol bounds so a
@@ -13646,7 +13831,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
    *  Deliberately a snapshot: later file edits never auto-apply (plan §7.1). */
   async importAgentsMd() {
     const file = this.app.vault.getAbstractFileByPath("AGENTS.md");
-    if (!(file instanceof import_obsidian18.TFile)) {
+    if (!(file instanceof import_obsidian19.TFile)) {
       throw new Error("\uBCFC\uD2B8 \uB8E8\uD2B8\uC5D0 AGENTS.md \uD30C\uC77C\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
     }
     const content = await this.app.vault.read(file);
@@ -13658,7 +13843,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     this.draftSettings.answerProjectRulesSource = "agents-md";
     this.draftSettings.answerProjectRulesImportedAt = (/* @__PURE__ */ new Date()).toISOString();
     this.draftSettings.answerProjectRulesHash = hash.slice(0, 12);
-    new import_obsidian18.Notice("AGENTS.md \uB0B4\uC6A9\uC744 \uAC00\uC838\uC654\uC2B5\uB2C8\uB2E4. \uC124\uC815 \uC801\uC6A9 \uD6C4 \uC800\uC7A5\uB429\uB2C8\uB2E4.", 6e3);
+    new import_obsidian19.Notice("AGENTS.md \uB0B4\uC6A9\uC744 \uAC00\uC838\uC654\uC2B5\uB2C8\uB2E4. \uC124\uC815 \uC801\uC6A9 \uD6C4 \uC800\uC7A5\uB429\uB2C8\uB2E4.", 6e3);
   }
   clearProjectRules() {
     this.draftSettings.answerProjectRules = "";
@@ -13800,8 +13985,8 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
       id: "reload-mobile-index",
       name: "Reload mobile search index",
       callback: () => {
-        void this.reloadMobileSnapshot().then(() => new import_obsidian18.Notice("\uBAA8\uBC14\uC77C \uAC80\uC0C9 \uC778\uB371\uC2A4\uB97C \uB2E4\uC2DC \uBD88\uB7EC\uC654\uC2B5\uB2C8\uB2E4.")).catch(
-          (error) => new import_obsidian18.Notice(`\uC778\uB371\uC2A4 \uC0C8\uB85C\uACE0\uCE68 \uC2E4\uD328: ${this.errorMessage(error)}`, 8e3)
+        void this.reloadMobileSnapshot().then(() => new import_obsidian19.Notice("\uBAA8\uBC14\uC77C \uAC80\uC0C9 \uC778\uB371\uC2A4\uB97C \uB2E4\uC2DC \uBD88\uB7EC\uC654\uC2B5\uB2C8\uB2E4.")).catch(
+          (error) => new import_obsidian19.Notice(`\uC778\uB371\uC2A4 \uC0C8\uB85C\uACE0\uCE68 \uC2E4\uD328: ${this.errorMessage(error)}`, 8e3)
         );
       }
     });
@@ -13862,9 +14047,9 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
       name: "Install/update agent search wrapper (search.ps1)",
       callback: () => {
         void this.runSearchWrapperInstall().then((result) => {
-          new import_obsidian18.Notice(wrapperInstallNotice(result), 8e3);
+          new import_obsidian19.Notice(wrapperInstallNotice(result), 8e3);
         }).catch(
-          (error) => new import_obsidian18.Notice(
+          (error) => new import_obsidian19.Notice(
             `Vault Search \uC624\uB958: ${this.errorMessage(error)}`,
             8e3
           )
@@ -13883,9 +14068,9 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
       name: "Install agent integration (AGENTS.md + wrapper + skill)",
       callback: () => {
         void this.runAgentIntegrationInstall().then((result) => {
-          new import_obsidian18.Notice(agentIntegrationNotice(result), 8e3);
+          new import_obsidian19.Notice(agentIntegrationNotice(result), 8e3);
         }).catch(
-          (error) => new import_obsidian18.Notice(
+          (error) => new import_obsidian19.Notice(
             `Vault Search \uC624\uB958: ${this.errorMessage(error)}`,
             8e3
           )
@@ -13910,7 +14095,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
   }
   async copyAgentIntegrationRules() {
     return copyMarkdownToClipboard(buildAgentsRuleMarkdown(), (ok) => {
-      new import_obsidian18.Notice(
+      new import_obsidian19.Notice(
         ok ? "\uC5D0\uC774\uC804\uD2B8 \uADDC\uCE59 \uB0B4\uC6A9\uC744 \uD074\uB9BD\uBCF4\uB4DC\uC5D0 \uBCF5\uC0AC\uD588\uC2B5\uB2C8\uB2E4." : "\uC5D0\uC774\uC804\uD2B8 \uADDC\uCE59 \uBCF5\uC0AC\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4.",
         6e3
       );
@@ -13981,7 +14166,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     }
     const basePython = current?.baseExecutable || cpu?.baseExecutable || "python";
     try {
-      new import_obsidian18.Notice(
+      new import_obsidian19.Notice(
         "CUDA \uB7F0\uD0C0\uC784\uC744 \uC124\uCE58\uD558\uACE0 \uC788\uC2B5\uB2C8\uB2E4. \uC218 \uBD84 \uC774\uC0C1 \uAC78\uB9B4 \uC218 \uC788\uC2B5\uB2C8\uB2E4.",
         1e4
       );
@@ -14031,7 +14216,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
         if (result.rebuild_required) {
           const status = this.backend.status;
           const action = status.recommended_action === "rebuild_vectors" ? "\uBCA1\uD130 \uC7AC\uAD6C\uCD95" : "\uC804\uCCB4 \uC7AC\uAD6C\uCD95";
-          new import_obsidian18.Notice(
+          new import_obsidian19.Notice(
             `Vault Search \uC778\uB371\uC2A4\uC5D0 \uD638\uD658\uC131 \uBB38\uC81C\uAC00 \uC788\uC2B5\uB2C8\uB2E4. \uC124\uC815\uC5D0\uC11C ${action}\uC744 \uC2E4\uD589\uD558\uC138\uC694.`,
             8e3
           );
@@ -14057,8 +14242,8 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
   }
   async openSearchResult(location, keepPanel = false) {
     const file = this.app.vault.getAbstractFileByPath(location.path);
-    if (!(file instanceof import_obsidian18.TFile)) {
-      new import_obsidian18.Notice(`\uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${location.path}`);
+    if (!(file instanceof import_obsidian19.TFile)) {
+      new import_obsidian19.Notice(`\uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${location.path}`);
       return;
     }
     await this.app.workspace.getLeaf(keepPanel ? "tab" : false).openFile(file, {
@@ -14070,7 +14255,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
   async openAiSearchPanel(initialQuery = "") {
     const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE_VAULT_AI_SEARCH)[0] ?? this.app.workspace.getRightLeaf(false);
     if (!leaf) {
-      new import_obsidian18.Notice("AI Vault Search \uD328\uB110\uC744 \uC5F4 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      new import_obsidian19.Notice("AI Vault Search \uD328\uB110\uC744 \uC5F4 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
       return;
     }
     const currentState = leaf.getViewState();
@@ -14095,7 +14280,7 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
     await this.openAiSearchPanel();
     const view = [...this.aiSearchViews][0];
     if (!view) {
-      new import_obsidian18.Notice("AI Vault Search \uD328\uB110\uC744 \uBA3C\uC800 \uC5F4\uC5B4 \uC8FC\uC138\uC694.");
+      new import_obsidian19.Notice("AI Vault Search \uD328\uB110\uC744 \uBA3C\uC800 \uC5F4\uC5B4 \uC8FC\uC138\uC694.");
       return;
     }
     view.renderSample();

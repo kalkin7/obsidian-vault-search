@@ -1,6 +1,227 @@
-import type { App } from "obsidian";
+import { TFile, type App } from "obsidian";
 import type { SearchResult, VaultSearchSettings } from "../types";
 import type { IMobileSearchEngine, MobileSearchOutcome } from "./search-engine";
+
+const PRESERVE_RESULTS = 30;
+const MAX_WIKI_FILES = 5;
+const MAX_SOURCE_RESULTS = 5;
+const MAX_WIKI_BYTES = 256 * 1024;
+const MAX_EXPANDED_CONTENT_CHARS = 1500;
+const RELATION_QUERY_RE =
+  /(?:전체\s*(?:경과|이력|전말|연결)|공통\s*패턴|(?:사례|사안|문서|이슈|업체|인물|담당자).{0,12}연결)/;
+
+function normalizeSourceTarget(raw: string): string | null {
+  let cleaned = raw.trim();
+  if (!cleaned) return null;
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  const wikiMatch = /^\[\[([^\]]+)\]\]$/.exec(cleaned);
+  if (wikiMatch) {
+    cleaned = wikiMatch[1];
+  }
+  cleaned = cleaned.split("|")[0].split("#")[0].trim();
+  cleaned = cleaned.replace(/\\/g, "/");
+  while (cleaned.startsWith("./")) cleaned = cleaned.slice(2);
+  cleaned = cleaned.replace(/^\/+/, "");
+  if (!cleaned || /^[a-zA-Z]:/.test(cleaned)) return null;
+  const parts = cleaned.split("/");
+  if (
+    parts.some((p) => p === "" || p === "." || p === "..") ||
+    parts[0].toLowerCase() === ".obsidian"
+  ) {
+    return null;
+  }
+  return cleaned;
+}
+
+/**
+ * Extract normalized vault-relative `sources` entries from YAML frontmatter.
+ * Supports CRLF/LF block lists and inline `[a, b]` lists without a YAML dep.
+ */
+export function extractFrontmatterSources(markdown: string): string[] {
+  const normalized = markdown.replace(/\r\n/g, "\n");
+  if (!normalized.startsWith("---\n")) return [];
+  const endIdx = normalized.indexOf("\n---", 4);
+  if (endIdx < 0) return [];
+  const afterClose = normalized.slice(endIdx + 4);
+  if (afterClose && afterClose[0] !== "\n") return [];
+
+  const fmLines = normalized.slice(4, endIdx).split("\n");
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string) => {
+    const target = normalizeSourceTarget(raw);
+    if (target && !seen.has(target)) {
+      seen.add(target);
+      out.push(target);
+    }
+  };
+
+  for (let i = 0; i < fmLines.length; i++) {
+    const line = fmLines[i];
+    const match = /^sources:\s*(.*)$/.exec(line);
+    if (!match) continue;
+    const inline = match[1].trim();
+    if (inline.startsWith("[") && inline.endsWith("]")) {
+      const inner = inline.slice(1, -1).trim();
+      if (inner) {
+        for (const item of inner.split(",")) push(item);
+      }
+      break;
+    }
+    if (inline) {
+      push(inline);
+      break;
+    }
+    for (let j = i + 1; j < fmLines.length; j++) {
+      const itemMatch = /^\s+-\s+(.+)$/.exec(fmLines[j]);
+      if (!itemMatch) {
+        if (fmLines[j].trim() === "") continue;
+        break;
+      }
+      push(itemMatch[1]);
+    }
+    break;
+  }
+  return out;
+}
+
+function stripFrontmatterWithLine(markdown: string): {
+  body: string;
+  startLine: number;
+} {
+  const normalized = markdown.replace(/\r\n/g, "\n");
+  if (!normalized.startsWith("---\n")) {
+    return { body: normalized.trim(), startLine: 1 };
+  }
+  const endIdx = normalized.indexOf("\n---", 4);
+  if (endIdx < 0) {
+    return { body: normalized.trim(), startLine: 1 };
+  }
+  const afterClose = normalized.slice(endIdx + 4);
+  if (afterClose && afterClose[0] !== "\n") {
+    return { body: normalized.trim(), startLine: 1 };
+  }
+  const fmLineCount = normalized.slice(0, endIdx + 4).split("\n").length;
+  const rawBody = afterClose.startsWith("\n") ? afterClose.slice(1) : afterClose;
+  const lines = rawBody.split("\n");
+  let leadingBlank = 0;
+  while (leadingBlank < lines.length && lines[leadingBlank].trim() === "") {
+    leadingBlank += 1;
+  }
+  return {
+    body: lines.slice(leadingBlank).join("\n").trim(),
+    startLine: fmLineCount + 1 + leadingBlank,
+  };
+}
+
+function resolveVaultSourceFile(app: App, rawTarget: string): TFile | null {
+  const direct = app.vault.getAbstractFileByPath(rawTarget);
+  if (direct instanceof TFile) return direct;
+  if (!rawTarget.toLowerCase().endsWith(".md")) {
+    const withExt = app.vault.getAbstractFileByPath(`${rawTarget}.md`);
+    if (withExt instanceof TFile) return withExt;
+  }
+  return null;
+}
+
+async function expandSeekWikiSources(
+  app: App,
+  direct: SearchResult[],
+  query: string,
+  wikiFolders: string[],
+  intent: string | undefined,
+  topK: number,
+  verbose: boolean,
+): Promise<SearchResult[]> {
+  if (direct.length === 0 || (direct.length >= topK && topK <= PRESERVE_RESULTS)) {
+    return direct;
+  }
+  const shouldExpand =
+    intent !== undefined ? intent === "timeline" : RELATION_QUERY_RE.test(query);
+  if (!shouldExpand) return direct;
+
+  const prefixes = wikiFolders
+    .map((f) => f.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, ""))
+    .filter(Boolean)
+    .map((f) => `${f}/`);
+  if (prefixes.length === 0) return direct;
+
+  const wikiPaths = direct
+    .slice(0, PRESERVE_RESULTS)
+    .map((r) => r.file_path)
+    .filter((p) => prefixes.some((prefix) => p.startsWith(prefix)))
+    .slice(0, MAX_WIKI_FILES);
+  if (wikiPaths.length === 0) return direct;
+
+  const directSet = new Set(direct.map((r) => r.file_path));
+  const seen = new Set<string>();
+  const expanded: SearchResult[] = [];
+
+  for (const wikiPath of wikiPaths) {
+    const wikiFile = app.vault.getAbstractFileByPath(wikiPath);
+    if (!(wikiFile instanceof TFile)) continue;
+    let wikiText = "";
+    try {
+      wikiText = await app.vault.cachedRead(wikiFile);
+    } catch {
+      continue;
+    }
+    if (wikiText.length > MAX_WIKI_BYTES) continue;
+
+    for (const sourceTarget of extractFrontmatterSources(wikiText)) {
+      const sourceFile = resolveVaultSourceFile(app, sourceTarget);
+      if (!sourceFile) continue;
+      const sourcePath = sourceFile.path.replace(/\\/g, "/");
+      if (directSet.has(sourcePath) || seen.has(sourcePath)) continue;
+      let sourceText = "";
+      try {
+        sourceText = await app.vault.cachedRead(sourceFile);
+      } catch {
+        continue;
+      }
+      const { body, startLine } = stripFrontmatterWithLine(sourceText);
+      if (!body) continue;
+      seen.add(sourcePath);
+      const entry: SearchResult = {
+        rank: 0,
+        file_path: sourcePath,
+        score: 0,
+        content: body.slice(0, MAX_EXPANDED_CONTENT_CHARS),
+        heading_path: [],
+        start_line: startLine,
+        expanded: true,
+        source: "wiki_sources",
+        linked_from: wikiPath,
+      };
+      if (verbose) entry.channels = ["wiki_sources"];
+      expanded.push(entry);
+      if (expanded.length >= MAX_SOURCE_RESULTS) break;
+    }
+    if (expanded.length >= MAX_SOURCE_RESULTS) break;
+  }
+
+  if (expanded.length === 0) return direct;
+
+  const insertion = Math.min(PRESERVE_RESULTS, direct.length);
+  const merged = [
+    ...direct.slice(0, insertion),
+    ...expanded,
+    ...direct.slice(insertion),
+  ].slice(0, topK);
+  const tailScore = Math.min(...direct.slice(0, insertion).map((r) => r.score));
+  return merged.map((item, idx) => ({
+    ...item,
+    rank: idx + 1,
+    score: item.expanded
+      ? Number((tailScore - (idx + 1) / 1_000_000).toFixed(6))
+      : item.score,
+  }));
+}
 
 export type SeekAvailabilityReason =
   | "ready"
@@ -177,6 +398,17 @@ export class SeekBridgeSearchEngine implements IMobileSearchEngine {
       });
     }
 
-    return { results, mode: "hybrid" };
+    const settings = this.getSettings();
+    const expanded = await expandSeekWikiSources(
+      this.app,
+      results,
+      cleaned,
+      settings.wikiFolders || [],
+      options?.intent,
+      topK,
+      Boolean(options?.verbose),
+    );
+
+    return { results: expanded, mode: "hybrid" };
   }
 }
