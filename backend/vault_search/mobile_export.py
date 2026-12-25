@@ -924,7 +924,6 @@ class MobileExportManager:
             and local.get("last_exported_fingerprint") == current_fp
             and (snapshot_dir / f"delta-{existing_delta_gen}.json.gz").is_file()
         ):
-            self._state = "ready"
             return self.status()
 
         base_hashes: dict[str, str] = local["base_file_hashes"]

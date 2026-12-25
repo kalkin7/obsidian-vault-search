@@ -379,19 +379,6 @@ export class VaultSearchSettingTab extends PluginSettingTab {
       warn,
     };
 
-    const cached = this.owner.lastMobileExportStatus;
-    if (cached) {
-      this.paintMobileExportStatus(cached);
-      this.syncMobileExportPolling(cached);
-    }
-
-    if (typeof this.owner.getMobileExportStatus === "function") {
-      void this.refreshMobileExportStatus();
-    } else {
-      label.setText("백엔드 대기 중");
-      detail.setText("백엔드 실행 시 표시됩니다.");
-    }
-
     const formatSize = (bytes?: number) =>
       bytes && bytes > 0 ? ` · ${(bytes / (1024 * 1024)).toFixed(1)} MB` : "";
 
@@ -453,6 +440,19 @@ export class VaultSearchSettingTab extends PluginSettingTab {
           .setButtonText("전체 다시 내보내기")
           .onClick(() => runManualExport(true));
       });
+
+    const cached = this.owner.lastMobileExportStatus;
+    if (cached) {
+      this.paintMobileExportStatus(cached);
+      this.syncMobileExportPolling(cached);
+    }
+
+    if (typeof this.owner.getMobileExportStatus === "function") {
+      void this.refreshMobileExportStatus();
+    } else {
+      label.setText("백엔드 대기 중");
+      detail.setText("백엔드 실행 시 표시됩니다.");
+    }
   }
 
   private async refreshMobileExportStatus(): Promise<void> {

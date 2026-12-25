@@ -603,6 +603,33 @@ export default class VaultSearchPlugin extends Plugin {
       this.lastMobileExportStatus = result;
       this.settingTab?.updateMobileExportStatus(result);
       return result;
+    } catch (error) {
+      const prev = this.lastMobileExportStatus;
+      const errStatus: MobileExportStatus = {
+        enabled: prev?.enabled ?? this.settings.mobileExportEnabled,
+        state: "error",
+        folder: prev?.folder ?? this.settings.mobileSnapshotFolder,
+        exported_folder: prev?.exported_folder ?? null,
+        embedding_model:
+          prev?.embedding_model ?? this.settings.mobileEmbeddingModel,
+        embedding_dim: prev?.embedding_dim ?? this.settings.mobileEmbeddingDim,
+        base_generation: prev?.base_generation ?? null,
+        delta_generation: prev?.delta_generation ?? null,
+        file_count: prev?.file_count ?? 0,
+        chunk_count: prev?.chunk_count ?? 0,
+        delta_chunk_count: prev?.delta_chunk_count ?? 0,
+        total_bytes: prev?.total_bytes ?? 0,
+        last_exported_at: prev?.last_exported_at ?? null,
+        last_error: this.errorMessage(error),
+        has_api_key: prev?.has_api_key ?? Boolean(this.getGeminiApiKey()),
+        progress_stage: null,
+        progress_done: 0,
+        progress_total: 0,
+        cached_count: 0,
+      };
+      this.lastMobileExportStatus = errStatus;
+      this.settingTab?.updateMobileExportStatus(errStatus);
+      throw error;
     } finally {
       this.manualMobileExportInFlight = false;
     }

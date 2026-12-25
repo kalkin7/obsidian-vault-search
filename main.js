@@ -7795,17 +7795,6 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
       detail,
       warn
     };
-    const cached = this.owner.lastMobileExportStatus;
-    if (cached) {
-      this.paintMobileExportStatus(cached);
-      this.syncMobileExportPolling(cached);
-    }
-    if (typeof this.owner.getMobileExportStatus === "function") {
-      void this.refreshMobileExportStatus();
-    } else {
-      label.setText("\uBC31\uC5D4\uB4DC \uB300\uAE30 \uC911");
-      detail.setText("\uBC31\uC5D4\uB4DC \uC2E4\uD589 \uC2DC \uD45C\uC2DC\uB429\uB2C8\uB2E4.");
-    }
     const formatSize = (bytes) => bytes && bytes > 0 ? ` \xB7 ${(bytes / (1024 * 1024)).toFixed(1)} MB` : "";
     const runManualExport = async (forceCompact) => {
       const base = this.owner.lastMobileExportStatus;
@@ -7856,6 +7845,17 @@ var VaultSearchSettingTab = class extends import_obsidian11.PluginSettingTab {
       if (this.mobileExportEls) this.mobileExportEls.compactBtn = button;
       button.setButtonText("\uC804\uCCB4 \uB2E4\uC2DC \uB0B4\uBCF4\uB0B4\uAE30").onClick(() => runManualExport(true));
     });
+    const cached = this.owner.lastMobileExportStatus;
+    if (cached) {
+      this.paintMobileExportStatus(cached);
+      this.syncMobileExportPolling(cached);
+    }
+    if (typeof this.owner.getMobileExportStatus === "function") {
+      void this.refreshMobileExportStatus();
+    } else {
+      label.setText("\uBC31\uC5D4\uB4DC \uB300\uAE30 \uC911");
+      detail.setText("\uBC31\uC5D4\uB4DC \uC2E4\uD589 \uC2DC \uD45C\uC2DC\uB429\uB2C8\uB2E4.");
+    }
   }
   async refreshMobileExportStatus() {
     if (typeof this.owner.getMobileExportStatus !== "function") return;
@@ -12678,6 +12678,32 @@ var VaultSearchPlugin = class extends import_obsidian18.Plugin {
       this.lastMobileExportStatus = result;
       this.settingTab?.updateMobileExportStatus(result);
       return result;
+    } catch (error) {
+      const prev = this.lastMobileExportStatus;
+      const errStatus = {
+        enabled: prev?.enabled ?? this.settings.mobileExportEnabled,
+        state: "error",
+        folder: prev?.folder ?? this.settings.mobileSnapshotFolder,
+        exported_folder: prev?.exported_folder ?? null,
+        embedding_model: prev?.embedding_model ?? this.settings.mobileEmbeddingModel,
+        embedding_dim: prev?.embedding_dim ?? this.settings.mobileEmbeddingDim,
+        base_generation: prev?.base_generation ?? null,
+        delta_generation: prev?.delta_generation ?? null,
+        file_count: prev?.file_count ?? 0,
+        chunk_count: prev?.chunk_count ?? 0,
+        delta_chunk_count: prev?.delta_chunk_count ?? 0,
+        total_bytes: prev?.total_bytes ?? 0,
+        last_exported_at: prev?.last_exported_at ?? null,
+        last_error: this.errorMessage(error),
+        has_api_key: prev?.has_api_key ?? Boolean(this.getGeminiApiKey()),
+        progress_stage: null,
+        progress_done: 0,
+        progress_total: 0,
+        cached_count: 0
+      };
+      this.lastMobileExportStatus = errStatus;
+      this.settingTab?.updateMobileExportStatus(errStatus);
+      throw error;
     } finally {
       this.manualMobileExportInFlight = false;
     }
