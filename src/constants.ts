@@ -4,7 +4,7 @@ export const PLUGIN_ID = "obsidian-vault-search";
 export const PROTOCOL_VERSION = 1;
 export const VIEW_TYPE_VAULT_AI_SEARCH = "vault-ai-search";
 export const VIEW_TYPE_WIKI_DASHBOARD = "vault-search-wiki-dashboard";
-export const BACKEND_VERSION = "0.1.76";
+export const BACKEND_VERSION = "0.1.77";
 export const GITHUB_REPO = "kalkin7/obsidian-vault-search";
 
 /** Bounds mirrored by the Python side (plan §6.2/§6.3). */
