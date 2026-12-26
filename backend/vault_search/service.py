@@ -735,7 +735,7 @@ class SearchService:
             norm = rel_path.replace("\\", "/").strip("/")
             if allowed_set is not None and norm not in allowed_set:
                 raise ValueError(f"file is outside selected scope: {rel_path}")
-            content = self._read_scoped_vault_file(rel_path)
+            content = self._read_scoped_vault_file(rel_path, allowed_paths=allowed_set)
             if date_from or date_to:
                 doc_date = extract_document_date(norm, content)
                 if not matches_date_range(doc_date, date_from, date_to):
@@ -861,13 +861,17 @@ class SearchService:
             if server.enabled:
                 self.mcp_host.wait_connected(server.id, timeout=12.0)
 
-    def _read_scoped_vault_file(self, rel_path: str) -> str:
+    def _read_scoped_vault_file(
+        self, rel_path: str, allowed_paths: set[str] | None = None
+    ) -> str:
         """Read a vault file safely after resolving symlinks and checking scope."""
         root_resolved = self.config.vault_path.resolve()
         path = resolve_inside_vault(root_resolved, rel_path)
         if not path.is_file():
             raise ValueError(f"file not found: {rel_path}")
         resolved_rel = path.relative_to(root_resolved).as_posix()
+        if allowed_paths is not None and resolved_rel not in allowed_paths:
+            raise ValueError(f"file is outside selected scope: {rel_path}")
         # Respect the configured search scope on the RESOLVED relative path so
         # `./` prefixes and intra-vault symlinks cannot bypass exclude_globs.
         if any(glob_match(resolved_rel, g) for g in self.config.exclude_globs):
@@ -1379,7 +1383,7 @@ class SearchService:
             norm = rel_path.replace("\\", "/").strip("/")
             if allowed_set is not None and norm not in allowed_set:
                 raise ValueError(f"file is outside selected scope: {rel_path}")
-            content = self._read_scoped_vault_file(rel_path)
+            content = self._read_scoped_vault_file(rel_path, allowed_paths=allowed_set)
             if date_from or date_to:
                 doc_date = extract_document_date(norm, content)
                 if not matches_date_range(doc_date, date_from, date_to):

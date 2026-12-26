@@ -1,4 +1,5 @@
 import type { App } from "obsidian";
+import { gunzipSync, gzipSync, strFromU8, strToU8 } from "fflate";
 import { describe, expect, it } from "vitest";
 import { isSafeDashboardPath, validateAnswerView } from "../../src/dashboard/contracts";
 import { bindCitationsAndEvidence } from "../../src/dashboard/adapter";
@@ -8,6 +9,7 @@ import { getEffectiveExcludeGlobs } from "../../src/dashboard/wiki-index";
 import { isPathInScope } from "../../src/mobile/scope";
 import { buildKnotesMobilePackage, stageAndCommitRelease, type PackageWriter } from "../../src/knotes-export/exporter";
 import { verifyAndReadKnotesPackage } from "../../src/knotes-export/reader";
+import { sha256BytesHex } from "../../src/sha256";
 
 describe("Round 1 adversarial review fixes (obsidian-vault-search)", () => {
   it("supports userIgnoreFilters exact file paths and /regex/ entries (H1)", () => {
@@ -165,5 +167,46 @@ describe("Round 1 adversarial review fixes (obsidian-vault-search)", () => {
     const verified = verifyAndReadKnotesPackage(pkg.currentJsonBytes, pkg.manifestBytes, pkg.files);
     expect(verified.wiki[0].aliases).toEqual(["별칭1", "별칭2"]);
     expect(verified.wiki[0].sourcePaths).toEqual(["1_Journal/daily/2026-12-16 업무일지.md"]);
+  });
+
+  it("rejects backslash, leading-whitespace, 9_System, and non-string doc paths in package reader", () => {
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const mutateDocPath = (badPath: unknown, options?: { excludePrefixes?: string[] }) => {
+      const pkg = buildKnotesMobilePackage(
+        [
+          {
+            path: "1_Journal/daily/2026-12-16 업무일지.md",
+            mtime: 1,
+            size: 100,
+            content: "---\ndate: 2026-12-16\n---\n본문 내용입니다. ".repeat(5),
+          },
+        ],
+        { releaseId: "r-path-check" },
+      );
+      const docs = JSON.parse(strFromU8(gunzipSync(pkg.files["docs.json.gz"]))) as Array<Record<string, unknown>>;
+      docs[0].path = badPath;
+      const newDocsBytes = gzipSync(strToU8(JSON.stringify(docs)));
+      const files = { ...pkg.files, "docs.json.gz": newDocsBytes };
+
+      const manifest = JSON.parse(decoder.decode(pkg.manifestBytes)) as {
+        files: Array<{ name: string; bytes: number; sha256: string }>;
+      };
+      const entry = manifest.files.find((f) => f.name === "docs.json.gz")!;
+      entry.bytes = newDocsBytes.byteLength;
+      entry.sha256 = sha256BytesHex(newDocsBytes);
+      const manifestBytes = encoder.encode(JSON.stringify(manifest));
+
+      const pointer = JSON.parse(decoder.decode(pkg.currentJsonBytes)) as { manifestSha256: string };
+      pointer.manifestSha256 = sha256BytesHex(manifestBytes);
+      const currentBytes = encoder.encode(JSON.stringify(pointer));
+
+      return () => verifyAndReadKnotesPackage(currentBytes, manifestBytes, files, options);
+    };
+
+    expect(mutateDocPath("folder\\.hidden\\secret.md")).toThrow(/UNSAFE_DOC_PATH/);
+    expect(mutateDocPath(" .hidden/secret.md")).toThrow(/UNSAFE_DOC_PATH/);
+    expect(mutateDocPath("9_System\\secret.md", { excludePrefixes: [] })).toThrow(/UNSAFE_DOC_PATH/);
+    expect(mutateDocPath(123)).toThrow(/UNSAFE_DOC_PATH/);
   });
 });

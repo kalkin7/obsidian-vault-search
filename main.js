@@ -17270,8 +17270,13 @@ var FORBIDDEN_DOC_FIELDS = /* @__PURE__ */ new Set(["body", "content", "fulltext
 var FORBIDDEN_CHUNK_FIELDS = /* @__PURE__ */ new Set(["body", "content", "fulltext", "rawtext", "markdown", "text", "title"]);
 var DEFAULT_MAX_COMPRESSED_BYTES = 64 * 1024 * 1024;
 var DEFAULT_MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024;
+function normalizeReaderPath(raw) {
+  return raw.replace(/\\/g, "/").trim();
+}
 function isSafeRelativePackagePath(path) {
-  return isSafeVaultRelativePath(path) && !isObsidianConfigPath(path) && !path.split("/").some((p) => p.startsWith(".")) && (path.split("/")[0]?.toLowerCase() ?? "") !== "9_system";
+  if (typeof path !== "string") return false;
+  const norm = normalizeReaderPath(path);
+  return isSafeVaultRelativePath(norm) && !isObsidianConfigPath(norm) && !norm.split("/").some((p) => p.startsWith(".")) && (norm.split("/")[0]?.toLowerCase() ?? "") !== "9_system";
 }
 function parseJsonBytes(bytes, label) {
   try {
@@ -17281,9 +17286,6 @@ function parseJsonBytes(bytes, label) {
       `INVALID_JSON:${label}:${err2 instanceof Error ? err2.message : String(err2)}`
     );
   }
-}
-function normalizeReaderPath(raw) {
-  return raw.replace(/\\/g, "/").trim();
 }
 function gunzipJsonChecked(bytes, label, maxUncompressed) {
   const chunks = [];

@@ -154,12 +154,18 @@ export interface VerifyPackageOptions {
   excludePrefixes?: string[];
 }
 
-function isSafeRelativePackagePath(path: string): boolean {
+function normalizeReaderPath(raw: string): string {
+  return raw.replace(/\\/g, "/").trim();
+}
+
+function isSafeRelativePackagePath(path: unknown): path is string {
+  if (typeof path !== "string") return false;
+  const norm = normalizeReaderPath(path);
   return (
-    isSafeVaultRelativePath(path) &&
-    !isObsidianConfigPath(path) &&
-    !path.split("/").some((p) => p.startsWith(".")) &&
-    (path.split("/")[0]?.toLowerCase() ?? "") !== "9_system"
+    isSafeVaultRelativePath(norm) &&
+    !isObsidianConfigPath(norm) &&
+    !norm.split("/").some((p) => p.startsWith(".")) &&
+    (norm.split("/")[0]?.toLowerCase() ?? "") !== "9_system"
   );
 }
 
@@ -171,10 +177,6 @@ function parseJsonBytes<T>(bytes: Uint8Array, label: string): T {
       `INVALID_JSON:${label}:${err instanceof Error ? err.message : String(err)}`,
     );
   }
-}
-
-function normalizeReaderPath(raw: string): string {
-  return raw.replace(/\\/g, "/").trim();
 }
 
 function gunzipJsonChecked<T>(
