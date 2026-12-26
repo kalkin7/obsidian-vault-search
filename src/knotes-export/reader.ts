@@ -173,6 +173,10 @@ function parseJsonBytes<T>(bytes: Uint8Array, label: string): T {
   }
 }
 
+function normalizeReaderPath(raw: string): string {
+  return raw.replace(/\\/g, "/").trim();
+}
+
 function gunzipJsonChecked<T>(
   bytes: Uint8Array,
   label: string,
@@ -187,7 +191,15 @@ function gunzipJsonChecked<T>(
     }
     chunks.push(chunk);
   });
-  gunzip.push(bytes, true);
+  const SLICE_SIZE = 1024;
+  if (bytes.byteLength === 0) {
+    gunzip.push(new Uint8Array(0), true);
+  } else {
+    for (let offset = 0; offset < bytes.byteLength; offset += SLICE_SIZE) {
+      const end = Math.min(bytes.byteLength, offset + SLICE_SIZE);
+      gunzip.push(bytes.subarray(offset, end), end >= bytes.byteLength);
+    }
+  }
   const inflated = new Uint8Array(total);
   let offset = 0;
   for (const ch of chunks) {
@@ -333,7 +345,10 @@ export function verifyAndReadKnotesPackage(
 
   const vecBytes = fileMap["vectors.i8"];
   const scaleBytes = fileMap["scales.f64le"];
-  const vecCount = manifest.counts.vectors;
+  const vecCount = manifest.counts?.vectors;
+  if (!Number.isInteger(vecCount) || vecCount < 0) {
+    throw new Error("INVALID_VECTOR_COUNT");
+  }
   if (vecBytes.byteLength !== KNOTES_VECTOR_DIM * vecCount) {
     throw new Error("VECTOR_BYTE_LENGTH_MISMATCH");
   }
@@ -368,7 +383,7 @@ export function verifyAndReadKnotesPackage(
     if (!isSafeRelativePackagePath(doc.path)) {
       throw new Error(`UNSAFE_DOC_PATH:${doc.path}`);
     }
-    const lower = doc.path.toLowerCase();
+    const lower = normalizeReaderPath(doc.path).toLowerCase();
     if (excludePrefixes.some((p) => lower.startsWith(p))) {
       throw new Error(`EXCLUDED_DOC_PATH_LEAK:${doc.path}`);
     }
@@ -384,11 +399,14 @@ export function verifyAndReadKnotesPackage(
     if (!docIds.has(w.docId)) {
       throw new Error(`DANGLING_WIKI_DOC_REF:${w.wikiId}`);
     }
-    for (const srcPath of w.sourcePaths || []) {
+    if (!Array.isArray(w.sourcePaths)) {
+      throw new Error("INVALID_ARRAY_PAYLOAD");
+    }
+    for (const srcPath of w.sourcePaths) {
       if (!isSafeRelativePackagePath(srcPath)) {
         throw new Error(`UNSAFE_WIKI_SOURCE_PATH:${srcPath}`);
       }
-      const lowerSrc = srcPath.toLowerCase();
+      const lowerSrc = normalizeReaderPath(srcPath).toLowerCase();
       if (excludePrefixes.some((p) => lowerSrc.startsWith(p))) {
         throw new Error(`EXCLUDED_WIKI_SOURCE_LEAK:${srcPath}`);
       }
@@ -412,7 +430,7 @@ export function verifyAndReadKnotesPackage(
     }
   }
 
-  if (terms?.tokenizerVersion !== manifest.tokenizerVersion) {
+  if (!Number.isInteger(manifest.tokenizerVersion) || terms?.tokenizerVersion !== manifest.tokenizerVersion) {
     throw new Error("TOKENIZER_VERSION_MISMATCH");
   }
 
@@ -429,11 +447,11 @@ export function verifyAndReadKnotesPackage(
     if (!docIds.has(link.fromDocId)) {
       throw new Error(`DANGLING_LINK_FROM:${link.fromDocId}`);
     }
-    if (link.status === "excluded" && link.targetDocId !== null) {
+    if (link.status === "excluded" && (link.targetDocId !== null || link.anchor !== null)) {
       throw new Error("EXCLUDED_LINK_TARGET_LEAK");
     }
-    if (link.status === "resolved" && link.targetDocId !== null && !docIds.has(link.targetDocId)) {
-      throw new Error(`DANGLING_LINK_TARGET:${link.targetDocId}`);
+    if (link.status === "resolved" && (link.targetDocId === null || !docIds.has(link.targetDocId))) {
+      throw new Error(`DANGLING_LINK_TARGET:${String(link.targetDocId)}`);
     }
   }
 

@@ -173,22 +173,25 @@ export function parseDashboardHistoryNote(
       headings: c.heading_path || [],
       excerpt: "",
     }));
-    const validated = validateAnswerView({
-      version: 1,
-      conversationId: `legacy-${legacy.created || "session"}`,
-      turnId,
-      question: msg.content,
-      grounding: citations.length > 0 ? "partial" : "insufficient",
-      asOf: null,
-      markdown: next.content || "내용 없음",
-      summary: [],
-      timeline: [],
-      comparison: [],
-      openItems: [],
-      citations,
-      relations: [],
-      warnings: uncertain ? [LEGACY_CITATION_WARNING] : [],
-    });
+    const validated = validateAnswerView(
+      {
+        version: 1,
+        conversationId: `legacy-${legacy.created || "session"}`,
+        turnId,
+        question: msg.content,
+        grounding: citations.length > 0 ? "partial" : "insufficient",
+        asOf: null,
+        markdown: next.content || "내용 없음",
+        summary: [],
+        timeline: [],
+        comparison: [],
+        openItems: [],
+        citations,
+        relations: [],
+        warnings: uncertain ? [LEGACY_CITATION_WARNING] : [],
+      },
+      { excludeGlobs: options.excludeGlobs },
+    );
     if (validated.view) {
       turns.push(validated.view);
     }

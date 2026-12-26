@@ -13767,22 +13767,25 @@ function parseDashboardHistoryNote(text, options = {}) {
       headings: c.heading_path || [],
       excerpt: ""
     }));
-    const validated = validateAnswerView({
-      version: 1,
-      conversationId: `legacy-${legacy.created || "session"}`,
-      turnId,
-      question: msg.content,
-      grounding: citations.length > 0 ? "partial" : "insufficient",
-      asOf: null,
-      markdown: next.content || "\uB0B4\uC6A9 \uC5C6\uC74C",
-      summary: [],
-      timeline: [],
-      comparison: [],
-      openItems: [],
-      citations,
-      relations: [],
-      warnings: uncertain ? [LEGACY_CITATION_WARNING] : []
-    });
+    const validated = validateAnswerView(
+      {
+        version: 1,
+        conversationId: `legacy-${legacy.created || "session"}`,
+        turnId,
+        question: msg.content,
+        grounding: citations.length > 0 ? "partial" : "insufficient",
+        asOf: null,
+        markdown: next.content || "\uB0B4\uC6A9 \uC5C6\uC74C",
+        summary: [],
+        timeline: [],
+        comparison: [],
+        openItems: [],
+        citations,
+        relations: [],
+        warnings: uncertain ? [LEGACY_CITATION_WARNING] : []
+      },
+      { excludeGlobs: options.excludeGlobs }
+    );
     if (validated.view) {
       turns.push(validated.view);
     }
@@ -15193,9 +15196,12 @@ var WikiDashboardView = class extends import_obsidian21.ItemView {
         () => this.owner.settings.excludeGlobs || []
       );
       this.wikiUnsubscribe = this.wikiIndex.onChange(() => {
+        this.previewRequestSeq++;
         this.previewCache.clear();
         if (this.section === "home" || this.section === "wiki" || this.section === "active") {
           this.renderCenterContent();
+        } else if (this.section === "ai" && this.selectedCitationId) {
+          this.renderRightPane();
         }
       });
       this.wikiIndex.subscribe();
@@ -15494,7 +15500,7 @@ var WikiDashboardView = class extends import_obsidian21.ItemView {
     const selectedPaths = resolveSelectedPaths(
       this.turns,
       this.scopeState.selectedKeys,
-      this.owner.settings.excludeGlobs || []
+      getEffectiveExcludeGlobs(this.app, this.owner.settings.excludeGlobs || [])
     );
     const hasDate = Boolean(this.scopeState.dateFrom || this.scopeState.dateTo);
     if (selectedPaths.length === 0 && this.scopeState.scope === "vault" && !hasDate) {
@@ -15565,14 +15571,6 @@ var WikiDashboardView = class extends import_obsidian21.ItemView {
       );
       return;
     }
-    const scopeCheck = canExecuteScopedQuery(this.scopeState, this.turns, {
-      supportsDashboardScope: this.supportsDashboardScope(),
-      excludeGlobs: this.owner.settings.excludeGlobs || []
-    });
-    if (!scopeCheck.allowed) {
-      this.statusTextEl?.setText(scopeCheck.reason || "\uC9C8\uBB38 \uBC94\uC704 \uC870\uAC74\uC744 \uD655\uC778\uD558\uC138\uC694.");
-      return;
-    }
     if (this.isSampleMode) {
       this.turns = [];
       this.conversationId = `dash-${Date.now()}`;
@@ -15580,8 +15578,23 @@ var WikiDashboardView = class extends import_obsidian21.ItemView {
       this.sessionTitle = "";
       this.activeTurnIndex = 0;
       this.turnCandidates.clear();
+      this.previewRequestSeq++;
       this.previewCache.clear();
+      this.scopeState = createDefaultScopeState();
+      this.selectedCitationId = null;
+      this.evidenceDrawerOpen = false;
       this.isSampleMode = false;
+    }
+    const scopeCheck = canExecuteScopedQuery(this.scopeState, this.turns, {
+      supportsDashboardScope: this.supportsDashboardScope(),
+      excludeGlobs: getEffectiveExcludeGlobs(
+        this.app,
+        this.owner.settings.excludeGlobs || []
+      )
+    });
+    if (!scopeCheck.allowed) {
+      this.statusTextEl?.setText(scopeCheck.reason || "\uC9C8\uBB38 \uBC94\uC704 \uC870\uAC74\uC744 \uD655\uC778\uD558\uC138\uC694.");
+      return;
     }
     this.draftQuery = "";
     if (this.inputEl) this.inputEl.value = "";
@@ -15716,7 +15729,11 @@ var WikiDashboardView = class extends import_obsidian21.ItemView {
     const sanitized = validateAnswerView(rawTurn, {
       excludeGlobs: effectiveExcludes
     });
-    const turn = sanitized.view ?? rawTurn;
+    if (!sanitized.view) {
+      this.statusTextEl?.setText("\uC800\uC7A5 \uAC00\uB2A5\uD55C \uADFC\uAC70\uAC00 \uC5C6\uC5B4 \uB178\uD2B8\uB97C \uC0DD\uC131\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      return;
+    }
+    const turn = sanitized.view;
     this.transientStateEl.empty();
     const box = this.transientStateEl.createDiv({ cls: "vs-dash-export-box" });
     const prepared = prepareNewNoteTarget(this.app, turn);
@@ -15929,6 +15946,7 @@ var WikiDashboardView = class extends import_obsidian21.ItemView {
       this.evidenceDrawerOpen = false;
       this.scopeState = createDefaultScopeState();
       this.turnCandidates.clear();
+      this.previewRequestSeq++;
       this.previewCache.clear();
       this.session?.clear();
       this.renderAll();
@@ -17264,6 +17282,9 @@ function parseJsonBytes(bytes, label) {
     );
   }
 }
+function normalizeReaderPath(raw) {
+  return raw.replace(/\\/g, "/").trim();
+}
 function gunzipJsonChecked(bytes, label, maxUncompressed) {
   const chunks = [];
   let total = 0;
@@ -17274,7 +17295,15 @@ function gunzipJsonChecked(bytes, label, maxUncompressed) {
     }
     chunks.push(chunk);
   });
-  gunzip.push(bytes, true);
+  const SLICE_SIZE = 1024;
+  if (bytes.byteLength === 0) {
+    gunzip.push(new Uint8Array(0), true);
+  } else {
+    for (let offset2 = 0; offset2 < bytes.byteLength; offset2 += SLICE_SIZE) {
+      const end = Math.min(bytes.byteLength, offset2 + SLICE_SIZE);
+      gunzip.push(bytes.subarray(offset2, end), end >= bytes.byteLength);
+    }
+  }
   const inflated = new Uint8Array(total);
   let offset = 0;
   for (const ch of chunks) {
@@ -17389,7 +17418,10 @@ function verifyAndReadKnotesPackage(currentJsonBytes, manifestBytes, fileMap, op
   }
   const vecBytes = fileMap["vectors.i8"];
   const scaleBytes = fileMap["scales.f64le"];
-  const vecCount = manifest.counts.vectors;
+  const vecCount = manifest.counts?.vectors;
+  if (!Number.isInteger(vecCount) || vecCount < 0) {
+    throw new Error("INVALID_VECTOR_COUNT");
+  }
   if (vecBytes.byteLength !== KNOTES_VECTOR_DIM * vecCount) {
     throw new Error("VECTOR_BYTE_LENGTH_MISMATCH");
   }
@@ -17421,7 +17453,7 @@ function verifyAndReadKnotesPackage(currentJsonBytes, manifestBytes, fileMap, op
     if (!isSafeRelativePackagePath(doc.path)) {
       throw new Error(`UNSAFE_DOC_PATH:${doc.path}`);
     }
-    const lower = doc.path.toLowerCase();
+    const lower = normalizeReaderPath(doc.path).toLowerCase();
     if (excludePrefixes.some((p) => lower.startsWith(p))) {
       throw new Error(`EXCLUDED_DOC_PATH_LEAK:${doc.path}`);
     }
@@ -17436,11 +17468,14 @@ function verifyAndReadKnotesPackage(currentJsonBytes, manifestBytes, fileMap, op
     if (!docIds.has(w.docId)) {
       throw new Error(`DANGLING_WIKI_DOC_REF:${w.wikiId}`);
     }
-    for (const srcPath of w.sourcePaths || []) {
+    if (!Array.isArray(w.sourcePaths)) {
+      throw new Error("INVALID_ARRAY_PAYLOAD");
+    }
+    for (const srcPath of w.sourcePaths) {
       if (!isSafeRelativePackagePath(srcPath)) {
         throw new Error(`UNSAFE_WIKI_SOURCE_PATH:${srcPath}`);
       }
-      const lowerSrc = srcPath.toLowerCase();
+      const lowerSrc = normalizeReaderPath(srcPath).toLowerCase();
       if (excludePrefixes.some((p) => lowerSrc.startsWith(p))) {
         throw new Error(`EXCLUDED_WIKI_SOURCE_LEAK:${srcPath}`);
       }
@@ -17459,7 +17494,7 @@ function verifyAndReadKnotesPackage(currentJsonBytes, manifestBytes, fileMap, op
       throw new Error(`INVALID_VECTOR_ROW:${ch.chunkId}`);
     }
   }
-  if (terms?.tokenizerVersion !== manifest.tokenizerVersion) {
+  if (!Number.isInteger(manifest.tokenizerVersion) || terms?.tokenizerVersion !== manifest.tokenizerVersion) {
     throw new Error("TOKENIZER_VERSION_MISMATCH");
   }
   if (wiki.length !== manifest.counts.wiki || docs.length !== manifest.counts.docs || chunks.length !== manifest.counts.chunks) {
@@ -17469,11 +17504,11 @@ function verifyAndReadKnotesPackage(currentJsonBytes, manifestBytes, fileMap, op
     if (!docIds.has(link.fromDocId)) {
       throw new Error(`DANGLING_LINK_FROM:${link.fromDocId}`);
     }
-    if (link.status === "excluded" && link.targetDocId !== null) {
+    if (link.status === "excluded" && (link.targetDocId !== null || link.anchor !== null)) {
       throw new Error("EXCLUDED_LINK_TARGET_LEAK");
     }
-    if (link.status === "resolved" && link.targetDocId !== null && !docIds.has(link.targetDocId)) {
-      throw new Error(`DANGLING_LINK_TARGET:${link.targetDocId}`);
+    if (link.status === "resolved" && (link.targetDocId === null || !docIds.has(link.targetDocId))) {
+      throw new Error(`DANGLING_LINK_TARGET:${String(link.targetDocId)}`);
     }
   }
   return {

@@ -268,7 +268,7 @@ def grep_vault(
                 for g in exclude_globs
             ):
                 continue
-            if allowed_paths is not None and rel not in allowed_paths:
+            if allowed_paths is not None and (rel not in allowed_paths or resolved_rel not in allowed_paths):
                 continue
             if include_globs and not (
                 any(glob_match(rel, g) for g in include_globs)

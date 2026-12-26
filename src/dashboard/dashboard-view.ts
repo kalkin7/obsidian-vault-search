@@ -459,9 +459,12 @@ export class WikiDashboardView
         () => this.owner.settings.excludeGlobs || [],
       );
       this.wikiUnsubscribe = this.wikiIndex.onChange(() => {
+        this.previewRequestSeq++;
         this.previewCache.clear();
         if (this.section === "home" || this.section === "wiki" || this.section === "active") {
           this.renderCenterContent();
+        } else if (this.section === "ai" && this.selectedCitationId) {
+          this.renderRightPane();
         }
       });
       this.wikiIndex.subscribe();
@@ -796,7 +799,7 @@ export class WikiDashboardView
     const selectedPaths = resolveSelectedPaths(
       this.turns,
       this.scopeState.selectedKeys,
-      this.owner.settings.excludeGlobs || [],
+      getEffectiveExcludeGlobs(this.app, this.owner.settings.excludeGlobs || []),
     );
     const hasDate = Boolean(this.scopeState.dateFrom || this.scopeState.dateTo);
     if (selectedPaths.length === 0 && this.scopeState.scope === "vault" && !hasDate) {
@@ -878,15 +881,6 @@ export class WikiDashboardView
       return;
     }
 
-    const scopeCheck = canExecuteScopedQuery(this.scopeState, this.turns, {
-      supportsDashboardScope: this.supportsDashboardScope(),
-      excludeGlobs: this.owner.settings.excludeGlobs || [],
-    });
-    if (!scopeCheck.allowed) {
-      this.statusTextEl?.setText(scopeCheck.reason || "질문 범위 조건을 확인하세요.");
-      return;
-    }
-
     if (this.isSampleMode) {
       this.turns = [];
       this.conversationId = `dash-${Date.now()}`;
@@ -894,8 +888,24 @@ export class WikiDashboardView
       this.sessionTitle = "";
       this.activeTurnIndex = 0;
       this.turnCandidates.clear();
+      this.previewRequestSeq++;
       this.previewCache.clear();
+      this.scopeState = createDefaultScopeState();
+      this.selectedCitationId = null;
+      this.evidenceDrawerOpen = false;
       this.isSampleMode = false;
+    }
+
+    const scopeCheck = canExecuteScopedQuery(this.scopeState, this.turns, {
+      supportsDashboardScope: this.supportsDashboardScope(),
+      excludeGlobs: getEffectiveExcludeGlobs(
+        this.app,
+        this.owner.settings.excludeGlobs || [],
+      ),
+    });
+    if (!scopeCheck.allowed) {
+      this.statusTextEl?.setText(scopeCheck.reason || "질문 범위 조건을 확인하세요.");
+      return;
     }
     this.draftQuery = "";
     if (this.inputEl) this.inputEl.value = "";
@@ -1046,7 +1056,11 @@ export class WikiDashboardView
     const sanitized = validateAnswerView(rawTurn, {
       excludeGlobs: effectiveExcludes,
     });
-    const turn = sanitized.view ?? rawTurn;
+    if (!sanitized.view) {
+      this.statusTextEl?.setText("저장 가능한 근거가 없어 노트를 생성할 수 없습니다.");
+      return;
+    }
+    const turn = sanitized.view;
     this.transientStateEl.empty();
     const box = this.transientStateEl.createDiv({ cls: "vs-dash-export-box" });
     const prepared = prepareNewNoteTarget(this.app, turn);
@@ -1278,6 +1292,7 @@ export class WikiDashboardView
       this.evidenceDrawerOpen = false;
       this.scopeState = createDefaultScopeState();
       this.turnCandidates.clear();
+      this.previewRequestSeq++;
       this.previewCache.clear();
       this.session?.clear();
       this.renderAll();

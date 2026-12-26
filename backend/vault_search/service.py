@@ -2049,7 +2049,7 @@ class SearchService:
         ]
         raw_text = str(outcome.get("text") or "")
         dashboard_payload: dict[str, Any] | None = None
-        if dashboard_meta and dashboard_meta.get("dashboard_version") == 1:
+        if dashboard_meta:
             allowed_list = dashboard_meta.get("allowed_paths")
             allowed_set = set(allowed_list) if isinstance(allowed_list, list) else None
             if allowed_set is not None:
@@ -2058,12 +2058,13 @@ class SearchService:
                     for s in sources
                     if s.file_path.replace("\\", "/").strip("/") in allowed_set
                 ]
-            raw_text, dashboard_payload = parse_and_validate_dashboard(
-                raw_text,
-                sources,
-                allowed_paths=allowed_set,
-                vault_root=self.config.vault_path,
-            )
+            if dashboard_meta.get("dashboard_version") == 1:
+                raw_text, dashboard_payload = parse_and_validate_dashboard(
+                    raw_text,
+                    sources,
+                    allowed_paths=allowed_set,
+                    vault_root=self.config.vault_path,
+                )
         answer, citations, warning = normalize_citations(raw_text, sources)
         if not answer:
             raise ServiceError("LLM_BAD_RESPONSE", "Provider returned an empty answer")
@@ -2129,7 +2130,7 @@ class SearchService:
         ]
         text = str(outcome.get("text") or "")
         dashboard_payload: dict[str, Any] | None = None
-        if dashboard_meta and dashboard_meta.get("dashboard_version") == 1:
+        if dashboard_meta:
             allowed_list = dashboard_meta.get("allowed_paths")
             allowed_set = set(allowed_list) if isinstance(allowed_list, list) else None
             if allowed_set is not None:
@@ -2138,12 +2139,13 @@ class SearchService:
                     for s in sources
                     if s.file_path.replace("\\", "/").strip("/") in allowed_set
                 ]
-            text, dashboard_payload = parse_and_validate_dashboard(
-                text,
-                sources,
-                allowed_paths=allowed_set,
-                vault_root=self.config.vault_path,
-            )
+            if dashboard_meta.get("dashboard_version") == 1:
+                text, dashboard_payload = parse_and_validate_dashboard(
+                    text,
+                    sources,
+                    allowed_paths=allowed_set,
+                    vault_root=self.config.vault_path,
+                )
         answer, citations, warning = normalize_citations(text, sources)
         if not answer:
             raise ServiceError("LLM_BAD_RESPONSE", "Provider returned an empty answer")
