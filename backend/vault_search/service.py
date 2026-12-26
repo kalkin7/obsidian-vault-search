@@ -25,6 +25,13 @@ from .agent_tools import (
     builtin_tool_definitions,
 )
 from .config import SUPPORTED_LLM_PROVIDERS, SearchConfig
+from .dashboard import (
+    build_dashboard_prompt_appendix,
+    extract_document_date,
+    filter_results_by_scope,
+    matches_date_range,
+    parse_and_validate_dashboard,
+)
 from .database import index_counts
 from .deep_answer import (  # pyright: ignore[reportMissingImports] — resolves fine (verified via basedpyright CLI); stale LSP module map
     DEEP_SYSTEM_PROMPT,
@@ -371,6 +378,7 @@ class SearchService:
             "pending_recovery_required": self.pending_recovery_warning is not None,
             "count_available": self._count_available,
             "capabilities": self.capabilities(),
+            "dashboard_v1": True,
             "index_validation_state": self.index_validation_state,
             "index_rebuild_required": self.index_rebuild_reason is not None,
             "index_problems": self.index_problems,
@@ -665,13 +673,41 @@ class SearchService:
         except ProviderError as exc:
             raise ServiceError(exc.code, exc.message) from exc
 
+        scope = params.get("scope")
+        selected_paths = params.get("selected_paths")
+        allowed_set = (
+            set(selected_paths)
+            if scope == "selected" and isinstance(selected_paths, list)
+            else None
+        )
+        date_from = params.get("date_from")
+        date_to = params.get("date_to")
+        dashboard_version = params.get("dashboard_version")
+        dashboard_meta = (
+            {
+                "dashboard_version": dashboard_version,
+                "allowed_paths": sorted(allowed_set) if allowed_set is not None else None,
+                "date_from": date_from,
+                "date_to": date_to,
+            }
+            if dashboard_version or allowed_set is not None or date_from or date_to
+            else None
+        )
+        system_prompt = DEEP_SYSTEM_PROMPT + (
+            build_dashboard_prompt_appendix(
+                sorted(allowed_set) if allowed_set is not None else None
+            )
+            if dashboard_version == 1
+            else ""
+        )
+
         def complete(
             messages: list[dict[str, str]],
             max_output_tokens: int,
             timeout_seconds: float,
         ):
             return provider.complete(
-                system=DEEP_SYSTEM_PROMPT,
+                system=system_prompt,
                 messages=messages,
                 max_output_tokens=max_output_tokens,
                 timeout_seconds=timeout_seconds,
@@ -684,19 +720,46 @@ class SearchService:
                 top_k=max(1, self.config.final_top_k or 40),
                 verbose=True,
             )
-            return list(outcome.results)
+            results = list(outcome.results)
+            if allowed_set is not None or date_from or date_to:
+                results = filter_results_by_scope(
+                    results,
+                    allowed_paths=allowed_set,
+                    date_from=date_from,
+                    date_to=date_to,
+                    vault_root=self.config.vault_path,
+                )
+            return results
 
         def do_read(rel_path: str) -> str:
-            return self._read_scoped_vault_file(rel_path)
+            norm = rel_path.replace("\\", "/").strip("/")
+            if allowed_set is not None and norm not in allowed_set:
+                raise ValueError(f"file is outside selected scope: {rel_path}")
+            content = self._read_scoped_vault_file(rel_path)
+            if date_from or date_to:
+                doc_date = extract_document_date(norm, content)
+                if not matches_date_range(doc_date, date_from, date_to):
+                    raise ValueError(f"file is outside selected date range: {rel_path}")
+            return content
 
         def do_grep(pattern: str, glob_pattern: str) -> list[dict[str, Any]]:
-            return grep_vault(
+            hits = grep_vault(
                 self.config.vault_path,
                 pattern,
                 glob_pattern,
                 include_globs=self.config.include_globs,
                 exclude_globs=self.config.exclude_globs,
+                allowed_paths=allowed_set,
             )
+            if allowed_set is not None or date_from or date_to:
+                hits = filter_results_by_scope(
+                    hits,
+                    allowed_paths=allowed_set,
+                    date_from=date_from,
+                    date_to=date_to,
+                    vault_root=self.config.vault_path,
+                )
+            return hits
 
         engine = DeepAnswerEngine(
             complete=complete,
@@ -713,6 +776,8 @@ class SearchService:
             max_turns=self.config.llm_deep_max_turns,
             max_tool_calls_per_turn=self.config.llm_deep_max_tool_calls_per_turn,
         )
+        if dashboard_meta is not None:
+            setattr(engine, "_dashboard_meta", dashboard_meta)
         return engine, provider
 
     def _deep_answer(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -736,7 +801,11 @@ class SearchService:
                 exc.message,
                 {"evidence": [source.evidence() for source in engine.sources]},
             ) from exc
-        return self._assemble_deep_result(outcome, provider)
+        return self._assemble_deep_result(
+            outcome,
+            provider,
+            dashboard_meta=getattr(engine, "_dashboard_meta", None),
+        )
 
     # ------------------------------------------------------------------
     # API agent extensions (MCP / skills / project rules / structured runs)
@@ -1134,7 +1203,11 @@ class SearchService:
                 try:
                     outcome = legacy_run.advance()
                     result = (
-                        self._assemble_deep_result(outcome, provider)
+                        self._assemble_deep_result(
+                            outcome,
+                            provider,
+                            dashboard_meta=getattr(legacy_run.engine, "_dashboard_meta", None),
+                        )
                         if outcome.get("status") == "complete"
                         else None
                     )
@@ -1250,6 +1323,26 @@ class SearchService:
         except ProviderError as exc:
             raise ServiceError(exc.code, exc.message) from exc
 
+        scope = params.get("scope")
+        selected_paths = params.get("selected_paths")
+        allowed_set = (
+            set(selected_paths)
+            if scope == "selected" and isinstance(selected_paths, list)
+            else None
+        )
+        date_from = params.get("date_from")
+        date_to = params.get("date_to")
+        dashboard_version = params.get("dashboard_version")
+        dashboard_meta = (
+            {
+                "dashboard_version": dashboard_version,
+                "allowed_paths": sorted(allowed_set) if allowed_set is not None else None,
+                "date_from": date_from,
+                "date_to": date_to,
+            }
+            if dashboard_version or allowed_set is not None or date_from or date_to
+            else None
+        )
         system_prompt = build_agent_system_prompt(
             project_rules=self.config.project_rules,
             skill_catalog_lines=(
@@ -1257,6 +1350,12 @@ class SearchService:
             ),
             has_mcp_tools=mcp_on,
             has_skills=skills_on,
+        ) + (
+            build_dashboard_prompt_appendix(
+                sorted(allowed_set) if allowed_set is not None else None
+            )
+            if dashboard_version == 1
+            else ""
         )
 
         def do_search(query_text: str) -> list[dict[str, Any]]:
@@ -1265,19 +1364,46 @@ class SearchService:
                 top_k=max(1, self.config.final_top_k or 40),
                 verbose=True,
             )
-            return list(outcome.results)
+            results = list(outcome.results)
+            if allowed_set is not None or date_from or date_to:
+                results = filter_results_by_scope(
+                    results,
+                    allowed_paths=allowed_set,
+                    date_from=date_from,
+                    date_to=date_to,
+                    vault_root=self.config.vault_path,
+                )
+            return results
 
         def do_read(rel_path: str) -> str:
-            return self._read_scoped_vault_file(rel_path)
+            norm = rel_path.replace("\\", "/").strip("/")
+            if allowed_set is not None and norm not in allowed_set:
+                raise ValueError(f"file is outside selected scope: {rel_path}")
+            content = self._read_scoped_vault_file(rel_path)
+            if date_from or date_to:
+                doc_date = extract_document_date(norm, content)
+                if not matches_date_range(doc_date, date_from, date_to):
+                    raise ValueError(f"file is outside selected date range: {rel_path}")
+            return content
 
         def do_grep(pattern: str, glob_pattern: str) -> list[dict[str, Any]]:
-            return grep_vault(
+            hits = grep_vault(
                 self.config.vault_path,
                 pattern,
                 glob_pattern,
                 include_globs=self.config.include_globs,
                 exclude_globs=self.config.exclude_globs,
+                allowed_paths=allowed_set,
             )
+            if allowed_set is not None or date_from or date_to:
+                hits = filter_results_by_scope(
+                    hits,
+                    allowed_paths=allowed_set,
+                    date_from=date_from,
+                    date_to=date_to,
+                    vault_root=self.config.vault_path,
+                )
+            return hits
 
         def complete_turn(**kwargs: Any):
             return provider.complete_with_tools(
@@ -1312,6 +1438,8 @@ class SearchService:
             max_tool_calls_per_turn=self.config.llm_deep_max_tool_calls_per_turn,
         )
         run.session_allowed = set(params.get("session_allowed_tools") or [])
+        if dashboard_meta is not None:
+            setattr(run, "_dashboard_meta", dashboard_meta)
         run.seed(list(params["conversation"]))
         try:
             self.run_registry.add(run)
@@ -1387,7 +1515,11 @@ class SearchService:
                     "expires_at": expires.isoformat(),
                     "calls": outcome["calls"],
                 }
-            result = self._assemble_agent_result(outcome, provider)
+            result = self._assemble_agent_result(
+                outcome,
+                provider,
+                dashboard_meta=getattr(run, "_dashboard_meta", None),
+            )
         except AgentRunError as exc:
             # Terminal must be published before live removal to avoid gap
             if exc.code in {"ANSWER_CANCELLED", "RUN_CANCELLED"}:
@@ -1713,6 +1845,15 @@ class SearchService:
             "m": params.get("max_context_chars", 0),
             "s": sorted(params.get("session_allowed_tools", []) or []),
         }
+        for key, field_name in (
+            ("dv", "dashboard_version"),
+            ("sc", "scope"),
+            ("sp", "selected_paths"),
+            ("df", "date_from"),
+            ("dt", "date_to"),
+        ):
+            if params.get(field_name) is not None:
+                data[key] = params[field_name]
         raw = _json.dumps(data, ensure_ascii=False, sort_keys=True).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
@@ -1870,11 +2011,23 @@ class SearchService:
         diagnostics, so the run declares which assembler applies.
         """
         if getattr(run, "assemble_mode", "") == "deep":
-            return self._assemble_deep_result(outcome, run.state.provider)
-        return self._assemble_agent_result(outcome, run.state.provider)
+            return self._assemble_deep_result(
+                outcome,
+                run.state.provider,
+                dashboard_meta=getattr(getattr(run, "engine", None), "_dashboard_meta", None),
+            )
+        return self._assemble_agent_result(
+            outcome,
+            run.state.provider,
+            dashboard_meta=getattr(run, "_dashboard_meta", None),
+        )
 
     def _assemble_deep_result(
-        self, outcome: dict[str, Any], provider: Any | None
+        self,
+        outcome: dict[str, Any],
+        provider: Any | None,
+        *,
+        dashboard_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Normalize a text-tool loop outcome into the answer payload.
 
@@ -1894,9 +2047,24 @@ class SearchService:
             )
             for item in list(outcome.get("sources") or [])
         ]
-        answer, citations, warning = normalize_citations(
-            str(outcome.get("text") or ""), sources
-        )
+        raw_text = str(outcome.get("text") or "")
+        dashboard_payload: dict[str, Any] | None = None
+        if dashboard_meta and dashboard_meta.get("dashboard_version") == 1:
+            allowed_list = dashboard_meta.get("allowed_paths")
+            allowed_set = set(allowed_list) if isinstance(allowed_list, list) else None
+            if allowed_set is not None:
+                sources = [
+                    s
+                    for s in sources
+                    if s.file_path.replace("\\", "/").strip("/") in allowed_set
+                ]
+            raw_text, dashboard_payload = parse_and_validate_dashboard(
+                raw_text,
+                sources,
+                allowed_paths=allowed_set,
+                vault_root=self.config.vault_path,
+            )
+        answer, citations, warning = normalize_citations(raw_text, sources)
         if not answer:
             raise ServiceError("LLM_BAD_RESPONSE", "Provider returned an empty answer")
         # Without any gathered evidence the model must not fall back to general
@@ -1906,7 +2074,7 @@ class SearchService:
             answer = "볼트에서 충분한 근거를 찾지 못했습니다."
         if len(answer) > 32000:
             raise ServiceError("ANSWER_TOO_LARGE", "Provider answer is too large")
-        return {
+        result_dict: dict[str, Any] = {
             "answer": answer,
             "citations": citations,
             "evidence": [source.evidence() for source in sources],
@@ -1923,9 +2091,16 @@ class SearchService:
                 **({"citation_warning": warning} if warning else {}),
             },
         }
+        if dashboard_payload is not None:
+            result_dict["dashboard"] = dashboard_payload
+        return result_dict
 
     def _assemble_agent_result(
-        self, outcome: dict[str, Any], provider: Any | None
+        self,
+        outcome: dict[str, Any],
+        provider: Any | None,
+        *,
+        dashboard_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         def _as_int(value: Any, default: int) -> int:
             try:
@@ -1953,6 +2128,22 @@ class SearchService:
             for item in sources_raw
         ]
         text = str(outcome.get("text") or "")
+        dashboard_payload: dict[str, Any] | None = None
+        if dashboard_meta and dashboard_meta.get("dashboard_version") == 1:
+            allowed_list = dashboard_meta.get("allowed_paths")
+            allowed_set = set(allowed_list) if isinstance(allowed_list, list) else None
+            if allowed_set is not None:
+                sources = [
+                    s
+                    for s in sources
+                    if s.file_path.replace("\\", "/").strip("/") in allowed_set
+                ]
+            text, dashboard_payload = parse_and_validate_dashboard(
+                text,
+                sources,
+                allowed_paths=allowed_set,
+                vault_root=self.config.vault_path,
+            )
         answer, citations, warning = normalize_citations(text, sources)
         if not answer:
             raise ServiceError("LLM_BAD_RESPONSE", "Provider returned an empty answer")
@@ -1982,7 +2173,7 @@ class SearchService:
             outcome.get("provider") or getattr(provider, "provider_id", "") or ""
         )
         model_name = str(outcome.get("model") or getattr(provider, "model", "") or "")
-        return {
+        result_dict: dict[str, Any] = {
             "answer": answer,
             "citations": citations,
             "evidence": [source.evidence() for source in sources],
@@ -2004,6 +2195,9 @@ class SearchService:
                 **({"citation_warning": warning} if warning else {}),
             },
         }
+        if dashboard_payload is not None:
+            result_dict["dashboard"] = dashboard_payload
+        return result_dict
 
     def _apply_search_config(self, params: dict[str, Any]) -> dict[str, Any]:
         integer_fields = {

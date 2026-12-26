@@ -1276,3 +1276,925 @@ input.vault-answer-task-checkbox:disabled {
   gap: 8px;
  }
 }
+
+/* =========================================================================
+ * Wiki Dashboard (strictly scoped to .vs-wiki-dashboard)
+ * ========================================================================= */
+.view-content:has(> .vs-wiki-dashboard) {
+ padding: 0;
+ overflow: hidden;
+}
+
+.vs-wiki-dashboard {
+ --vs-dash-left-width: 236px;
+ --vs-dash-right-width: 360px;
+ --vs-dash-accent: #7c67f0;
+ --vs-dash-accent-soft: color-mix(in srgb, #7c67f0 18%, transparent);
+ --vs-dash-mint: #38c994;
+ --vs-dash-mint-soft: color-mix(in srgb, #38c994 18%, transparent);
+ --vs-dash-gold-bg: rgba(217, 164, 65, 0.24);
+ --vs-dash-gold-border: #d9a441;
+ --vs-dash-warn: #f0b44c;
+ --vs-dash-bg: var(--background-primary);
+ --vs-dash-surface: var(--background-secondary);
+ --vs-dash-border: var(--background-modifier-border);
+ --vs-dash-text: var(--text-normal);
+ --vs-dash-muted: var(--text-muted);
+
+ display: grid;
+ grid-template-columns: var(--vs-dash-left-width) 5px minmax(0, 1fr) 5px var(--vs-dash-right-width);
+ height: 100%;
+ min-height: 0;
+ background: var(--vs-dash-bg);
+ color: var(--vs-dash-text);
+ font-family: var(--font-interface);
+ position: relative;
+ overflow: hidden;
+}
+
+.theme-light .vs-wiki-dashboard {
+ --vs-dash-accent: #5e47d4;
+ --vs-dash-accent-soft: rgba(94, 71, 212, 0.12);
+ --vs-dash-mint: #15805b;
+ --vs-dash-mint-soft: rgba(21, 128, 91, 0.12);
+ --vs-dash-gold-bg: rgba(245, 200, 92, 0.34);
+ --vs-dash-gold-border: #b88214;
+ --vs-dash-warn: #9a5f00;
+}
+
+.vs-wiki-dashboard[data-sidebar-collapsed="true"] {
+ grid-template-columns: minmax(0, 1fr) 5px var(--vs-dash-right-width);
+}
+.vs-wiki-dashboard[data-sidebar-collapsed="true"] .vs-dash-left,
+.vs-wiki-dashboard[data-sidebar-collapsed="true"] .vs-dash-resizer.is-left {
+ display: none;
+}
+
+.vs-wiki-dashboard[data-layout="two-column"] {
+ grid-template-columns: minmax(0, 1fr) 5px var(--vs-dash-right-width);
+}
+.vs-wiki-dashboard[data-layout="two-column"] .vs-dash-left,
+.vs-wiki-dashboard[data-layout="two-column"] .vs-dash-resizer.is-left {
+ display: none;
+}
+
+.vs-wiki-dashboard[data-layout="single-column"] {
+ grid-template-columns: minmax(0, 1fr);
+}
+.vs-wiki-dashboard[data-layout="single-column"] .vs-dash-left,
+.vs-wiki-dashboard[data-layout="single-column"] .vs-dash-resizer {
+ display: none;
+}
+.vs-wiki-dashboard[data-layout="single-column"] .vs-dash-right {
+ display: none;
+}
+.vs-wiki-dashboard[data-layout="single-column"][data-evidence-open="true"] .vs-dash-right {
+ display: flex;
+ position: absolute;
+ top: 0;
+ right: 0;
+ bottom: 0;
+ width: min(100%, 400px);
+ z-index: 20;
+ box-shadow: -8px 0 24px rgba(0, 0, 0, 0.28);
+}
+
+.vs-wiki-dashboard .vs-dash-left {
+ display: flex;
+ flex-direction: column;
+ gap: 12px;
+ padding: 14px 12px;
+ background: var(--vs-dash-surface);
+ border-right: 1px solid var(--vs-dash-border);
+ overflow-y: auto;
+}
+
+.vs-wiki-dashboard .vs-dash-brand {
+ display: flex;
+ align-items: center;
+ gap: 8px;
+ font-weight: 700;
+ font-size: 15px;
+}
+
+.vs-wiki-dashboard .vs-dash-brand-badge {
+ width: 24px;
+ height: 24px;
+ border-radius: 6px;
+ background: var(--vs-dash-accent);
+ color: #ffffff;
+ display: inline-flex;
+ align-items: center;
+ justify-content: center;
+ font-size: 13px;
+}
+
+.vs-wiki-dashboard button {
+ height: auto;
+ min-height: 0;
+ white-space: normal;
+ box-shadow: none;
+ font-family: inherit;
+ line-height: 1.45;
+ margin: 0;
+}
+
+.vs-wiki-dashboard .vs-dash-new-btn {
+ width: 100%;
+ padding: 8px 12px;
+ border-radius: 8px;
+ border: none;
+ background: var(--vs-dash-accent);
+ color: #ffffff;
+ font-weight: 600;
+ cursor: pointer;
+}
+
+.vs-wiki-dashboard .vs-dash-new-btn:hover,
+.vs-wiki-dashboard .vs-dash-send-btn:hover {
+ filter: brightness(1.08);
+}
+
+.vs-wiki-dashboard .vs-dash-nav {
+ display: flex;
+ flex-direction: column;
+ gap: 4px;
+}
+
+.vs-wiki-dashboard .vs-dash-recent {
+ display: flex;
+ flex-direction: column;
+ gap: 2px;
+ min-width: 0;
+}
+
+.vs-wiki-dashboard .vs-dash-nav-item,
+.vs-wiki-dashboard .vs-dash-recent-item {
+ display: flex;
+ align-items: center;
+ justify-content: flex-start;
+ text-align: left;
+ width: 100%;
+ padding: 8px 10px;
+ border-radius: 7px;
+ border: none;
+ background: transparent;
+ box-shadow: none;
+ color: var(--vs-dash-text);
+ cursor: pointer;
+ font-size: 13px;
+}
+
+.vs-wiki-dashboard .vs-dash-recent-item {
+ display: block;
+ white-space: nowrap;
+ overflow: hidden;
+ text-overflow: ellipsis;
+}
+
+.vs-wiki-dashboard .vs-dash-nav-item:hover,
+.vs-wiki-dashboard .vs-dash-recent-item:hover {
+ background: var(--background-modifier-hover);
+}
+
+.vs-wiki-dashboard .vs-dash-nav-item.is-active,
+.vs-wiki-dashboard .vs-dash-recent-item.is-active {
+ background: var(--vs-dash-accent-soft);
+ color: var(--vs-dash-accent);
+ font-weight: 600;
+}
+
+.vs-wiki-dashboard .vs-dash-section-label {
+ font-size: 11px;
+ font-weight: 600;
+ color: var(--vs-dash-muted);
+ margin: 8px 4px 4px;
+}
+
+.vs-wiki-dashboard .vs-dash-left-footer {
+ margin-top: auto;
+ padding-top: 8px;
+ border-top: 1px solid var(--vs-dash-border);
+}
+
+.vs-wiki-dashboard .vs-dash-sample-btn {
+ width: 100%;
+ padding: 6px 10px;
+ border-radius: 7px;
+ border: 1px solid var(--vs-dash-border);
+ background: transparent;
+ color: var(--vs-dash-muted);
+ font-size: 12px;
+ cursor: pointer;
+}
+
+.vs-wiki-dashboard .vs-dash-center {
+ display: flex;
+ flex-direction: column;
+ min-width: 0;
+ min-height: 0;
+ height: 100%;
+}
+
+.vs-wiki-dashboard .vs-dash-topbar {
+ display: flex;
+ align-items: center;
+ gap: 8px;
+ padding: 8px 16px;
+ border-bottom: 1px solid var(--vs-dash-border);
+}
+
+.vs-wiki-dashboard .vs-dash-status-text {
+ flex: 1;
+ font-size: 12px;
+ color: var(--vs-dash-muted);
+ overflow: hidden;
+ text-overflow: ellipsis;
+ white-space: nowrap;
+}
+
+.vs-wiki-dashboard .vs-dash-icon-btn {
+ background: transparent;
+ border: 1px solid var(--vs-dash-border);
+ border-radius: 6px;
+ color: var(--vs-dash-text);
+ padding: 5px 10px;
+ font-size: 12px;
+ cursor: pointer;
+ white-space: nowrap;
+}
+
+.vs-wiki-dashboard .vs-dash-icon-btn:hover,
+.vs-wiki-dashboard .vs-dash-nav-mini:hover,
+.vs-wiki-dashboard .vs-dash-sample-btn:hover,
+.vs-wiki-dashboard .vs-dash-cancel-btn:hover,
+.vs-wiki-dashboard .vs-dash-chip-btn:hover {
+ background: var(--background-modifier-hover);
+}
+
+.vs-wiki-dashboard .vs-dash-center-scroll {
+ flex: 1;
+ overflow-y: auto;
+ padding: 20px 24px;
+ display: flex;
+ flex-direction: column;
+ gap: 16px;
+ min-height: 0;
+}
+
+.vs-wiki-dashboard .vs-dash-kicker {
+ font-size: 12px;
+ color: var(--vs-dash-accent);
+ font-weight: 600;
+}
+
+.vs-wiki-dashboard .vs-dash-title,
+.vs-wiki-dashboard .vs-dash-question-title {
+ margin: 4px 0 0;
+ font-size: 20px;
+ line-height: 1.35;
+}
+
+.vs-wiki-dashboard .vs-dash-tabs {
+ display: flex;
+ gap: 4px;
+ border-bottom: 1px solid var(--vs-dash-border);
+ flex-wrap: wrap;
+}
+
+.vs-wiki-dashboard .vs-dash-tab {
+ padding: 8px 14px;
+ border: none;
+ border-bottom: 2px solid transparent;
+ border-radius: 0;
+ background: transparent;
+ box-shadow: none;
+ color: var(--vs-dash-muted);
+ font-size: 13px;
+ cursor: pointer;
+ white-space: nowrap;
+}
+
+.vs-wiki-dashboard .vs-dash-tab:hover {
+ color: var(--vs-dash-text);
+ background: transparent;
+}
+
+.vs-wiki-dashboard .vs-dash-tab.is-active {
+ color: var(--vs-dash-text);
+ border-bottom-color: var(--vs-dash-accent);
+ font-weight: 600;
+}
+
+.vs-wiki-dashboard .vs-dash-summary-card {
+ background: var(--vs-dash-surface);
+ border: 1px solid var(--vs-dash-border);
+ border-radius: 10px;
+ padding: 14px 16px;
+ display: flex;
+ flex-direction: column;
+ gap: 8px;
+}
+
+.vs-wiki-dashboard .vs-dash-summary-top {
+ display: flex;
+ align-items: center;
+ justify-content: space-between;
+ gap: 8px;
+}
+
+.vs-wiki-dashboard .vs-dash-status-badge {
+ display: inline-flex;
+ align-items: center;
+ padding: 2px 9px;
+ border-radius: 999px;
+ font-size: 12px;
+ font-weight: 600;
+}
+
+.vs-wiki-dashboard .vs-dash-status-badge.is-supported {
+ background: var(--vs-dash-mint-soft);
+ color: var(--vs-dash-mint);
+}
+
+.vs-wiki-dashboard .vs-dash-status-badge.is-partial {
+ background: var(--vs-dash-gold-bg);
+ color: var(--vs-dash-warn);
+}
+
+.vs-wiki-dashboard .vs-dash-status-badge.is-insufficient {
+ background: var(--background-modifier-hover);
+ color: var(--vs-dash-muted);
+}
+
+.vs-wiki-dashboard .vs-dash-asof {
+ font-size: 12px;
+ color: var(--vs-dash-muted);
+}
+
+.vs-wiki-dashboard .vs-dash-conclusion {
+ font-size: 16px;
+ font-weight: 600;
+}
+
+.vs-wiki-dashboard .vs-dash-answer-body {
+ font-size: 14px;
+ line-height: 1.65;
+}
+
+.vs-wiki-dashboard .vs-dash-progress {
+ display: flex;
+ flex-direction: column;
+ gap: 8px;
+}
+
+.vs-wiki-dashboard .vs-dash-progress-head {
+ display: flex;
+ align-items: baseline;
+ justify-content: space-between;
+}
+
+.vs-wiki-dashboard .vs-dash-progress-head h3 {
+ margin: 0;
+ font-size: 14px;
+}
+
+.vs-wiki-dashboard .vs-dash-progress-row {
+ display: flex;
+ align-items: center;
+ gap: 10px;
+ padding: 8px 10px;
+ border-radius: 8px;
+ border: 1px solid var(--vs-dash-border);
+ background: var(--vs-dash-surface);
+}
+
+.vs-wiki-dashboard .vs-dash-progress-date {
+ font-size: 12px;
+ color: var(--vs-dash-muted);
+ font-variant-numeric: tabular-nums;
+ flex: 0 0 auto;
+}
+
+.vs-wiki-dashboard .vs-dash-progress-text {
+ flex: 1;
+ font-size: 13px;
+}
+
+.vs-wiki-dashboard .vs-dash-cite-btn {
+ display: inline-flex;
+ align-items: center;
+ justify-content: center;
+ min-width: 22px;
+ height: 22px;
+ padding: 0 6px;
+ margin: 0 2px;
+ border-radius: 6px;
+ border: 1px solid var(--vs-dash-border);
+ background: var(--vs-dash-accent-soft);
+ color: var(--vs-dash-accent);
+ font-size: 11px;
+ font-weight: 700;
+ cursor: pointer;
+}
+
+.vs-wiki-dashboard .vs-dash-cite-btn.is-active {
+ background: var(--vs-dash-accent);
+ color: #ffffff;
+ border-color: var(--vs-dash-accent);
+}
+
+.vs-wiki-dashboard .vs-dash-warnings {
+ display: flex;
+ flex-direction: column;
+ gap: 4px;
+ padding: 10px 12px;
+ border-left: 3px solid var(--vs-dash-warn);
+ background: var(--vs-dash-gold-bg);
+ border-radius: 6px;
+ font-size: 12.5px;
+}
+
+.vs-wiki-dashboard .vs-dash-table-scroll {
+ overflow-x: auto;
+ max-width: 100%;
+}
+
+.vs-wiki-dashboard .vs-dash-table {
+ width: 100%;
+ border-collapse: collapse;
+ font-size: 13px;
+}
+
+.vs-wiki-dashboard .vs-dash-table th,
+.vs-wiki-dashboard .vs-dash-table td {
+ border: 1px solid var(--vs-dash-border);
+ padding: 8px 10px;
+ text-align: left;
+}
+
+.vs-wiki-dashboard .vs-dash-composer {
+ padding: 12px 16px;
+ border-top: 1px solid var(--vs-dash-border);
+ background: var(--vs-dash-surface);
+ display: flex;
+ flex-direction: column;
+ gap: 8px;
+}
+
+.vs-wiki-dashboard .vs-dash-input {
+ width: 100%;
+ min-height: 54px;
+ line-height: 1.5;
+ resize: none;
+ border-radius: 8px;
+ border: 1px solid var(--vs-dash-border);
+ background: var(--vs-dash-bg);
+ color: var(--vs-dash-text);
+ padding: 8px 10px;
+ font-size: 13.5px;
+ font-family: inherit;
+}
+
+.vs-wiki-dashboard .vs-dash-composer-actions {
+ display: flex;
+ align-items: center;
+ gap: 8px;
+}
+
+.vs-wiki-dashboard .vs-dash-composer-hint {
+ flex: 1;
+ font-size: 11px;
+ color: var(--vs-dash-muted);
+}
+
+.vs-wiki-dashboard .vs-dash-send-btn {
+ padding: 6px 14px;
+ border-radius: 7px;
+ border: none;
+ background: var(--vs-dash-accent);
+ color: #ffffff;
+ font-weight: 600;
+ cursor: pointer;
+}
+
+.vs-wiki-dashboard .vs-dash-cancel-btn {
+ padding: 6px 12px;
+ border-radius: 7px;
+ border: 1px solid var(--vs-dash-border);
+ background: transparent;
+ color: var(--vs-dash-text);
+ cursor: pointer;
+}
+
+.vs-wiki-dashboard .vs-dash-right {
+ display: flex;
+ flex-direction: column;
+ gap: 10px;
+ padding: 14px;
+ background: var(--vs-dash-surface);
+ border-left: 1px solid var(--vs-dash-border);
+ overflow-y: auto;
+ min-height: 0;
+}
+
+.vs-wiki-dashboard .vs-dash-right-head {
+ display: flex;
+ align-items: center;
+ gap: 8px;
+}
+
+.vs-wiki-dashboard .vs-dash-right-title {
+ margin: 0;
+ font-size: 14px;
+ flex: 1;
+}
+
+.vs-wiki-dashboard .vs-dash-cite-counter {
+ font-size: 12px;
+ padding: 2px 8px;
+ border-radius: 999px;
+ background: var(--background-modifier-hover);
+ color: var(--vs-dash-text);
+}
+
+.vs-wiki-dashboard .vs-dash-note-list {
+ display: flex;
+ flex-direction: column;
+ gap: 10px;
+}
+
+.vs-wiki-dashboard .vs-dash-evidence-list {
+ display: flex;
+ flex-direction: column;
+ gap: 10px;
+}
+
+.vs-wiki-dashboard .vs-dash-evidence-item,
+.vs-wiki-dashboard .vs-dash-note-card {
+ height: auto;
+ width: 100%;
+ display: flex;
+ flex-direction: column;
+ align-items: flex-start;
+ justify-content: flex-start;
+ text-align: left;
+ padding: 12px 14px;
+ gap: 6px;
+ white-space: normal;
+ border-radius: 10px;
+ border: 1px solid var(--vs-dash-border);
+ background: var(--vs-dash-surface);
+ color: var(--vs-dash-text);
+ cursor: pointer;
+}
+
+.vs-wiki-dashboard .vs-dash-evidence-item:hover,
+.vs-wiki-dashboard .vs-dash-note-card:hover {
+ border-color: var(--vs-dash-accent);
+ background: var(--vs-dash-surface);
+}
+
+.vs-wiki-dashboard .vs-dash-evidence-meta,
+.vs-wiki-dashboard .vs-dash-preview-meta,
+.vs-wiki-dashboard .vs-dash-muted {
+ font-size: 12px;
+ color: var(--vs-dash-muted);
+ text-align: left;
+ width: 100%;
+}
+
+.vs-wiki-dashboard .vs-dash-evidence-title,
+.vs-wiki-dashboard .vs-dash-note-title {
+ font-size: 13.5px;
+ font-weight: 600;
+ text-align: left;
+ width: 100%;
+}
+
+.vs-wiki-dashboard .vs-dash-evidence-excerpt {
+ font-size: 12.5px;
+ color: var(--vs-dash-text);
+ line-height: 1.45;
+ white-space: normal;
+ word-break: keep-all;
+ overflow-wrap: anywhere;
+ text-align: left;
+ width: 100%;
+}
+
+.vs-wiki-dashboard .vs-dash-evidence-nav {
+ display: flex;
+ gap: 6px;
+}
+
+.vs-wiki-dashboard .vs-dash-nav-mini {
+ padding: 4px 10px;
+ border-radius: 6px;
+ border: 1px solid var(--vs-dash-border);
+ background: transparent;
+ color: var(--vs-dash-text);
+ font-size: 12px;
+ cursor: pointer;
+ white-space: nowrap;
+}
+
+.vs-wiki-dashboard .vs-dash-preview-title {
+ margin: 0;
+ font-size: 15px;
+}
+
+.vs-wiki-dashboard .vs-dash-preview-body {
+ display: flex;
+ flex-direction: column;
+ gap: 6px;
+ font-size: 13px;
+ line-height: 1.55;
+}
+
+.vs-wiki-dashboard .vs-dash-preview-line {
+ padding: 4px 6px;
+ border-radius: 5px;
+ white-space: pre-wrap;
+ overflow-wrap: anywhere;
+}
+
+.vs-wiki-dashboard .vs-dash-highlight {
+ background: var(--vs-dash-gold-bg);
+ border-left: 3px solid var(--vs-dash-gold-border);
+ font-weight: 500;
+}
+
+.vs-wiki-dashboard .vs-dash-open-note-btn {
+ margin-top: 8px;
+ padding: 8px 12px;
+ border-radius: 8px;
+ border: 1px solid var(--vs-dash-border);
+ background: var(--background-modifier-hover);
+ color: var(--vs-dash-text);
+ font-weight: 600;
+ cursor: pointer;
+}
+
+.vs-wiki-dashboard .vs-dash-rel-row {
+ display: flex;
+ justify-content: space-between;
+ align-items: center;
+ gap: 8px;
+ padding: 8px 10px;
+ border: 1px solid var(--vs-dash-border);
+ border-radius: 7px;
+ font-size: 13px;
+}
+
+.vs-wiki-dashboard .vs-dash-rel-kind {
+ font-size: 11px;
+ padding: 2px 7px;
+ border-radius: 999px;
+ background: var(--vs-dash-accent-soft);
+ color: var(--vs-dash-accent);
+}
+
+.vs-wiki-dashboard .vs-dash-chip-btn {
+ padding: 7px 12px;
+ border-radius: 999px;
+ border: 1px solid var(--vs-dash-border);
+ background: transparent;
+ color: var(--vs-dash-text);
+ font-size: 12.5px;
+ cursor: pointer;
+}
+
+.vs-wiki-dashboard .vs-dash-quick-row {
+ display: flex;
+ flex-wrap: wrap;
+ gap: 8px;
+}
+
+.vs-wiki-dashboard .vs-dash-empty-box {
+ display: flex;
+ flex-direction: column;
+ gap: 8px;
+ padding: 16px;
+ border-radius: 10px;
+ border: 1px dashed var(--vs-dash-border);
+}
+
+.vs-wiki-dashboard .vs-dash-select {
+ max-width: 180px;
+ height: 32px;
+ padding: 4px 8px;
+ border-radius: 6px;
+ border: 1px solid var(--vs-dash-border);
+ background: var(--vs-dash-bg);
+ color: var(--vs-dash-text);
+ font-size: 12px;
+}
+
+.vs-wiki-dashboard .vs-dash-transient {
+ padding: 0 16px;
+}
+
+.vs-wiki-dashboard .vs-dash-approval-wrap {
+ margin: 8px 0;
+ display: flex;
+ flex-direction: column;
+ gap: 8px;
+}
+
+.vs-wiki-dashboard .vs-dash-error-box {
+ display: flex;
+ align-items: center;
+ justify-content: space-between;
+ gap: 10px;
+ margin: 8px 0;
+ padding: 8px 12px;
+ border-radius: 8px;
+ border-left: 3px solid var(--color-red, #e05252);
+ background: var(--background-modifier-hover);
+ font-size: 12.5px;
+}
+
+.vs-wiki-dashboard .vs-dash-stat-grid {
+ display: grid;
+ grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+ gap: 10px;
+}
+
+.vs-wiki-dashboard .vs-dash-stat-card {
+ height: auto;
+ width: 100%;
+ display: flex;
+ flex-direction: column;
+ align-items: flex-start;
+ justify-content: flex-start;
+ text-align: left;
+ gap: 6px;
+ padding: 14px 16px;
+ border-radius: 10px;
+ border: 1px solid var(--vs-dash-border);
+ background: var(--vs-dash-surface);
+ color: var(--vs-dash-text);
+ cursor: pointer;
+}
+
+.vs-wiki-dashboard .vs-dash-stat-card:hover {
+ border-color: var(--vs-dash-accent);
+ background: var(--vs-dash-surface);
+}
+
+.vs-wiki-dashboard .vs-dash-stat-value {
+ font-size: 22px;
+ font-weight: 700;
+ font-variant-numeric: tabular-nums;
+}
+
+.vs-wiki-dashboard .vs-dash-stat-label {
+ font-size: 12px;
+ color: var(--vs-dash-muted);
+}
+
+.vs-wiki-dashboard .vs-dash-filter-row {
+ display: flex;
+ flex-wrap: wrap;
+ gap: 8px;
+ align-items: center;
+}
+
+.vs-wiki-dashboard .vs-dash-filter-input {
+ flex: 1;
+ min-width: 160px;
+ height: 32px;
+ padding: 5px 10px;
+ border-radius: 6px;
+ border: 1px solid var(--vs-dash-border);
+ background: var(--vs-dash-bg);
+ color: var(--vs-dash-text);
+ font-size: 12.5px;
+}
+
+.vs-wiki-dashboard .vs-dash-note-head,
+.vs-wiki-dashboard .vs-dash-badge-row {
+ display: flex;
+ flex-wrap: wrap;
+ align-items: center;
+ justify-content: flex-start;
+ gap: 6px;
+ width: 100%;
+ text-align: left;
+}
+
+.vs-wiki-dashboard .vs-dash-note-head .vs-dash-note-title {
+ width: auto;
+}
+
+.vs-wiki-dashboard .vs-dash-badge {
+ font-size: 11px;
+ font-weight: 600;
+ padding: 2px 7px;
+ border-radius: 999px;
+ background: var(--background-modifier-hover);
+ color: var(--vs-dash-muted);
+}
+
+.vs-wiki-dashboard .vs-dash-badge.is-mint {
+ background: var(--vs-dash-mint-soft);
+ color: var(--vs-dash-mint);
+}
+
+.vs-wiki-dashboard .vs-dash-badge.is-warn {
+ background: var(--vs-dash-gold-bg);
+ color: var(--vs-dash-warn);
+}
+
+.vs-wiki-dashboard .vs-dash-scope-bar {
+ display: flex;
+ flex-wrap: wrap;
+ align-items: center;
+ gap: 8px;
+ padding: 4px 16px;
+ font-size: 12px;
+}
+
+.vs-wiki-dashboard .vs-dash-scope-summary {
+ font-weight: 600;
+ color: var(--vs-dash-accent);
+}
+
+.vs-wiki-dashboard .vs-dash-note-link-btn {
+ background: transparent;
+ border: none;
+ padding: 0;
+ color: var(--vs-dash-text);
+ font-weight: 600;
+ cursor: pointer;
+ text-align: left;
+}
+
+.vs-wiki-dashboard .vs-dash-undated-group {
+ margin-top: 8px;
+ display: flex;
+ flex-direction: column;
+ gap: 6px;
+}
+
+.vs-wiki-dashboard .vs-dash-export-box {
+ display: flex;
+ flex-direction: column;
+ gap: 8px;
+ margin: 8px 0;
+ padding: 10px 12px;
+ border-radius: 8px;
+ border: 1px solid var(--vs-dash-border);
+ background: var(--vs-dash-surface);
+ font-size: 12.5px;
+}
+
+.vs-wiki-dashboard .vs-dash-export-title {
+ font-weight: 600;
+}
+
+.vs-wiki-dashboard .vs-dash-export-actions {
+ display: flex;
+ flex-wrap: wrap;
+ gap: 6px;
+}
+
+.vs-wiki-dashboard .vs-dash-resizer {
+ width: 5px;
+ cursor: col-resize;
+ background: transparent;
+ transition: background 0.15s ease;
+}
+
+.vs-wiki-dashboard .vs-dash-resizer:hover,
+.vs-wiki-dashboard .vs-dash-resizer:focus-visible {
+ background: var(--vs-dash-accent-soft);
+ outline: none;
+}
+
+.vs-wiki-dashboard .vs-dash-date-input {
+ height: 32px;
+ padding: 4px 6px;
+ border-radius: 6px;
+ border: 1px solid var(--vs-dash-border);
+ background: var(--vs-dash-bg);
+ color: var(--vs-dash-text);
+ font-size: 12px;
+}
+
+.vs-wiki-dashboard .vs-dash-bookmark-card {
+ display: flex;
+ align-items: center;
+ gap: 8px;
+}
+
+.vs-wiki-dashboard .vs-dash-bookmark-card .vs-dash-note-card {
+ flex: 1;
+}
+
+.vs-wiki-dashboard .vs-dash-nav-mini.is-active {
+ background: var(--vs-dash-accent-soft);
+ color: var(--vs-dash-accent);
+ border-color: var(--vs-dash-accent);
+}

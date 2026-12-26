@@ -24,6 +24,7 @@ import {
   migrateModelId,
   reasoningEffortLevels,
   VIEW_TYPE_VAULT_AI_SEARCH,
+  VIEW_TYPE_WIKI_DASHBOARD,
 } from "./constants";
 import { McpServerEditorModal } from "./mcp-server-modal";
 import {
@@ -53,6 +54,14 @@ import { selectedTextQuery } from "./search-session";
 import { confirmRuntimeInstall } from "./runtime-install-modal";
 import { selectRuntime } from "./runtime-selection";
 import { VaultSearchItemView } from "./search-item-view";
+import {
+  WikiDashboardView,
+  type AiStatusViewSubscriber,
+} from "./dashboard/dashboard-view";
+import { diagnoseSeekStore } from "./knotes-export/seek-diagnostics";
+import { previewKnotesExport } from "./knotes-export/exporter";
+import { publishVaultToKnotesMobile } from "./knotes-export/publisher";
+import { getEffectiveExcludeGlobs } from "./dashboard/wiki-index";
 import {
   createSessionId,
   getGeminiApiKey,
@@ -146,6 +155,7 @@ export default class VaultSearchPlugin extends Plugin {
   private startupConfigSanitized = false;
   private searchModal: VaultSearchModal | null = null;
   private readonly aiSearchViews = new Set<VaultSearchItemView>();
+  private readonly dashboardViews = new Set<AiStatusViewSubscriber>();
   /** Unified FIFO serialization boundary for debounced settings applies, manual applies, and transactions. */
   private settingsQueue: Promise<void> = Promise.resolve();
   /** Debounce handle for auto-applying settings-tab edits. */
@@ -171,6 +181,7 @@ export default class VaultSearchPlugin extends Plugin {
   agentIntegration: AgentIntegrationStatus | null = null;
   lastMobileExportStatus: MobileExportStatus | null = null;
   private manualMobileExportInFlight = false;
+  private knotesMobilePublishInFlight = false;
   private _unloaded = false;
   private _agentIntegrationTask: Promise<void> | null = null;
 
@@ -300,6 +311,10 @@ export default class VaultSearchPlugin extends Plugin {
     this.registerView(
       VIEW_TYPE_VAULT_AI_SEARCH,
       (leaf) => new VaultSearchItemView(leaf, this),
+    );
+    this.registerView(
+      VIEW_TYPE_WIKI_DASHBOARD,
+      (leaf) => new WikiDashboardView(leaf, this),
     );
     const ribbonIcon = this.addRibbonIcon(
       ICON_LIGHTNING,
@@ -779,6 +794,7 @@ export default class VaultSearchPlugin extends Plugin {
       throw err;
     }
     for (const view of this.aiSearchViews) view.refreshModelSelector();
+    this.dashboardViews?.forEach((view) => view.refreshModelSelector());
   }
 
   /** Models the AI search footer offers: the chosen model (if any) plus
@@ -886,6 +902,7 @@ export default class VaultSearchPlugin extends Plugin {
         .catch(() => undefined);
     }
     for (const view of this.aiSearchViews) view.refreshModelSelector();
+    this.dashboardViews?.forEach((view) => view.refreshModelSelector());
     if (options?.notify ?? true) {
       new Notice(
         provider === previousProvider
@@ -948,6 +965,7 @@ export default class VaultSearchPlugin extends Plugin {
         .catch(() => undefined);
     }
     for (const view of this.aiSearchViews) view.refreshModelSelector();
+    this.dashboardViews?.forEach((view) => view.refreshModelSelector());
   }
 
   /** Star/unstar a model from the settings list. Persists immediately (hot)
@@ -1027,6 +1045,7 @@ export default class VaultSearchPlugin extends Plugin {
         .catch(() => undefined);
     }
     for (const view of this.aiSearchViews) view.refreshModelSelector();
+    this.dashboardViews?.forEach((view) => view.refreshModelSelector());
   }
 
   /** Create the single stable draft proxy the settings tab edits. Any later
@@ -1157,6 +1176,7 @@ export default class VaultSearchPlugin extends Plugin {
         await this.mobileBackend?.reloadSnapshot().catch(() => undefined);
       }
       for (const view of this.aiSearchViews) view.refreshModelSelector();
+      this.dashboardViews?.forEach((view) => view.refreshModelSelector());
       return;
     }
     if (
@@ -1224,6 +1244,7 @@ export default class VaultSearchPlugin extends Plugin {
       // line refreshes in place via backend status events; the panel model
       // selector is the only part that must rebuild.
       for (const view of this.aiSearchViews) view.refreshModelSelector();
+      this.dashboardViews?.forEach((view) => view.refreshModelSelector());
     }
   }
 
@@ -1752,6 +1773,104 @@ export default class VaultSearchPlugin extends Plugin {
       callback: () => void this.openAiSearchPanel(),
     });
     this.addCommand({
+      id: "open-wiki-dashboard",
+      name: "Wiki Dashboard 열기",
+      callback: () => void this.openWikiDashboard(),
+    });
+    this.addCommand({
+      id: "knotes-diagnose-seek",
+      name: "K_Notes Mobile: Seek 인덱스 진단 (100개 샘플)",
+      callback: () => {
+        if (this.isMobileMode) {
+          new Notice("이 명령은 PC 데스크톱에서만 실행할 수 있습니다.");
+          return;
+        }
+        void diagnoseSeekStore(this.app, {
+          includeGlobs: this.settings.includeGlobs,
+          excludeGlobs: getEffectiveExcludeGlobs(
+            this.app,
+            this.settings.excludeGlobs || [],
+          ),
+        }).then((report) => {
+          console.info("[knotes-seek-diagnostic]", report);
+          const msg = report.available
+            ? `Seek 진단: 샘플 ${report.sampledCount} · 정상 벡터 ${report.validVectorCount} · 키워드만 ${report.lexicalOnlyCount} · 누락/null ${report.unexplainedNullCount} · 오류 ${report.invalidRecordCount} · 발행 가능: ${report.publishSafe ? "예" : `아니오(${report.reason})`}`
+            : "Seek 플러그인을 사용할 수 없습니다.";
+          new Notice(msg, 10000);
+        });
+      },
+    });
+    this.addCommand({
+      id: "knotes-export-mobile-preview",
+      name: "K_Notes Mobile: 패키지 내보내기 미리보기",
+      callback: () => {
+        if (this.isMobileMode) {
+          new Notice("이 명령은 PC 데스크톱에서만 실행할 수 있습니다.");
+          return;
+        }
+        void (async () => {
+          const files = this.app.vault.getMarkdownFiles();
+          const docs = files.map((f) => ({
+            path: f.path,
+            content: "",
+            mtime: f.stat?.mtime ?? 0,
+            size: f.stat?.size ?? 0,
+          }));
+          const preview = previewKnotesExport(docs, {
+            excludeGlobs: getEffectiveExcludeGlobs(
+              this.app,
+              this.settings.excludeGlobs || [],
+            ),
+          });
+          console.info("[knotes-mobile-export-preview]", preview);
+          new Notice(
+            `모바일 발행 미리보기: 대상 ${preview.eligibleDocs} (위키 ${preview.wikiDocs} · 원본 ${preview.sourceDocs}) · 제외 ${preview.excludedDocs} · 예상 ${Math.ceil(preview.estimatedBytes / 1024)} KiB`,
+            10000,
+          );
+        })();
+      },
+    });
+    this.addCommand({
+      id: "knotes-export-mobile-publish",
+      name: "K_Notes Mobile: 패키지 발행 (9_System/knotes-mobile)",
+      callback: () => {
+        if (this.isMobileMode) {
+          new Notice("이 명령은 PC 데스크톱에서만 실행할 수 있습니다.");
+          return;
+        }
+        if (this.knotesMobilePublishInFlight) {
+          new Notice("K_Notes Mobile 패키지 발행이 이미 진행 중입니다.");
+          return;
+        }
+        this.knotesMobilePublishInFlight = true;
+        new Notice("K_Notes Mobile 패키지를 발행하는 중…");
+        void publishVaultToKnotesMobile(this.app, {
+          excludeGlobs: this.settings.excludeGlobs,
+          allowLexicalFallback: true,
+        })
+          .then((result) => {
+            console.info("[knotes-mobile-publish]", result);
+            if (!result.ok) {
+              new Notice(`모바일 패키지 발행 중단: ${result.reason ?? "알 수 없는 오류"}`, 10000);
+              return;
+            }
+            const p = result.preview!;
+            const modeLabel =
+              result.vectorMode === "seek-vectors" ? "하이브리드 벡터 포함" : "키워드 전용 폴백";
+            new Notice(
+              `발행 완료 (${result.releaseId}) · ${modeLabel} · 대상 ${p.eligibleDocs} (위키 ${p.wikiDocs} · 원본 ${p.sourceDocs}) · 벡터 청크 ${p.vectorChunks}`,
+              10000,
+            );
+          })
+          .catch((error) => {
+            new Notice(`모바일 패키지 발행 실패: ${this.errorMessage(error)}`, 10000);
+          })
+          .finally(() => {
+            this.knotesMobilePublishInFlight = false;
+          });
+      },
+    });
+    this.addCommand({
       id: "ai-vault-search-sample-render",
       name: "AI Vault Search: 목록 렌더링 샘플 미리보기",
       callback: () => void this.renderSampleAnswer(),
@@ -1989,6 +2108,7 @@ export default class VaultSearchPlugin extends Plugin {
     this.settingTab?.updateBackendStatus(status);
     this.searchModal?.updateBackendStatus(status);
     for (const view of this.aiSearchViews) view.updateBackendStatus(status);
+    this.dashboardViews?.forEach((view) => view.updateBackendStatus(status));
     if (
       !this.isMobileMode &&
       (status.state === "ready" || status.state === "ready_no_index")
@@ -2086,8 +2206,36 @@ export default class VaultSearchPlugin extends Plugin {
     await this.app.workspace.revealLeaf(leaf);
   }
 
+  async openWikiDashboard(): Promise<void> {
+    const existing = this.app.workspace.getLeavesOfType(
+      VIEW_TYPE_WIKI_DASHBOARD,
+    )[0];
+    if (existing) {
+      await this.app.workspace.revealLeaf(existing);
+      return;
+    }
+    const leaf = this.app.workspace.getLeaf("tab");
+    if (!leaf) {
+      new Notice("Wiki Dashboard 탭을 열 수 없습니다.");
+      return;
+    }
+    await leaf.setViewState({
+      type: VIEW_TYPE_WIKI_DASHBOARD,
+      active: true,
+    });
+    await this.app.workspace.revealLeaf(leaf);
+  }
+
   registerAiView(view: VaultSearchItemView): void {
     this.aiSearchViews.add(view);
+  }
+
+  registerDashboardView(view: AiStatusViewSubscriber): void {
+    this.dashboardViews.add(view);
+  }
+
+  unregisterDashboardView(view: AiStatusViewSubscriber): void {
+    this.dashboardViews.delete(view);
   }
 
   /** Command handler for "목록 렌더링 샘플 미리보기": open the panel and

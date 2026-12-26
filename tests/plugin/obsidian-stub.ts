@@ -37,20 +37,69 @@ export class FileSystemAdapter {
   }
 }
 
+export class TFile {
+  path: string;
+  basename: string;
+  name: string;
+  extension: string;
+  stat: { mtime: number; ctime: number; size: number };
+  constructor(path = "", mtime = 0, size = 0) {
+    this.path = path;
+    const base = path.split("/").pop() ?? path;
+    this.name = base;
+    const dot = base.lastIndexOf(".");
+    this.extension = dot >= 0 ? base.slice(dot + 1) : "";
+    this.basename = dot >= 0 ? base.slice(0, dot) : base;
+    this.stat = { mtime, ctime: mtime, size };
+  }
+}
+
 class StubElement {
   tag = "div";
   children: StubElement[] = [];
   parent: StubElement | null = null;
   attributes: Record<string, string> = {};
-  listeners: Record<string, Array<() => void>> = {};
+  listeners: Record<string, Array<(event?: unknown) => void>> = {};
   textContent = "";
   value = "";
   disabled = false;
+  checked = false;
+  type = "";
   scrollHeight = 20;
-  style: Record<string, string> = {};
+  scrollTop = 0;
+  clientWidth = 1280;
+  focused = false;
+  private classes = new Set<string>();
+  style: Record<string, unknown> & {
+    setProperty?: (name: string, value: string) => void;
+    getPropertyValue?: (name: string) => string;
+  } = {
+    setProperty(name: string, value: string) {
+      this[name] = value;
+    },
+    getPropertyValue(name: string) {
+      const v = this[name];
+      return typeof v === "string" ? v : "";
+    },
+  };
   classList = {
-    add: (..._names: string[]) => undefined,
-    remove: (..._names: string[]) => undefined,
+    add: (...names: string[]) => {
+      for (const raw of names) {
+        for (const name of String(raw).split(/\s+/).filter(Boolean)) {
+          this.classes.add(name);
+        }
+      }
+    },
+    remove: (...names: string[]) => {
+      for (const name of names) this.classes.delete(name);
+    },
+    contains: (name: string) => this.classes.has(name),
+    toggle: (name: string, force?: boolean) => {
+      const add = force ?? !this.classes.has(name);
+      if (add) this.classes.add(name);
+      else this.classes.delete(name);
+      return add;
+    },
   };
   createEl(tag: string, options?: { text?: string; cls?: string; attr?: Record<string, string | number> }): StubElement {
     const child = new StubElement();
@@ -60,11 +109,14 @@ class StubElement {
     if (options?.cls) child.classList.add(options.cls);
     for (const [key, val] of Object.entries(options?.attr || {})) {
       child.attributes[key] = String(val);
+      if (key === "type") child.type = String(val);
+      if (key === "checked") child.checked = true;
+      if (key === "disabled") child.disabled = true;
     }
     if (tag === "button") {
       // Mirror the disabled semantics real buttons need for the approval
       // double-click guard.
-      let currentDisabled = false;
+      let currentDisabled = child.disabled;
       Object.defineProperty(child, "disabled", {
         get: () => currentDisabled,
         set: (value: boolean) => {
@@ -75,15 +127,24 @@ class StubElement {
     this.children.push(child);
     return child;
   }
-  createDiv(options?: { text?: string; cls?: string }): StubElement {
+  createDiv(options?: { text?: string; cls?: string; attr?: Record<string, string | number> }): StubElement {
     return this.createEl("div", options);
   }
-  createSpan(options?: { text?: string; cls?: string }): StubElement {
+  createSpan(options?: { text?: string; cls?: string; attr?: Record<string, string | number> }): StubElement {
     return this.createEl("span", options);
   }
   empty(): void {
     this.children = [];
     this.textContent = "";
+  }
+  remove(): void {
+    if (!this.parent) return;
+    this.parent.children = this.parent.children.filter((c) => c !== this);
+    this.parent = null;
+  }
+  contains(node: unknown): boolean {
+    if (node === this) return true;
+    return this.children.some((c) => c.contains(node));
   }
   setText(value: string): void {
     this.textContent = value;
@@ -94,17 +155,17 @@ class StubElement {
   removeClass(...names: string[]): void {
     this.classList.remove(...names);
   }
-  addEventListener(type: string, handler: () => void): void {
+  addEventListener(type: string, handler: (event?: unknown) => void): void {
     (this.listeners[type] ||= []).push(handler);
   }
-  removeEventListener(type: string, handler: () => void): void {
+  removeEventListener(type: string, handler: (event?: unknown) => void): void {
     this.listeners[type] = (this.listeners[type] || []).filter(
       (entry) => entry !== handler,
     );
   }
   /** Test helper: fire registered handlers without a real DOM event. */
-  dispatch(type: string): void {
-    for (const handler of [...(this.listeners[type] || [])]) handler();
+  dispatch(type: string, event?: unknown): void {
+    for (const handler of [...(this.listeners[type] || [])]) handler(event);
   }
   setAttribute(name: string, value: string): void {
     this.attributes[name] = value;
@@ -118,18 +179,65 @@ class StubElement {
     for (const child of this.children) parts.push(child.flattenedText);
     return parts.join("");
   }
+  private matchesSelector(selector: string): boolean {
+    const sel = selector.trim();
+    if (!sel) return false;
+    const unquotedSpace = /\s+(?=(?:[^"]*"[^"]*")*[^"]*$)/;
+    if (unquotedSpace.test(sel)) {
+      const parts = sel.split(unquotedSpace);
+      const last = parts.pop()!;
+      if (!this.matchesSelector(last)) return false;
+      let ancestor = this.parent;
+      while (ancestor && parts.length > 0) {
+        if (ancestor.matchesSelector(parts[parts.length - 1])) {
+          parts.pop();
+        }
+        ancestor = ancestor.parent;
+      }
+      return parts.length === 0;
+    }
+    const attrMatch = /^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]$/.exec(sel);
+    if (attrMatch) {
+      const [, attr, expected] = attrMatch;
+      if (!(attr in this.attributes)) return false;
+      return expected === undefined ? true : this.attributes[attr] === expected;
+    }
+    const compoundAttr = /^([a-zA-Z0-9_-]*|\.[a-zA-Z0-9_-]+)\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]$/.exec(sel);
+    if (compoundAttr) {
+      const [, base, attr, expected] = compoundAttr;
+      const baseOk = base.startsWith(".")
+        ? this.classList.contains(base.slice(1))
+        : base
+          ? this.tag === base
+          : true;
+      if (!baseOk || !(attr in this.attributes)) return false;
+      return expected === undefined ? true : this.attributes[attr] === expected;
+    }
+    if (sel.startsWith(".")) {
+      return sel
+        .split(".")
+        .filter(Boolean)
+        .every((cls) => this.classList.contains(cls));
+    }
+    return this.tag === sel;
+  }
   querySelectorAll(selector: string): StubElement[] {
     const found: StubElement[] = [];
     const walk = (node: StubElement): void => {
       for (const child of node.children) {
-        if (selector === "button" && child.tag === "button") found.push(child);
+        if (child.matchesSelector(selector)) found.push(child);
         walk(child);
       }
     };
     walk(this);
     return found;
   }
-  focus(): void {}
+  querySelector(selector: string): StubElement | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+  focus(): void {
+    this.focused = true;
+  }
   setSelectionRange(): void {}
 }
 
@@ -153,6 +261,11 @@ export class ItemView {
     this.app = {};
   }
   async setState(_state: unknown, _result: unknown): Promise<void> {}
+}
+
+export class MarkdownView {
+  file: TFile | null = null;
+  editor: unknown = null;
 }
 
 /** Exposed for DOM-behavior tests of pure renderer modules. */

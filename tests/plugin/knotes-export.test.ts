@@ -1,0 +1,188 @@
+import { strToU8 } from "fflate";
+import { describe, expect, it } from "vitest";
+import {
+  buildKnotesMobilePackage,
+  buildMinimizedExcerpts,
+  stageAndCommitRelease,
+  type ExportInputDoc,
+  type PackageWriter,
+} from "../../src/knotes-export/exporter";
+import { verifyAndReadKnotesPackage } from "../../src/knotes-export/reader";
+
+function makeVec(seed: number): Int8Array {
+  const arr = new Int8Array(384);
+  for (let i = 0; i < 384; i++) arr[i] = ((i * 7 + seed) % 100) - 50;
+  return arr;
+}
+
+const SAMPLE_DOCS: ExportInputDoc[] = [
+  {
+    path: "8_Wiki/issues/apt/주차장 도색 공사.md",
+    mtime: 1000,
+    size: 200,
+    content: [
+      "---",
+      "type: issue",
+      "title: 주차장 도색 공사",
+      "status: 진행중",
+      "summary: 현장 점검 후 견적 비교 중",
+      "coverage_until: 2026-12-18",
+      "verification_status: draft",
+      "last_updated: 2026-12-18",
+      "sources:",
+      "  - 1_Journal/daily/2026-12-16 업무일지.md",
+      "  - Private/secret.md",
+      "---",
+      "",
+      "# 주차장 도색 공사",
+      "",
+      "현장 점검을 마쳤고 업체 견적을 비교 중이다.",
+    ].join("\n"),
+    chunks: [{ heading: "주차장 도색 공사", startLine: 1, endLine: 16, vector: makeVec(1), scale: 0.01 }],
+  },
+  {
+    path: "1_Journal/daily/2026-12-16 업무일지.md",
+    mtime: 1000,
+    size: 600,
+    content: [
+      "---",
+      "date: 2026-12-16",
+      "---",
+      "",
+      "# 경사로 도색 견적 검토",
+      "",
+      "두 업체가 견적을 냈다. 가람은 바탕면 보수 비용을 포함했고 나래는 별도 비용으로 표시했다. ".repeat(10),
+    ].join("\n"),
+    chunks: [{ heading: "경사로 도색 견적 검토", startLine: 1, endLine: 7, vector: makeVec(2), scale: 0.02 }],
+  },
+  {
+    path: "2_Notes/주차장 미끄럼 방지 대책.md",
+    mtime: 1000,
+    size: 80,
+    content: "---\ndate: 2026-12-05\n---\n\n짧은 메모",
+  },
+  {
+    path: "Private/secret.md",
+    mtime: 1000,
+    size: 50,
+    content: "절대 포함되면 안 됨",
+  },
+];
+
+describe("K_Notes Mobile exporter & reader (MOB-02)", () => {
+  it("builds a verified knotes-mobile/1 package minimizing source excerpts and hiding excluded links", () => {
+    const pkg = buildKnotesMobilePackage(SAMPLE_DOCS, {
+      releaseId: "rel-001",
+      excludeGlobs: ["Private/**"],
+    });
+    const verified = verifyAndReadKnotesPackage(
+      pkg.currentJsonBytes,
+      pkg.manifestBytes,
+      pkg.files,
+    );
+    expect(verified.manifest.counts.wiki).toBe(1);
+    expect(verified.manifest.counts.docs).toBe(3); // Private excluded
+    expect(verified.manifest.counts.vectors).toBe(2);
+    expect(verified.docs.some((d) => d.path.includes("Private"))).toBe(false);
+    for (const d of verified.docs) {
+      expect("body" in d).toBe(false);
+      expect("content" in d).toBe(false);
+      for (const ex of d.excerpts) {
+        expect(ex.length).toBeLessThanOrEqual(120);
+      }
+    }
+    // Excluded link never leaks targetDocId
+    expect(verified.links.some((l) => l.status === "excluded" && l.targetDocId === null)).toBe(true);
+    // Short memo yields no excerpt (title only)
+    expect(buildMinimizedExcerpts("짧은 메모")).toEqual([]);
+  });
+
+  it("rejects mock all-zero SHA-256 manifests and bad releaseIds", () => {
+    const pkg = buildKnotesMobilePackage(SAMPLE_DOCS, {
+      releaseId: "rel-002",
+      excludeGlobs: ["Private/**"],
+    });
+    const fakePointer = strToU8(
+      JSON.stringify({
+        schema: "knotes-mobile/1",
+        releaseId: "rel-002",
+        manifestPath: "releases/rel-002/manifest.json",
+        manifestSha256: "0".repeat(64),
+        previousReleaseId: null,
+      }),
+    );
+    expect(() =>
+      verifyAndReadKnotesPackage(fakePointer, pkg.manifestBytes, pkg.files),
+    ).toThrow(/REJECTED_MOCK_ZERO_SHA256/);
+
+    const badReleasePointer = strToU8(
+      JSON.stringify({
+        schema: "knotes-mobile/1",
+        releaseId: "../escape",
+        manifestPath: "releases/../escape/manifest.json",
+        manifestSha256: "a".repeat(64),
+        previousReleaseId: null,
+      }),
+    );
+    expect(() =>
+      verifyAndReadKnotesPackage(badReleasePointer, pkg.manifestBytes, pkg.files),
+    ).toThrow(/INVALID_RELEASE_ID/);
+  });
+
+  it("commits current.json last, keeps old release on corruption, and removes deleted docs on new release", async () => {
+    const storage = new Map<string, Uint8Array>();
+    const writeOrder: string[] = [];
+    const writer: PackageWriter = {
+      writeFile: async (relPath, data) => {
+        writeOrder.push(relPath);
+        storage.set(relPath, data);
+      },
+      readFile: async (relPath) => storage.get(relPath) ?? null,
+      deleteDir: async (prefix) => {
+        for (const k of [...storage.keys()]) {
+          if (k.startsWith(prefix)) storage.delete(k);
+        }
+      },
+    };
+
+    const pkg1 = buildKnotesMobilePackage(SAMPLE_DOCS, {
+      releaseId: "rel-001",
+      excludeGlobs: ["Private/**"],
+    });
+    await stageAndCommitRelease(writer, pkg1);
+    expect(writeOrder[writeOrder.length - 1]).toBe("9_System/knotes-mobile/current.json");
+
+    // Simulate deleted note in rel-002
+    const pkg2 = buildKnotesMobilePackage(SAMPLE_DOCS.slice(0, 1), {
+      releaseId: "rel-002",
+      previousReleaseId: "rel-001",
+      excludeGlobs: ["Private/**"],
+    });
+    await stageAndCommitRelease(writer, pkg2, {
+      purgePrevious: true,
+      previousReleaseId: "rel-001",
+    });
+    const activePointer = JSON.parse(
+      new TextDecoder().decode(storage.get("9_System/knotes-mobile/current.json")!),
+    );
+    expect(activePointer.releaseId).toBe("rel-002");
+    expect([...storage.keys()].some((k) => k.includes("rel-001"))).toBe(false);
+
+    // Corrupted write does NOT overwrite current.json
+    const corruptWriter: PackageWriter = {
+      writeFile: async (relPath, data) => {
+        storage.set(relPath, relPath.endsWith("docs.json.gz") ? new Uint8Array([1, 2, 3]) : data);
+      },
+      readFile: async (relPath) => storage.get(relPath) ?? null,
+    };
+    const pkg3 = buildKnotesMobilePackage(SAMPLE_DOCS, {
+      releaseId: "rel-003",
+      excludeGlobs: ["Private/**"],
+    });
+    await expect(stageAndCommitRelease(corruptWriter, pkg3)).rejects.toThrow();
+    const stillActive = JSON.parse(
+      new TextDecoder().decode(storage.get("9_System/knotes-mobile/current.json")!),
+    );
+    expect(stillActive.releaseId).toBe("rel-002");
+  });
+});

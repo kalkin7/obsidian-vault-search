@@ -30,6 +30,14 @@ export type AnswerStatusResponse =
   | { status: "failed"; run_id: string; code: string; message: string }
   | { status: "cancelled"; run_id: string };
 
+export interface AnswerSubmitOptions {
+  dashboard_version?: number;
+  scope?: "vault" | "selected";
+  selected_paths?: string[];
+  date_from?: string | null;
+  date_to?: string | null;
+}
+
 /** Transport over the stateful backend protocol (plan §11). */
 export interface AnswerTransport {
   start(params: {
@@ -39,6 +47,11 @@ export interface AnswerTransport {
     session_allowed_tools?: string[];
     client_conversation_id?: string;
     run_id?: string;
+    dashboard_version?: number;
+    scope?: "vault" | "selected";
+    selected_paths?: string[];
+    date_from?: string | null;
+    date_to?: string | null;
   }): Promise<AnswerStartResponse>;
   continue(
     runId: string,
@@ -115,7 +128,7 @@ export class AnswerSession {
     if (!this.disposed) this.stateChanged({ kind: "idle" });
   }
 
-  submit(value: string): void {
+  submit(value: string, options?: AnswerSubmitOptions): void {
     const query = value.trim();
     if (query.length < 2 || this.disposed) {
       if (!this.disposed) this.stateChanged({ kind: "idle" });
@@ -125,11 +138,14 @@ export class AnswerSession {
     this.resetRecovery();
     const generation = ++this.generation;
     this.lastQuery = query;
-    const conversation = this.history
-      .slice(-8)
-      .map((m) => ({ ...m, content: m.content.slice(0, 8000) }));
+    const conversation =
+      options?.scope === "selected"
+        ? []
+        : this.history
+            .slice(-8)
+            .map((m) => ({ ...m, content: m.content.slice(0, 8000) }));
     this.stateChanged({ kind: "retrieving" });
-    void this.resolveStart(generation, query, conversation).catch(() => {
+    void this.resolveStart(generation, query, conversation, options).catch(() => {
       // Prevent unhandled rejection from submit background task
     });
   }
@@ -367,16 +383,34 @@ export class AnswerSession {
     generation: number,
     query: string,
     conversation: AnswerConversationMessage[],
+    options?: AnswerSubmitOptions,
   ): Promise<void> {
     const runId = createUuid();
     this.activeRunId = runId;
-    const startParams = {
+    const startParams: Parameters<AnswerTransport["start"]>[0] = {
       query,
       conversation,
       session_allowed_tools: [...this.sessionAllowed],
       client_conversation_id: this.conversationId,
       run_id: runId,
     };
+    if (options) {
+      if (options.dashboard_version !== undefined) {
+        startParams.dashboard_version = options.dashboard_version;
+      }
+      if (options.scope !== undefined) {
+        startParams.scope = options.scope;
+      }
+      if (options.selected_paths !== undefined) {
+        startParams.selected_paths = [...options.selected_paths];
+      }
+      if (options.date_from !== undefined) {
+        startParams.date_from = options.date_from;
+      }
+      if (options.date_to !== undefined) {
+        startParams.date_to = options.date_to;
+      }
+    }
     try {
       const response = await this.transport.start(startParams);
       this.noteStartTransportResult(runId);

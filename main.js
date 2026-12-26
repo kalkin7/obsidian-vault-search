@@ -22,7 +22,7 @@ __export(main_exports, {
   default: () => VaultSearchPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian19 = require("obsidian");
+var import_obsidian22 = require("obsidian");
 
 // src/sha256.ts
 var K = new Uint32Array([
@@ -99,7 +99,9 @@ function rotr(value, bits2) {
   return value >>> bits2 | value << 32 - bits2;
 }
 function sha256Hex(input) {
-  const bytes = textEncoder.encode(input);
+  return sha256BytesHex(textEncoder.encode(input));
+}
+function sha256BytesHex(bytes) {
   const bitLen = bytes.length * 8;
   const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
   const buf = new Uint8Array(paddedLen);
@@ -347,6 +349,7 @@ var import_obsidian = require("obsidian");
 // src/constants.ts
 var PROTOCOL_VERSION = 1;
 var VIEW_TYPE_VAULT_AI_SEARCH = "vault-ai-search";
+var VIEW_TYPE_WIKI_DASHBOARD = "vault-search-wiki-dashboard";
 var BACKEND_VERSION = "0.1.76";
 var GITHUB_REPO = "kalkin7/obsidian-vault-search";
 var MAX_PROJECT_RULES_CHARS2 = 32e3;
@@ -1086,9 +1089,22 @@ function globToRegex(glob) {
   regex += "$";
   return new RegExp(regex, "i");
 }
+function matchesExcludeEntry(entry, normPath2) {
+  const trimmed = entry.trim();
+  if (!trimmed) return false;
+  const regexMatch = /^\/(.+)\/([gimsuy]*)$/.exec(trimmed);
+  if (regexMatch) {
+    try {
+      return new RegExp(regexMatch[1], regexMatch[2]).test(normPath2);
+    } catch {
+      return false;
+    }
+  }
+  return globToRegex(trimmed).test(normPath2);
+}
 function isPathInScope(relPath, includeGlobs, excludeGlobs) {
   const norm = relPath.replace(/\\/g, "/");
-  if (excludeGlobs.some((g) => globToRegex(g).test(norm))) return false;
+  if (excludeGlobs.some((g) => matchesExcludeEntry(g, norm))) return false;
   if (includeGlobs.length === 0) return true;
   return includeGlobs.some((g) => globToRegex(g).test(norm));
 }
@@ -2877,7 +2893,9 @@ var fdt = new u8(32);
 for (i = 0; i < 32; ++i)
   fdt[i] = 5;
 var i;
+var flm = /* @__PURE__ */ hMap(flt, 9, 0);
 var flrm = /* @__PURE__ */ hMap(flt, 9, 1);
+var fdm = /* @__PURE__ */ hMap(fdt, 5, 0);
 var fdrm = /* @__PURE__ */ hMap(fdt, 5, 1);
 var max = function(a) {
   var m = a[0];
@@ -3072,7 +3090,345 @@ var inflt = function(dat, st, buf, dict) {
   } while (!final && (resize || bt < buf.length));
   return bt != buf.length && noBuf ? slc(buf, 0, bt) : buf.subarray(0, bt);
 };
+var wbits = function(d, p, v) {
+  v <<= p & 7;
+  var o = p / 8 | 0;
+  d[o] |= v;
+  d[o + 1] |= v >> 8;
+};
+var wbits16 = function(d, p, v) {
+  v <<= p & 7;
+  var o = p / 8 | 0;
+  d[o] |= v;
+  d[o + 1] |= v >> 8;
+  d[o + 2] |= v >> 16;
+};
+var hTree = function(d, mb) {
+  var t = [];
+  for (var i = 0; i < d.length; ++i) {
+    if (d[i])
+      t.push({ s: i, f: d[i] });
+  }
+  var s = t.length;
+  var t2 = t.slice();
+  if (s <= 1) {
+    var c = s && t[0].s;
+    var v = new u8(c + 1);
+    v[c] = 1;
+    return { t: v, l: 1 };
+  }
+  t.sort(function(a, b) {
+    return a.f - b.f;
+  });
+  t.push({ s: -1, f: 25001 });
+  var l = t[0], r = t[1], i0 = 0, i1 = 1, i2 = 2;
+  t[0] = { s: -1, f: l.f + r.f, l, r };
+  while (i1 != s - 1) {
+    l = t[t[i0].f < t[i2].f ? i0++ : i2++];
+    r = t[i0 != i1 && t[i0].f < t[i2].f ? i0++ : i2++];
+    t[i1++] = { s: -1, f: l.f + r.f, l, r };
+  }
+  var maxSym = t2[0].s;
+  for (var i = 1; i < s; ++i) {
+    if (t2[i].s > maxSym)
+      maxSym = t2[i].s;
+  }
+  var tr = new u16(maxSym + 1);
+  var mbt = ln(t[i1 - 1], tr, 0);
+  if (mbt > mb) {
+    var i = 0, dt = 0;
+    var lft = mbt - mb, cst = 1 << lft;
+    t2.sort(function(a, b) {
+      return tr[b.s] - tr[a.s] || a.f - b.f;
+    });
+    for (; i < s; ++i) {
+      var i2_1 = t2[i].s;
+      if (tr[i2_1] > mb) {
+        dt += cst - (1 << mbt - tr[i2_1]);
+        tr[i2_1] = mb;
+      } else
+        break;
+    }
+    dt >>= lft;
+    while (dt > 0) {
+      var i2_2 = t2[i].s;
+      if (tr[i2_2] < mb)
+        dt -= 1 << mb - tr[i2_2]++ - 1;
+      else
+        ++i;
+    }
+    for (; i >= 0 && dt; --i) {
+      var i2_3 = t2[i].s;
+      if (tr[i2_3] == mb) {
+        --tr[i2_3];
+        ++dt;
+      }
+    }
+    mbt = mb;
+  }
+  return { t: new u8(tr), l: mbt };
+};
+var ln = function(n, l, d) {
+  return n.s == -1 ? Math.max(ln(n.l, l, d + 1), ln(n.r, l, d + 1)) : l[n.s] = d;
+};
+var lc = function(c) {
+  var s = c.length;
+  while (s && !c[--s])
+    ;
+  var cl = new u16(++s);
+  var cli = 0, cln = c[0], cls = 1;
+  var w = function(v) {
+    cl[cli++] = v;
+  };
+  for (var i = 1; i <= s; ++i) {
+    if (c[i] == cln && i != s)
+      ++cls;
+    else {
+      if (!cln && cls > 2) {
+        for (; cls > 138; cls -= 138)
+          w(32754);
+        if (cls > 2) {
+          w(cls > 10 ? cls - 11 << 5 | 28690 : cls - 3 << 5 | 12305);
+          cls = 0;
+        }
+      } else if (cls > 3) {
+        w(cln), --cls;
+        for (; cls > 6; cls -= 6)
+          w(8304);
+        if (cls > 2)
+          w(cls - 3 << 5 | 8208), cls = 0;
+      }
+      while (cls--)
+        w(cln);
+      cls = 1;
+      cln = c[i];
+    }
+  }
+  return { c: cl.subarray(0, cli), n: s };
+};
+var clen = function(cf, cl) {
+  var l = 0;
+  for (var i = 0; i < cl.length; ++i)
+    l += cf[i] * cl[i];
+  return l;
+};
+var wfblk = function(out, pos, dat) {
+  var s = dat.length;
+  var o = shft(pos + 2);
+  out[o] = s;
+  out[o + 1] = s >> 8;
+  out[o + 2] = out[o] ^ 255;
+  out[o + 3] = out[o + 1] ^ 255;
+  for (var i = 0; i < s; ++i)
+    out[o + i + 4] = dat[i];
+  return (o + 4 + s) * 8;
+};
+var wblk = function(dat, out, final, syms, lf, df, eb, li, bs, bl, p) {
+  wbits(out, p++, final);
+  ++lf[256];
+  var _a2 = hTree(lf, 15), dlt = _a2.t, mlb = _a2.l;
+  var _b2 = hTree(df, 15), ddt = _b2.t, mdb = _b2.l;
+  var _c = lc(dlt), lclt = _c.c, nlc = _c.n;
+  var _d = lc(ddt), lcdt = _d.c, ndc = _d.n;
+  var lcfreq = new u16(19);
+  for (var i = 0; i < lclt.length; ++i)
+    ++lcfreq[lclt[i] & 31];
+  for (var i = 0; i < lcdt.length; ++i)
+    ++lcfreq[lcdt[i] & 31];
+  var _e = hTree(lcfreq, 7), lct = _e.t, mlcb = _e.l;
+  var nlcc = 19;
+  for (; nlcc > 4 && !lct[clim[nlcc - 1]]; --nlcc)
+    ;
+  var flen = bl + 5 << 3;
+  var ftlen = clen(lf, flt) + clen(df, fdt) + eb;
+  var dtlen = clen(lf, dlt) + clen(df, ddt) + eb + 14 + 3 * nlcc + clen(lcfreq, lct) + 2 * lcfreq[16] + 3 * lcfreq[17] + 7 * lcfreq[18];
+  if (bs >= 0 && flen <= ftlen && flen <= dtlen)
+    return wfblk(out, p, dat.subarray(bs, bs + bl));
+  var lm, ll, dm, dl;
+  wbits(out, p, 1 + (dtlen < ftlen)), p += 2;
+  if (dtlen < ftlen) {
+    lm = hMap(dlt, mlb, 0), ll = dlt, dm = hMap(ddt, mdb, 0), dl = ddt;
+    var llm = hMap(lct, mlcb, 0);
+    wbits(out, p, nlc - 257);
+    wbits(out, p + 5, ndc - 1);
+    wbits(out, p + 10, nlcc - 4);
+    p += 14;
+    for (var i = 0; i < nlcc; ++i)
+      wbits(out, p + 3 * i, lct[clim[i]]);
+    p += 3 * nlcc;
+    var lcts = [lclt, lcdt];
+    for (var it = 0; it < 2; ++it) {
+      var clct = lcts[it];
+      for (var i = 0; i < clct.length; ++i) {
+        var len = clct[i] & 31;
+        wbits(out, p, llm[len]), p += lct[len];
+        if (len > 15)
+          wbits(out, p, clct[i] >> 5 & 127), p += clct[i] >> 12;
+      }
+    }
+  } else {
+    lm = flm, ll = flt, dm = fdm, dl = fdt;
+  }
+  for (var i = 0; i < li; ++i) {
+    var sym = syms[i];
+    if (sym > 255) {
+      var len = sym >> 18 & 31;
+      wbits16(out, p, lm[len + 257]), p += ll[len + 257];
+      if (len > 7)
+        wbits(out, p, sym >> 23 & 31), p += fleb[len];
+      var dst = sym & 31;
+      wbits16(out, p, dm[dst]), p += dl[dst];
+      if (dst > 3)
+        wbits16(out, p, sym >> 5 & 8191), p += fdeb[dst];
+    } else {
+      wbits16(out, p, lm[sym]), p += ll[sym];
+    }
+  }
+  wbits16(out, p, lm[256]);
+  return p + ll[256];
+};
+var deo = /* @__PURE__ */ new i32([65540, 131080, 131088, 131104, 262176, 1048704, 1048832, 2114560, 2117632]);
 var et = /* @__PURE__ */ new u8(0);
+var dflt = function(dat, lvl, plvl, pre, post, st) {
+  var s = st.z == null ? dat.length : st.z;
+  var o = new u8(pre + s + 5 * (1 + Math.ceil(s / 7e3)) + post);
+  var w = o.subarray(pre, o.length - post);
+  var lst = st.l;
+  var pos = (st.r || 0) & 7, wi = st.w || 0;
+  if (lvl) {
+    if (pos)
+      w[0] = st.r >> 3;
+    var opt = deo[lvl - 1];
+    var n = opt >> 13, c = opt & 8191;
+    var msk_1 = (1 << plvl) - 1;
+    var prev = st.p || new u16(32768), head = st.h || new u16(msk_1 + 1);
+    var bs1_1 = Math.ceil(plvl / 3), bs2_1 = 2 * bs1_1;
+    var hsh = function(i2) {
+      return (dat[i2] ^ dat[i2 + 1] << bs1_1 ^ dat[i2 + 2] << bs2_1) & msk_1;
+    };
+    var syms = new i32(25e3);
+    var lf = new u16(288), df = new u16(32);
+    var lc_1 = 0, eb = 0, i = st.i || 0, li = 0, bs = wi;
+    for (; i + 2 < s; ++i) {
+      var hv = hsh(i);
+      var imod = i & 32767, pimod = head[hv];
+      prev[imod] = pimod;
+      head[hv] = imod;
+      if (wi <= i) {
+        var rem = s - i;
+        if ((lc_1 > 7e3 || li > 24576) && (rem > 423 || !lst)) {
+          pos = wblk(dat, w, 0, syms, lf, df, eb, li, bs, i - bs, pos);
+          li = lc_1 = eb = 0, bs = i;
+          for (var j = 0; j < 286; ++j)
+            lf[j] = 0;
+          for (var j = 0; j < 30; ++j)
+            df[j] = 0;
+        }
+        var l = 2, d = 0, ch_1 = c, dif = imod - pimod & 32767;
+        if (rem > 2 && hv == hsh(i - dif)) {
+          var maxn = Math.min(n, rem) - 1;
+          var maxd = Math.min(32767, i);
+          var ml = Math.min(258, rem);
+          while (dif <= maxd && --ch_1 && imod != pimod) {
+            if (dat[i + l] == dat[i + l - dif]) {
+              var nl = 0;
+              for (; nl < ml && dat[i + nl] == dat[i + nl - dif]; ++nl)
+                ;
+              if (nl > l) {
+                l = nl, d = dif;
+                if (nl > maxn)
+                  break;
+                var mmd = Math.min(dif, nl - 2);
+                var md = 0;
+                for (var j = 0; j < mmd; ++j) {
+                  var ti = i - dif + j & 32767;
+                  var pti = prev[ti];
+                  var cd = ti - pti & 32767;
+                  if (cd > md)
+                    md = cd, pimod = ti;
+                }
+              }
+            }
+            imod = pimod, pimod = prev[imod];
+            dif += imod - pimod & 32767;
+          }
+        }
+        if (d) {
+          syms[li++] = 268435456 | revfl[l] << 18 | revfd[d];
+          var lin = revfl[l] & 31, din = revfd[d] & 31;
+          eb += fleb[lin] + fdeb[din];
+          ++lf[257 + lin];
+          ++df[din];
+          wi = i + l;
+          ++lc_1;
+        } else {
+          syms[li++] = dat[i];
+          ++lf[dat[i]];
+        }
+      }
+    }
+    for (i = Math.max(i, wi); i < s; ++i) {
+      syms[li++] = dat[i];
+      ++lf[dat[i]];
+    }
+    pos = wblk(dat, w, lst, syms, lf, df, eb, li, bs, i - bs, pos);
+    if (!lst) {
+      st.r = pos & 7 | w[pos / 8 | 0] << 3;
+      pos -= 7;
+      st.h = head, st.p = prev, st.i = i;
+    }
+  } else {
+    var z = Math.max(s, wi + lst);
+    for (var i = wi; i < z; i += 65535) {
+      var e = i + 65535;
+      if (e >= s) {
+        w[pos / 8 | 0] = lst;
+        e = s;
+      }
+      pos = wfblk(w, pos + 1, dat.subarray(i, e));
+    }
+    st.i = s;
+  }
+  return slc(o, 0, pre + shft(pos) + post);
+};
+var crct = /* @__PURE__ */ (function() {
+  var t = new Int32Array(256);
+  for (var i = 0; i < 256; ++i) {
+    var c = i, k = 9;
+    while (--k)
+      c = (c & 1 && -306674912) ^ c >>> 1;
+    t[i] = c;
+  }
+  return t;
+})();
+var crc = function() {
+  var c = -1;
+  return {
+    p: function(d) {
+      var cr = c;
+      for (var i = 0; i < d.length; ++i)
+        cr = crct[cr & 255 ^ d[i]] ^ cr >>> 8;
+      c = cr;
+    },
+    d: function() {
+      return ~c;
+    }
+  };
+};
+var dopt = function(dat, opt, pre, post, st) {
+  if (!st) {
+    st = { l: 1 };
+    if (opt.dictionary) {
+      var dict = opt.dictionary.subarray(-32768);
+      var newDat = new u8(dict.length + dat.length);
+      newDat.set(dict);
+      newDat.set(dat, dict.length);
+      dat = newDat;
+      st.w = dict.length;
+    }
+  }
+  return dflt(dat, opt.level == null ? 6 : opt.level, opt.mem == null ? st.l ? Math.ceil(Math.max(8, Math.min(13, Math.log(dat.length))) * 1.5) : 20 : 12 + opt.mem, pre, post, st);
+};
 var b2 = function(d, b) {
   return d[b] | d[b + 1] << 8;
 };
@@ -3081,6 +3437,21 @@ var b4 = function(d, b) {
 };
 var b8 = function(d, b) {
   return b4(d, b) + b4(d, b + 4) * 4294967296;
+};
+var wbytes = function(d, b, v) {
+  for (; v; ++b)
+    d[b] = v, v >>>= 8;
+};
+var gzh = function(c, o) {
+  var fn = o.filename;
+  c[0] = 31, c[1] = 139, c[2] = 8, c[8] = o.level < 2 ? 4 : o.level == 9 ? 2 : 0, c[9] = 3;
+  if (o.mtime != 0)
+    wbytes(c, 4, Math.floor(new Date(o.mtime || Date.now()) / 1e3));
+  if (fn) {
+    c[3] = 8;
+    for (var i = 0; i <= fn.length; ++i)
+      c[i + 10] = fn.charCodeAt(i);
+  }
 };
 var gzs = function(d) {
   if (d[0] != 31 || d[1] != 139 || d[2] != 8)
@@ -3097,15 +3468,105 @@ var gzl = function(d) {
   var l = d.length;
   return (d[l - 4] | d[l - 3] << 8 | d[l - 2] << 16 | d[l - 1] << 24) >>> 0;
 };
+var gzhl = function(o) {
+  return 10 + (o.filename ? o.filename.length + 1 : 0);
+};
+var Inflate = /* @__PURE__ */ (function() {
+  function Inflate2(opts, cb) {
+    if (typeof opts == "function")
+      cb = opts, opts = {};
+    this.ondata = cb;
+    var dict = opts && opts.dictionary && opts.dictionary.subarray(-32768);
+    this.s = { i: 0, b: dict ? dict.length : 0 };
+    this.o = new u8(32768);
+    this.p = new u8(0);
+    if (dict)
+      this.o.set(dict);
+  }
+  Inflate2.prototype.e = function(c) {
+    if (!this.ondata)
+      err(5);
+    if (this.d)
+      err(4);
+    if (!this.p.length)
+      this.p = c;
+    else if (c.length) {
+      var n = new u8(this.p.length + c.length);
+      n.set(this.p), n.set(c, this.p.length), this.p = n;
+    }
+  };
+  Inflate2.prototype.c = function(final) {
+    this.s.i = +(this.d = final || false);
+    var bts = this.s.b;
+    var dt = inflt(this.p, this.s, this.o);
+    this.ondata(slc(dt, bts, this.s.b), this.d);
+    this.o = new u8(dt.buffer, dt.byteOffset);
+    if (this.s.b > 262144) {
+      var w = this.o.subarray(this.s.b - 32768, this.s.b);
+      if (this.o.length > 1048575)
+        this.o = new u8(524288);
+      this.o.set(w), this.s.b = 32768;
+    }
+    this.p = slc(this.p, this.s.p / 8 | 0), this.s.p &= 7;
+  };
+  Inflate2.prototype.push = function(chunk, final) {
+    this.e(chunk), this.c(final);
+  };
+  return Inflate2;
+})();
 function inflateSync(data, opts) {
   return inflt(data, { i: 2 }, opts && opts.out, opts && opts.dictionary);
 }
+function gzipSync(data, opts) {
+  if (!opts)
+    opts = {};
+  var c = crc(), l = data.length;
+  c.p(data);
+  var d = dopt(data, opts, gzhl(opts), 8), s = d.length;
+  return gzh(d, opts), wbytes(d, s - 8, c.d()), wbytes(d, s - 4, l), d;
+}
+var Gunzip = /* @__PURE__ */ (function() {
+  function Gunzip2(opts, cb) {
+    this.v = 1;
+    this.r = 0;
+    Inflate.call(this, opts, cb);
+  }
+  Gunzip2.prototype.push = function(chunk, final) {
+    for (; ; ) {
+      Inflate.prototype.e.call(this, chunk);
+      this.r += chunk.length;
+      if (this.v) {
+        var p = this.p.subarray(this.v - 1);
+        var s = p.length > 3 ? gzs(p) : 4;
+        if (s > p.length) {
+          if (!final)
+            return;
+        } else if (this.v > 1 && this.onmember) {
+          this.onmember(this.r - p.length);
+        }
+        this.p = p.subarray(s), this.v = 0;
+      }
+      Inflate.prototype.c.call(this, 0);
+      if (!this.s.f || this.s.l)
+        break;
+      this.v = shft(this.s.p) + 9;
+      this.s = { i: 0 };
+      this.o = new u8(0);
+      chunk = new u8(0);
+    }
+    if (final) {
+      Inflate.prototype.c.call(this, final);
+    }
+  };
+  return Gunzip2;
+})();
 function gunzipSync(data, opts) {
   var st = gzs(data), sc = data.length - st - 8, su = gzl(data);
   if (sc < 0 || su > sc * 1032)
     err(6, "invalid gzip data");
   return inflt(data.subarray(st, -8), { i: 2 }, opts && opts.out || new u8(su), opts && opts.dictionary);
 }
+var te = typeof TextEncoder != "undefined" && /* @__PURE__ */ new TextEncoder();
 var td = typeof TextDecoder != "undefined" && /* @__PURE__ */ new TextDecoder();
 var tds = 0;
 try {
@@ -3129,6 +3590,39 @@ var dutf8 = function(d) {
       r += String.fromCharCode((c & 15) << 12 | (d[i++] & 63) << 6 | d[i++] & 63);
   }
 };
+function strToU8(str, latin1) {
+  if (latin1) {
+    var ar_1 = new u8(str.length);
+    for (var i = 0; i < str.length; ++i)
+      ar_1[i] = str.charCodeAt(i);
+    return ar_1;
+  }
+  if (te)
+    return te.encode(str);
+  var l = str.length;
+  var ar = new u8(str.length + (str.length >> 1));
+  var ai = 0;
+  var w = function(v) {
+    ar[ai++] = v;
+  };
+  for (var i = 0; i < l; ++i) {
+    if (ai + 5 > ar.length) {
+      var n = new u8(ai + 8 + (l - i << 1));
+      n.set(ar);
+      ar = n;
+    }
+    var c = str.charCodeAt(i);
+    if (c < 128 || latin1)
+      w(c);
+    else if (c < 2048)
+      w(192 | c >> 6), w(128 | c & 63);
+    else if (c > 55295 && c < 57344)
+      c = 65536 + ((c & 1023) << 10) | str.charCodeAt(++i) & 1023, w(240 | c >> 18), w(128 | c >> 12 & 63), w(128 | c >> 6 & 63), w(128 | c & 63);
+    else
+      w(224 | c >> 12), w(128 | c >> 6 & 63), w(128 | c & 63);
+  }
+  return slc(ar, 0, ai);
+}
 function strFromU8(dat, latin1) {
   if (latin1) {
     var r = "";
@@ -10388,11 +10882,11 @@ function formatSearchResultsMarkdown(query, results) {
     return lines.join("\n");
   }
   for (const result of results) {
-    const fileStem = result.file_path.split("/").pop()?.replace(/\.md$/i, "") || result.file_path;
+    const fileStem3 = result.file_path.split("/").pop()?.replace(/\.md$/i, "") || result.file_path;
     const cleanPath = result.file_path.replace(/\.md$/i, "");
     const headings = result.heading_path?.filter(Boolean) ?? [];
     const headingSuffix = headings.length > 0 ? `#${headings.join("#")}` : "";
-    const displayTitle = headings.length > 0 ? `${fileStem} \u203A ${headings.join(" \u203A ")}` : fileStem;
+    const displayTitle = headings.length > 0 ? `${fileStem3} \u203A ${headings.join(" \u203A ")}` : fileStem3;
     lines.push(`- [[${cleanPath}${headingSuffix}|${displayTitle}]]`);
     if (result.content) {
       const snippet = result.content.replace(/\s+/g, " ").trim();
@@ -10834,7 +11328,7 @@ var AnswerSession = class {
     this.clearStartDelivered();
     if (!this.disposed) this.stateChanged({ kind: "idle" });
   }
-  submit(value) {
+  submit(value, options) {
     const query = value.trim();
     if (query.length < 2 || this.disposed) {
       if (!this.disposed) this.stateChanged({ kind: "idle" });
@@ -10844,9 +11338,9 @@ var AnswerSession = class {
     this.resetRecovery();
     const generation = ++this.generation;
     this.lastQuery = query;
-    const conversation = this.history.slice(-8).map((m) => ({ ...m, content: m.content.slice(0, 8e3) }));
+    const conversation = options?.scope === "selected" ? [] : this.history.slice(-8).map((m) => ({ ...m, content: m.content.slice(0, 8e3) }));
     this.stateChanged({ kind: "retrieving" });
-    void this.resolveStart(generation, query, conversation).catch(() => {
+    void this.resolveStart(generation, query, conversation, options).catch(() => {
     });
   }
   decide(decisions) {
@@ -11037,7 +11531,7 @@ var AnswerSession = class {
   }
   // Backward compat alias - not used, will be removed if unused. Keep as no-op to avoid breaking external callers if any.
   // Intentionally removed: clearRecoveryTimer
-  async resolveStart(generation, query, conversation) {
+  async resolveStart(generation, query, conversation, options) {
     const runId = createUuid();
     this.activeRunId = runId;
     const startParams = {
@@ -11047,6 +11541,23 @@ var AnswerSession = class {
       client_conversation_id: this.conversationId,
       run_id: runId
     };
+    if (options) {
+      if (options.dashboard_version !== void 0) {
+        startParams.dashboard_version = options.dashboard_version;
+      }
+      if (options.scope !== void 0) {
+        startParams.scope = options.scope;
+      }
+      if (options.selected_paths !== void 0) {
+        startParams.selected_paths = [...options.selected_paths];
+      }
+      if (options.date_from !== void 0) {
+        startParams.date_from = options.date_from;
+      }
+      if (options.date_to !== void 0) {
+        startParams.date_to = options.date_to;
+      }
+    }
     try {
       const response = await this.transport.start(startParams);
       this.noteStartTransportResult(runId);
@@ -11548,6 +12059,42 @@ var AnswerSession = class {
   }
 };
 
+// src/answer-transport.ts
+var ANSWER_TRANSPORT_MARGIN_MS = 2e3;
+function buildAnswerTransport(owner) {
+  const timeoutMs = owner.settings.answerTimeoutSeconds * 1e3 * 12 + ANSWER_TRANSPORT_MARGIN_MS;
+  const startOnce = async (params) => owner.backend.call(
+    "answer_start",
+    params,
+    timeoutMs
+  );
+  return {
+    start: async (params) => {
+      await owner.ensureSearchStarted();
+      try {
+        return await startOnce({ ...params });
+      } catch (error) {
+        if (error instanceof BackendCallError && error.code === "MODEL_LOADING") {
+          await owner.ensureSearchStarted();
+          return await startOnce({ ...params });
+        }
+        throw error;
+      }
+    },
+    continue: (runId, decisions) => owner.backend.call(
+      "answer_continue",
+      { run_id: runId, decisions },
+      timeoutMs
+    ),
+    cancel: (runId) => owner.backend.call("answer_cancel", { run_id: runId }, 5e3),
+    status: (runId) => owner.backend.call(
+      "answer_status",
+      { run_id: runId },
+      5e3
+    )
+  };
+}
+
 // src/tool-approval-renderer.ts
 function formatArguments(arguments_) {
   try {
@@ -11765,15 +12312,17 @@ function renderToolActivity(container, entries) {
 var import_obsidian17 = require("obsidian");
 var ICON_LIGHTNING = "vault-search-lightning";
 var ICON_HISTORY = "vault-search-history";
+var ICON_DASHBOARD = "vault-search-dashboard";
 var LIGHTNING_BOLT = '<polygon points="54.2 8.3 12.5 58.3 50 58.3 45.8 91.7 87.5 41.7 50 41.7 54.2 8.3" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>';
 var HISTORY_CLOCK = '<path d="M12.5 50a37.5 37.5 0 1 0 37.5-37.5 40.6 40.6 0 0 0-28.1 11.4L12.5 33.3" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 12.5v20.8h20.8" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/><path d="M50 29.2v20.8l16.7 8.3" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>';
+var DASHBOARD_LAYOUT = '<rect x="12.5" y="12.5" width="29" height="37.5" rx="4" fill="none" stroke="currentColor" stroke-width="8" stroke-linejoin="round"/><rect x="58.5" y="12.5" width="29" height="21" rx="4" fill="none" stroke="currentColor" stroke-width="8" stroke-linejoin="round"/><rect x="58.5" y="50" width="29" height="37.5" rx="4" fill="none" stroke="currentColor" stroke-width="8" stroke-linejoin="round"/><rect x="12.5" y="66.5" width="29" height="21" rx="4" fill="none" stroke="currentColor" stroke-width="8" stroke-linejoin="round"/>';
 function registerLightningIcon() {
   (0, import_obsidian17.addIcon)(ICON_LIGHTNING, LIGHTNING_BOLT);
   (0, import_obsidian17.addIcon)(ICON_HISTORY, HISTORY_CLOCK);
+  (0, import_obsidian17.addIcon)(ICON_DASHBOARD, DASHBOARD_LAYOUT);
 }
 
 // src/search-item-view.ts
-var ANSWER_TRANSPORT_MARGIN_MS = 2e3;
 var INPUT_MAX_HEIGHT = 200;
 function mergeCitations(current, next) {
   if (!next.length) return current ?? [];
@@ -11899,7 +12448,7 @@ var VaultSearchItemView = class extends import_obsidian18.ItemView {
     this.statusEl = this.contentEl.createDiv({ cls: "vault-ai-search-status" });
     this.answerEl = this.contentEl.createDiv({ cls: "vault-ai-search-answer" });
     this.session = new AnswerSession(
-      this.buildTransport(),
+      buildAnswerTransport(this.owner),
       (state) => this.renderAnswerState(state)
     );
     const footer = this.contentEl.createDiv({ cls: "vault-ai-search-footer" });
@@ -12113,42 +12662,6 @@ var VaultSearchItemView = class extends import_obsidian18.ItemView {
     const next = Math.min(el.scrollHeight + 2, INPUT_MAX_HEIGHT);
     el.style.height = `${next}px`;
     el.style.overflowY = el.scrollHeight > INPUT_MAX_HEIGHT ? "auto" : "hidden";
-  }
-  /** Stateful answer transport over the loopback protocol. `answer_start`
-   *  may hit MODEL_LOADING on a lazy sidecar — retry once after ensuring the
-   *  model actually started (same behavior as the legacy one-shot path). */
-  buildTransport() {
-    const timeoutMs = this.owner.settings.answerTimeoutSeconds * 1e3 * 12 + ANSWER_TRANSPORT_MARGIN_MS;
-    const startOnce = async (params) => this.owner.backend.call(
-      "answer_start",
-      params,
-      timeoutMs
-    );
-    return {
-      start: async (params) => {
-        await this.owner.ensureSearchStarted();
-        try {
-          return await startOnce({ ...params });
-        } catch (error) {
-          if (error instanceof BackendCallError && error.code === "MODEL_LOADING") {
-            await this.owner.ensureSearchStarted();
-            return await startOnce({ ...params });
-          }
-          throw error;
-        }
-      },
-      continue: (runId, decisions) => this.owner.backend.call(
-        "answer_continue",
-        { run_id: runId, decisions },
-        timeoutMs
-      ),
-      cancel: (runId) => this.owner.backend.call("answer_cancel", { run_id: runId }, 5e3),
-      status: (runId) => this.owner.backend.call(
-        "answer_status",
-        { run_id: runId },
-        5e3
-      )
-    };
   }
   renderAnswerState(state) {
     if (state.kind === "idle") {
@@ -12630,6 +13143,5126 @@ var VaultSearchItemView = class extends import_obsidian18.ItemView {
   }
 };
 
+// src/dashboard/dashboard-view.ts
+var import_obsidian21 = require("obsidian");
+
+// src/dashboard/layout.ts
+var LEFT_MIN_WIDTH = 210;
+var LEFT_MAX_WIDTH = 260;
+var LEFT_DEFAULT_WIDTH = 236;
+var RIGHT_MIN_WIDTH = 320;
+var RIGHT_MAX_WIDTH = 410;
+var RIGHT_DEFAULT_WIDTH = 360;
+var LAYOUT_THREE_COL_MIN = 1120;
+var LAYOUT_TWO_COL_MIN = 760;
+var STORAGE_KEY = "vs-wiki-dashboard-layout-v1";
+var BOOKMARKS_STORAGE_KEY = "vs-wiki-dashboard-bookmarks-v1";
+function computeLayoutMode(width) {
+  if (!Number.isFinite(width) || width < LAYOUT_TWO_COL_MIN) {
+    return "single-column";
+  }
+  if (width >= LAYOUT_THREE_COL_MIN) {
+    return "three-column";
+  }
+  return "two-column";
+}
+function clampLeftWidth(width) {
+  if (!Number.isFinite(width)) return LEFT_DEFAULT_WIDTH;
+  return Math.max(LEFT_MIN_WIDTH, Math.min(LEFT_MAX_WIDTH, Math.round(width)));
+}
+function clampRightWidth(width) {
+  if (!Number.isFinite(width)) return RIGHT_DEFAULT_WIDTH;
+  return Math.max(
+    RIGHT_MIN_WIDTH,
+    Math.min(RIGHT_MAX_WIDTH, Math.round(width))
+  );
+}
+function defaultLayoutPrefs() {
+  return {
+    leftWidth: LEFT_DEFAULT_WIDTH,
+    rightWidth: RIGHT_DEFAULT_WIDTH,
+    sidebarCollapsed: false
+  };
+}
+function loadLayoutPrefs() {
+  const defaults = defaultLayoutPrefs();
+  if (typeof window === "undefined") return defaults;
+  try {
+    const raw = window.localStorage?.getItem(STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw);
+    return {
+      leftWidth: clampLeftWidth(Number(parsed.leftWidth ?? defaults.leftWidth)),
+      rightWidth: clampRightWidth(
+        Number(parsed.rightWidth ?? defaults.rightWidth)
+      ),
+      sidebarCollapsed: Boolean(parsed.sidebarCollapsed)
+    };
+  } catch {
+    return defaults;
+  }
+}
+function saveLayoutPrefs(prefs) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage?.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        leftWidth: clampLeftWidth(prefs.leftWidth),
+        rightWidth: clampRightWidth(prefs.rightWidth),
+        sidebarCollapsed: Boolean(prefs.sidebarCollapsed)
+      })
+    );
+  } catch {
+  }
+}
+function loadDashboardBookmarks() {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage?.getItem(BOOKMARKS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item) => Boolean(item) && typeof item.id === "string" && (item.kind === "wiki" || item.kind === "turn") && typeof item.title === "string"
+    );
+  } catch {
+    return [];
+  }
+}
+function saveDashboardBookmarks(items) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage?.setItem(BOOKMARKS_STORAGE_KEY, JSON.stringify(items));
+  } catch {
+  }
+}
+
+// src/dashboard/contracts.ts
+var CITATION_ID_RE = /^S[1-9][0-9]*$/;
+var ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+var CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+function makeEvidenceKey(key) {
+  return JSON.stringify([key.conversationId, key.turnId, key.citationId]);
+}
+function isValidIsoDate(value) {
+  if (typeof value !== "string") return false;
+  const match = ISO_DATE_RE.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return dt.getUTCFullYear() === year && dt.getUTCMonth() === month - 1 && dt.getUTCDate() === day;
+}
+function globToRegExp(glob) {
+  const norm = glob.replace(/\\/g, "/").trim().replace(/^\/+/, "");
+  let pattern = "^";
+  for (let i = 0; i < norm.length; i++) {
+    const ch = norm[i];
+    if (ch === "*") {
+      if (norm[i + 1] === "*") {
+        if (norm[i + 2] === "/") {
+          pattern += "(?:.*/)?";
+          i += 2;
+        } else {
+          pattern += ".*";
+          i += 1;
+        }
+      } else {
+        pattern += "[^/]*";
+      }
+    } else if (ch === "?") {
+      pattern += "[^/]";
+    } else {
+      pattern += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  pattern += "$";
+  return new RegExp(pattern, "i");
+}
+function normalizeVaultPath(raw) {
+  return raw.replace(/\\/g, "/").trim();
+}
+function matchesDashboardExclude(entry, normPath2) {
+  const trimmed = entry.trim();
+  if (!trimmed) return false;
+  const regexMatch = /^\/(.+)\/([gimsuy]*)$/.exec(trimmed);
+  if (regexMatch) {
+    try {
+      return new RegExp(regexMatch[1], regexMatch[2]).test(normPath2);
+    } catch {
+      return false;
+    }
+  }
+  return globToRegExp(trimmed).test(normPath2);
+}
+function isSafeDashboardPath(rawPath, excludeGlobs = []) {
+  if (typeof rawPath !== "string") return false;
+  if (!rawPath || CONTROL_CHAR_RE.test(rawPath)) return false;
+  const norm = normalizeVaultPath(rawPath);
+  if (!norm || norm.startsWith("/") || /^[a-zA-Z]:/.test(norm)) return false;
+  const parts = norm.split("/");
+  if (parts.some((p) => p === "" || p === "." || p === "..")) return false;
+  const first = parts[0].toLowerCase();
+  if (first === ".obsidian" || first === "9_system") return false;
+  if (parts.some((p) => p.startsWith("."))) return false;
+  if (excludeGlobs.some((g) => matchesDashboardExclude(g, norm))) {
+    return false;
+  }
+  return true;
+}
+function isNonEmptyString(value) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+function isGroundingLevel(value) {
+  return value === "supported" || value === "partial" || value === "insufficient";
+}
+function validateAnswerView(raw, options = {}) {
+  const warnings = [];
+  const errors = [];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { view: null, warnings, errors: ["INVALID_ANSWER_OBJECT"] };
+  }
+  const obj = raw;
+  if (obj.version !== 1) errors.push("INVALID_VERSION");
+  if (!isNonEmptyString(obj.conversationId)) errors.push("MISSING_CONVERSATION_ID");
+  if (!isNonEmptyString(obj.turnId)) errors.push("MISSING_TURN_ID");
+  if (!isNonEmptyString(obj.question)) errors.push("MISSING_QUESTION");
+  if (!isGroundingLevel(obj.grounding)) errors.push("INVALID_GROUNDING");
+  if (!isNonEmptyString(obj.markdown)) errors.push("MISSING_MARKDOWN");
+  if (errors.length > 0) {
+    return { view: null, warnings, errors };
+  }
+  let asOf = null;
+  if (obj.asOf !== null && obj.asOf !== void 0) {
+    if (isValidIsoDate(obj.asOf)) {
+      asOf = obj.asOf;
+    } else {
+      warnings.push(`INVALID_AS_OF_DATE:${String(obj.asOf)}`);
+    }
+  }
+  const allowedSet = options.allowedPaths !== void 0 ? new Set(options.allowedPaths.map((p) => normalizeVaultPath(p))) : null;
+  const excludeGlobs = options.excludeGlobs ?? [];
+  const citations = [];
+  const seenIds = /* @__PURE__ */ new Set();
+  const rawCitations = Array.isArray(obj.citations) ? obj.citations : [];
+  for (const item of rawCitations) {
+    if (!item || typeof item !== "object") {
+      warnings.push("DROPPED_MALFORMED_CITATION");
+      continue;
+    }
+    const c = item;
+    const id = c.id;
+    if (typeof id !== "string" || !CITATION_ID_RE.test(id)) {
+      warnings.push(`INVALID_CITATION_ID:${String(id)}`);
+      continue;
+    }
+    if (seenIds.has(id)) {
+      warnings.push(`DUPLICATE_CITATION_ID:${id}`);
+      continue;
+    }
+    if (!isSafeDashboardPath(c.path, excludeGlobs)) {
+      warnings.push(`UNSAFE_CITATION_PATH:${id}`);
+      continue;
+    }
+    const normPath2 = normalizeVaultPath(c.path);
+    if (allowedSet && !allowedSet.has(normPath2)) {
+      warnings.push(`OUT_OF_SCOPE_CITATION:${id}`);
+      continue;
+    }
+    const line = c.line;
+    if (typeof line !== "number" || !Number.isInteger(line) || line < 1) {
+      warnings.push(`INVALID_CITATION_LINE:${id}`);
+      continue;
+    }
+    const headings = Array.isArray(c.headings) ? c.headings.filter((h) => typeof h === "string") : [];
+    const excerpt = typeof c.excerpt === "string" ? c.excerpt : "";
+    seenIds.add(id);
+    citations.push({
+      id,
+      path: normPath2,
+      line,
+      headings,
+      excerpt
+    });
+  }
+  const validRefs = (rawRefs, group) => {
+    if (!Array.isArray(rawRefs) || rawRefs.length === 0) {
+      warnings.push(`DROPPED_EMPTY_REFS:${group}`);
+      return null;
+    }
+    const out = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const ref of rawRefs) {
+      if (typeof ref === "string" && CITATION_ID_RE.test(ref) && seenIds.has(ref) && !seen.has(ref)) {
+        seen.add(ref);
+        out.push(ref);
+      } else {
+        warnings.push(`DROPPED_UNKNOWN_REF:${group}:${String(ref)}`);
+      }
+    }
+    if (out.length === 0) {
+      return null;
+    }
+    return out;
+  };
+  const summary = [];
+  for (const item of Array.isArray(obj.summary) ? obj.summary : []) {
+    if (!item || typeof item !== "object") continue;
+    const row = item;
+    if (!isNonEmptyString(row.text)) continue;
+    const refs = validRefs(row.refs, "summary");
+    if (refs) summary.push({ text: row.text.trim(), refs });
+  }
+  const timeline = [];
+  for (const item of Array.isArray(obj.timeline) ? obj.timeline : []) {
+    if (!item || typeof item !== "object") continue;
+    const row = item;
+    if (!isNonEmptyString(row.text)) continue;
+    let date = null;
+    if (row.date !== null && row.date !== void 0) {
+      if (isValidIsoDate(row.date)) {
+        date = row.date;
+      } else {
+        warnings.push(`INVALID_TIMELINE_DATE:${String(row.date)}`);
+      }
+    }
+    const refs = validRefs(row.refs, "timeline");
+    if (refs) timeline.push({ date, text: row.text.trim(), refs });
+  }
+  const comparison = [];
+  for (const item of Array.isArray(obj.comparison) ? obj.comparison : []) {
+    if (!item || typeof item !== "object") continue;
+    const row = item;
+    if (!isNonEmptyString(row.subject) || !isNonEmptyString(row.field) || !isNonEmptyString(row.text)) {
+      continue;
+    }
+    const refs = validRefs(row.refs, "comparison");
+    if (refs) {
+      comparison.push({
+        subject: row.subject.trim(),
+        field: row.field.trim(),
+        text: row.text.trim(),
+        refs
+      });
+    }
+  }
+  const openItems = [];
+  for (const item of Array.isArray(obj.openItems) ? obj.openItems : []) {
+    if (!item || typeof item !== "object") continue;
+    const row = item;
+    if (!isNonEmptyString(row.text)) continue;
+    const refs = validRefs(row.refs, "openItems");
+    if (refs) openItems.push({ text: row.text.trim(), refs });
+  }
+  const relations = [];
+  for (const item of Array.isArray(obj.relations) ? obj.relations : []) {
+    if (!item || typeof item !== "object") continue;
+    const row = item;
+    if (typeof row.from === "string" && typeof row.to === "string" && seenIds.has(row.from) && seenIds.has(row.to) && (row.kind === "source" || row.kind === "wikilink")) {
+      relations.push({ from: row.from, to: row.to, kind: row.kind });
+    } else {
+      warnings.push("DROPPED_INVALID_RELATION");
+    }
+  }
+  const existingWarnings = Array.isArray(obj.warnings) ? obj.warnings.filter((w) => typeof w === "string") : [];
+  let grounding = obj.grounding;
+  if (citations.length === 0 && grounding !== "insufficient") {
+    grounding = "insufficient";
+    warnings.push("DOWNGRADED_TO_INSUFFICIENT_NO_CITATIONS");
+  }
+  return {
+    view: {
+      version: 1,
+      conversationId: String(obj.conversationId).trim(),
+      turnId: String(obj.turnId).trim(),
+      question: String(obj.question).trim(),
+      grounding,
+      asOf,
+      markdown: String(obj.markdown),
+      summary: grounding === "insufficient" && citations.length === 0 ? [] : summary,
+      timeline: grounding === "insufficient" && citations.length === 0 ? [] : timeline,
+      comparison: grounding === "insufficient" && citations.length === 0 ? [] : comparison,
+      openItems: grounding === "insufficient" && citations.length === 0 ? [] : openItems,
+      citations,
+      relations,
+      warnings: [.../* @__PURE__ */ new Set([...existingWarnings, ...warnings])]
+    },
+    warnings,
+    errors: []
+  };
+}
+
+// src/dashboard/adapter.ts
+var INSUFFICIENT_FALLBACK = "\uBCFC\uD2B8\uC5D0\uC11C \uCDA9\uBD84\uD55C \uADFC\uAC70\uB97C \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.";
+function sortCitationsByRank(citations) {
+  return [...citations].sort(
+    (a, b) => (a.rank || 0) - (b.rank || 0) || (b.score || 0) - (a.score || 0)
+  );
+}
+function bindCitationsAndEvidence(citations, evidence, options = {}) {
+  const warnings = [];
+  const evidenceById = /* @__PURE__ */ new Map();
+  for (const ev of evidence || []) {
+    if (!ev || typeof ev.id !== "string" || !CITATION_ID_RE.test(ev.id)) continue;
+    const normEvPath = normalizeVaultPath(ev.file_path || "");
+    const existing = evidenceById.get(ev.id);
+    if (existing && normalizeVaultPath(existing.file_path || "") !== normEvPath) {
+      warnings.push(`EVIDENCE_PATH_CONFLICT:${ev.id}`);
+      continue;
+    }
+    evidenceById.set(ev.id, ev);
+  }
+  const allowedSet = options.allowedPaths !== void 0 ? new Set(options.allowedPaths.map((p) => normalizeVaultPath(p))) : null;
+  const excludeGlobs = options.excludeGlobs ?? [];
+  const out = [];
+  const seenIds = /* @__PURE__ */ new Set();
+  for (const c of sortCitationsByRank(citations || [])) {
+    if (!c || typeof c.id !== "string" || !CITATION_ID_RE.test(c.id)) {
+      warnings.push(`INVALID_CITATION_ID:${String(c?.id)}`);
+      continue;
+    }
+    if (seenIds.has(c.id)) {
+      warnings.push(`DUPLICATE_CITATION_ID:${c.id}`);
+      continue;
+    }
+    if (!isSafeDashboardPath(c.file_path, excludeGlobs)) {
+      warnings.push(`UNSAFE_CITATION_PATH:${c.id}`);
+      continue;
+    }
+    const normPath2 = normalizeVaultPath(c.file_path);
+    if (allowedSet && !allowedSet.has(normPath2)) {
+      warnings.push(`OUT_OF_SCOPE_CITATION:${c.id}`);
+      continue;
+    }
+    const line = c.start_line;
+    if (typeof line !== "number" || !Number.isInteger(line) || line < 1) {
+      warnings.push(`INVALID_CITATION_LINE:${c.id}`);
+      continue;
+    }
+    const ev = evidenceById.get(c.id);
+    if (ev && normalizeVaultPath(ev.file_path || "") !== normPath2) {
+      warnings.push(`CITATION_EVIDENCE_PATH_MISMATCH:${c.id}`);
+      continue;
+    }
+    seenIds.add(c.id);
+    out.push({
+      id: c.id,
+      path: normPath2,
+      line,
+      headings: Array.isArray(c.heading_path) ? c.heading_path.filter((h) => typeof h === "string") : [],
+      excerpt: ev && typeof ev.content === "string" ? ev.content : ""
+    });
+  }
+  return { citations: out, warnings };
+}
+function adaptBackendAnswerResult(result, meta) {
+  const { citations, warnings } = bindCitationsAndEvidence(
+    result.citations || [],
+    result.evidence || [],
+    { allowedPaths: meta.allowedPaths, excludeGlobs: meta.excludeGlobs }
+  );
+  const rawMarkdown = typeof result.answer === "string" && result.answer.trim().length > 0 ? result.answer : INSUFFICIENT_FALLBACK;
+  if (result.diagnostics?.citation_warning) {
+    warnings.push(result.diagnostics.citation_warning);
+  }
+  let grounding = citations.length > 0 ? "supported" : "insufficient";
+  let candidateDashboard = null;
+  if (result.dashboard !== void 0 && result.dashboard !== null) {
+    if (typeof result.dashboard === "string") {
+      try {
+        const parsed = JSON.parse(result.dashboard);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          candidateDashboard = parsed;
+        } else {
+          warnings.push("MALFORMED_DASHBOARD_JSON");
+        }
+      } catch {
+        warnings.push("MALFORMED_DASHBOARD_JSON");
+      }
+    } else if (typeof result.dashboard === "object" && !Array.isArray(result.dashboard)) {
+      candidateDashboard = result.dashboard;
+    } else {
+      warnings.push("MALFORMED_DASHBOARD_PAYLOAD");
+    }
+  }
+  if (candidateDashboard) {
+    if (candidateDashboard.grounding === "supported" || candidateDashboard.grounding === "partial" || candidateDashboard.grounding === "insufficient") {
+      grounding = candidateDashboard.grounding;
+    }
+  }
+  if (citations.length === 0) {
+    grounding = "insufficient";
+  }
+  const candidate = {
+    version: 1,
+    conversationId: meta.conversationId,
+    turnId: meta.turnId,
+    question: meta.question,
+    grounding,
+    asOf: candidateDashboard?.asOf ?? null,
+    markdown: rawMarkdown,
+    summary: candidateDashboard?.summary ?? [],
+    timeline: candidateDashboard?.timeline ?? [],
+    comparison: candidateDashboard?.comparison ?? [],
+    openItems: candidateDashboard?.openItems ?? [],
+    citations,
+    relations: candidateDashboard?.relations ?? [],
+    warnings: [
+      ...warnings,
+      ...Array.isArray(candidateDashboard?.warnings) ? candidateDashboard.warnings.filter(
+        (w) => typeof w === "string"
+      ) : []
+    ]
+  };
+  const validated = validateAnswerView(candidate, {
+    allowedPaths: meta.allowedPaths,
+    excludeGlobs: meta.excludeGlobs
+  });
+  if (validated.view) {
+    return validated.view;
+  }
+  return {
+    version: 1,
+    conversationId: meta.conversationId,
+    turnId: meta.turnId,
+    question: meta.question,
+    grounding: citations.length > 0 ? "partial" : "insufficient",
+    asOf: null,
+    markdown: rawMarkdown,
+    summary: [],
+    timeline: [],
+    comparison: [],
+    openItems: [],
+    citations,
+    relations: [],
+    warnings: [.../* @__PURE__ */ new Set([...warnings, ...validated.errors])]
+  };
+}
+
+// src/dashboard/dashboard-history.ts
+var import_obsidian19 = require("obsidian");
+var DASHBOARD_HISTORY_SCHEMA = 2;
+var LEGACY_CITATION_WARNING = "\uC774\uC804 \uAE30\uB85D \xB7 \uC778\uC6A9 \uD655\uC778 \uD544\uC694";
+var MAX_SAVED_EXCERPT_CHARS = 500;
+function compactTurnForStorage(turn) {
+  return {
+    ...turn,
+    citations: turn.citations.map((c) => ({
+      ...c,
+      excerpt: c.excerpt.length > MAX_SAVED_EXCERPT_CHARS ? c.excerpt.slice(0, MAX_SAVED_EXCERPT_CHARS) : c.excerpt
+    }))
+  };
+}
+function yamlQuote2(value) {
+  return `"${value.replace(/[\r\n]+/g, " ").replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+function buildDashboardHistoryNote(session) {
+  const payload = {
+    schema: DASHBOARD_HISTORY_SCHEMA,
+    conversationId: session.conversationId,
+    title: session.title,
+    created: session.created,
+    provider: session.provider,
+    model: session.model,
+    reasoningEffort: session.reasoningEffort,
+    turns: session.turns.map(compactTurnForStorage)
+  };
+  const jsonBlock = JSON.stringify(payload, null, 2);
+  const frontmatter = [
+    "---",
+    `knotes_dashboard_history: ${DASHBOARD_HISTORY_SCHEMA}`,
+    `title: ${yamlQuote2(session.title)}`,
+    `conversation_id: ${yamlQuote2(session.conversationId)}`,
+    `provider: ${yamlQuote2(session.provider)}`,
+    `model: ${yamlQuote2(session.model)}`,
+    `effort: ${yamlQuote2(session.reasoningEffort)}`,
+    `created: ${yamlQuote2(session.created)}`,
+    `turn_count: ${session.turns.length}`,
+    "---",
+    ""
+  ].join("\n");
+  const body = session.turns.map((turn) => {
+    const legacyCitations = turn.citations.map((c, idx) => ({
+      id: c.id,
+      file_path: c.path,
+      start_line: c.line,
+      heading_path: c.headings,
+      rank: idx + 1,
+      score: 0
+    }));
+    return `## Q (${turn.turnId})
+${turn.question}
+
+## A
+${toNoteMarkdown(
+      turn.markdown,
+      legacyCitations
+    )}`;
+  }).join("\n\n");
+  return `${frontmatter}
+${body}
+
+\`\`\`knotes-dashboard-v2
+${jsonBlock}
+\`\`\`
+`;
+}
+function parseDashboardHistoryNote(text, options = {}) {
+  const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const fmMatch = /^---\n([\s\S]*?)\n---\n?/.exec(normalized);
+  if (!fmMatch) return null;
+  if (/^knotes_dashboard_history:\s*2\s*$/m.test(fmMatch[1])) {
+    const marker = "\n```knotes-dashboard-v2\n";
+    const startIdx = normalized.lastIndexOf(marker);
+    if (startIdx < 0) return null;
+    const afterStart = normalized.slice(startIdx + marker.length);
+    const endMatch = /\n```\s*$/.exec(afterStart);
+    if (!endMatch) return null;
+    const jsonText = afterStart.slice(0, endMatch.index);
+    try {
+      const parsed = JSON.parse(jsonText);
+      if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.turns)) {
+        return null;
+      }
+      const turns2 = [];
+      for (const rawTurn of parsed.turns) {
+        const res = validateAnswerView(rawTurn, {
+          excludeGlobs: options.excludeGlobs
+        });
+        if (res.view) turns2.push(res.view);
+      }
+      return {
+        schema: 2,
+        conversationId: typeof parsed.conversationId === "string" && parsed.conversationId ? parsed.conversationId : "restored",
+        title: typeof parsed.title === "string" && parsed.title ? parsed.title : "\uB300\uD654",
+        created: typeof parsed.created === "string" ? parsed.created : "",
+        provider: typeof parsed.provider === "string" ? parsed.provider : "",
+        model: typeof parsed.model === "string" ? parsed.model : "",
+        reasoningEffort: typeof parsed.reasoningEffort === "string" ? parsed.reasoningEffort : "",
+        turns: turns2
+      };
+    } catch {
+      return null;
+    }
+  }
+  const legacy = parseHistoryNote(normalized);
+  if (!legacy) return null;
+  const turns = [];
+  let turnIndex = 0;
+  for (let i = 0; i < legacy.messages.length; i++) {
+    const msg = legacy.messages[i];
+    if (msg.role !== "user") continue;
+    const next = legacy.messages[i + 1];
+    if (!next || next.role !== "assistant") continue;
+    turnIndex++;
+    const turnId = `q${turnIndex}`;
+    const uncertain = legacy.citations.length > 0;
+    const citations = legacy.citations.map((c) => ({
+      id: c.id,
+      path: c.file_path,
+      line: Math.max(1, c.start_line || 1),
+      headings: c.heading_path || [],
+      excerpt: ""
+    }));
+    const validated = validateAnswerView({
+      version: 1,
+      conversationId: `legacy-${legacy.created || "session"}`,
+      turnId,
+      question: msg.content,
+      grounding: citations.length > 0 ? "partial" : "insufficient",
+      asOf: null,
+      markdown: next.content || "\uB0B4\uC6A9 \uC5C6\uC74C",
+      summary: [],
+      timeline: [],
+      comparison: [],
+      openItems: [],
+      citations,
+      relations: [],
+      warnings: uncertain ? [LEGACY_CITATION_WARNING] : []
+    });
+    if (validated.view) {
+      turns.push(validated.view);
+    }
+  }
+  return {
+    schema: 1,
+    conversationId: `legacy-${legacy.created || "session"}`,
+    title: legacy.title,
+    created: legacy.created,
+    provider: legacy.provider,
+    model: legacy.model,
+    reasoningEffort: legacy.reasoningEffort,
+    turns
+  };
+}
+async function listDashboardHistory(vault, folder) {
+  const dir = normalizeHistoryFolder(folder);
+  const entry = vault.getAbstractFileByPath(dir);
+  if (!entry || !Array.isArray(entry.children)) return [];
+  const metas = [];
+  for (const child of entry.children) {
+    if (child.extension !== "md") continue;
+    try {
+      const file = vault.getFileByPath(child.path);
+      if (!file) continue;
+      const session = parseDashboardHistoryNote(await vault.read(file));
+      if (!session) continue;
+      metas.push({
+        file: child.path,
+        schema: session.schema,
+        title: session.title,
+        created: session.created,
+        provider: session.provider,
+        model: session.model,
+        reasoningEffort: session.reasoningEffort,
+        messageCount: session.turns.length * 2,
+        turnCount: session.turns.length
+      });
+    } catch {
+    }
+  }
+  metas.sort((a, b) => b.created.localeCompare(a.created));
+  return metas;
+}
+async function saveDashboardHistory(vault, folder, session) {
+  const dir = normalizeHistoryFolder(folder);
+  const title = session.title || historyTitle(session.turns[0]?.question || "\uB300\uD654");
+  const filePath = (0, import_obsidian19.normalizePath)(`${dir}/${historyFileName(title, session.created)}`);
+  const content = buildDashboardHistoryNote({ ...session, title });
+  const entry = vault.getAbstractFileByPath(dir);
+  if (!entry || !Array.isArray(entry.children)) {
+    await vault.createFolder(dir);
+  }
+  const existing = vault.getFileByPath(filePath);
+  if (existing) {
+    await vault.process(existing, () => content);
+  } else {
+    await vault.create(filePath, content);
+  }
+  return filePath;
+}
+async function loadDashboardHistory(vault, filePath, options = {}) {
+  const file = vault.getFileByPath(filePath);
+  if (!file) return null;
+  try {
+    return parseDashboardHistoryNote(await vault.read(file), options);
+  } catch {
+    return null;
+  }
+}
+
+// src/dashboard/sample-data.ts
+var SAMPLE_SESSION_TURNS = [
+  {
+    version: 1,
+    conversationId: "sample-park",
+    turnId: "q1",
+    question: "\uC9C0\uD558\uC8FC\uCC28\uC7A5 \uB3C4\uC0C9\uC740 \uC5B4\uB514\uAE4C\uC9C0 \uC9C4\uD589\uB410\uC9C0?",
+    grounding: "supported",
+    asOf: "2026-12-18",
+    markdown: "\uD604\uC7A5 \uC810\uAC80\uC744 \uB9C8\uCE58\uACE0 \uB450 \uC5C5\uCCB4\uC758 \uACAC\uC801\uC744 \uBE44\uAD50\uD558\uACE0 \uC788\uC2B5\uB2C8\uB2E4. [S1] [S2]",
+    summary: [
+      {
+        text: "\uD604\uC7A5 \uC810\uAC80 \uD6C4 \uACAC\uC801 \uBE44\uAD50 \uC911",
+        refs: ["S1", "S2"]
+      }
+    ],
+    timeline: [
+      {
+        date: "2026-12-18",
+        text: "\uD604\uC7A5 \uC810\uAC80\uC744 \uB9C8\uCCE4\uACE0 \uC5C5\uCCB4 \uACAC\uC801\uC744 \uBE44\uAD50 \uC911\uC774\uB2E4. \uB3D9\uC77C \uBC94\uC704\uB85C \uC7AC\uACAC\uC801\uC744 \uC694\uCCAD\uD560 \uC608\uC815\uC774\uB2E4.",
+        refs: ["S1"]
+      },
+      {
+        date: "2026-12-16",
+        text: "\uB450 \uC5C5\uCCB4\uAC00 \uACAC\uC801\uC744 \uB0C8\uB2E4. \uAC00\uB78C\uC740 \uBC14\uD0D5\uBA74 \uBCF4\uC218 \uBE44\uC6A9\uC744 \uD3EC\uD568\uD588\uACE0 \uB098\uB798\uB294 \uBCC4\uB3C4 \uBE44\uC6A9\uC73C\uB85C \uD45C\uC2DC\uD588\uB2E4.",
+        refs: ["S2"]
+      },
+      {
+        date: "2026-12-12",
+        text: "\uC785\uAD6C\uC640 \uCD9C\uAD6C \uACBD\uC0AC\uB85C\uC758 \uB3C4\uB9C9 \uBC97\uACA8\uC9D0\uC744 \uC810\uAC80\uD588\uB2E4.",
+        refs: ["S3"]
+      },
+      {
+        date: "2026-12-05",
+        text: "\uBE44\uAC00 \uC62C \uB54C \uBBF8\uB044\uB7EC\uC9C0\uB294 \uACBD\uC0AC\uB85C\uB97C \uC6B0\uC120 \uC810\uAC80\uD558\uAE30\uB85C \uD588\uB2E4.",
+        refs: ["S4"]
+      }
+    ],
+    comparison: [],
+    openItems: [
+      {
+        text: "\uB3D9\uC77C \uBC94\uC704\uB85C \uC7AC\uACAC\uC801 \uC694\uCCAD \uC608\uC815",
+        refs: ["S1"]
+      }
+    ],
+    citations: [
+      {
+        id: "S1",
+        path: "8_Wiki/issues/apt/\uC8FC\uCC28\uC7A5 \uB3C4\uC0C9 \uACF5\uC0AC.md",
+        line: 17,
+        headings: ["\uC8FC\uCC28\uC7A5 \uB3C4\uC0C9 \uACF5\uC0AC"],
+        excerpt: "\uD604\uC7A5 \uC810\uAC80\uC744 \uB9C8\uCCE4\uACE0 \uC5C5\uCCB4 \uACAC\uC801\uC744 \uBE44\uAD50 \uC911\uC774\uB2E4. \uB3D9\uC77C \uBC94\uC704\uB85C \uC7AC\uACAC\uC801\uC744 \uC694\uCCAD\uD560 \uC608\uC815\uC774\uB2E4."
+      },
+      {
+        id: "S2",
+        path: "1_Journal/daily/2026-12-16 \uC5C5\uBB34\uC77C\uC9C0.md",
+        line: 7,
+        headings: ["\uACBD\uC0AC\uB85C \uB3C4\uC0C9 \uACAC\uC801 \uAC80\uD1A0"],
+        excerpt: "\uB450 \uC5C5\uCCB4\uAC00 \uACAC\uC801\uC744 \uB0C8\uB2E4. \uAC00\uB78C\uC740 \uBC14\uD0D5\uBA74 \uBCF4\uC218 \uBE44\uC6A9\uC744 \uD3EC\uD568\uD588\uACE0 \uB098\uB798\uB294 \uBCC4\uB3C4 \uBE44\uC6A9\uC73C\uB85C \uD45C\uC2DC\uD588\uB2E4."
+      },
+      {
+        id: "S3",
+        path: "1_Journal/daily/2026-12-12 \uC5C5\uBB34\uC77C\uC9C0.md",
+        line: 7,
+        headings: ["\uD604\uC7A5 \uD569\uB3D9 \uC810\uAC80"],
+        excerpt: "\uC785\uAD6C\uC640 \uCD9C\uAD6C \uACBD\uC0AC\uB85C\uC758 \uB3C4\uB9C9 \uBC97\uACA8\uC9D0\uC744 \uC810\uAC80\uD588\uB2E4."
+      },
+      {
+        id: "S4",
+        path: "2_Notes/\uC8FC\uCC28\uC7A5 \uBBF8\uB044\uB7FC \uBC29\uC9C0 \uB300\uCC45.md",
+        line: 7,
+        headings: ["\uC8FC\uCC28\uC7A5 \uBBF8\uB044\uB7FC \uBC29\uC9C0 \uB300\uCC45"],
+        excerpt: "\uBE44\uAC00 \uC62C \uB54C \uBBF8\uB044\uB7EC\uC9C0\uB294 \uACBD\uC0AC\uB85C\uB97C \uC6B0\uC120 \uC810\uAC80\uD558\uAE30\uB85C \uD588\uB2E4."
+      }
+    ],
+    relations: [
+      { from: "S1", to: "S2", kind: "source" },
+      { from: "S1", to: "S3", kind: "source" },
+      { from: "S1", to: "S4", kind: "source" }
+    ],
+    warnings: []
+  },
+  {
+    version: 1,
+    conversationId: "sample-park",
+    turnId: "q2",
+    question: "\uB450 \uC5C5\uCCB4\uC758 \uACAC\uC801 \uCC28\uC774\uB294?",
+    grounding: "supported",
+    asOf: "2026-12-16",
+    markdown: "\uBC14\uD0D5\uBA74 \uBCF4\uC218\uB97C \uAC00\uB78C\uC740 \uD3EC\uD568\uD558\uACE0 \uB098\uB798\uB294 \uBCC4\uB3C4 \uBE44\uC6A9\uC73C\uB85C \uD45C\uC2DC\uD588\uC2B5\uB2C8\uB2E4. [S1]",
+    summary: [
+      {
+        text: "\uB450 \uC5C5\uCCB4\uC758 \uBCF4\uC218 \uBE44\uC6A9 \uBC18\uC601 \uBC29\uC2DD\uC774 \uB2E4\uB985\uB2C8\uB2E4.",
+        refs: ["S1"]
+      }
+    ],
+    timeline: [],
+    comparison: [
+      {
+        subject: "\uAC00\uB78C",
+        field: "\uBC14\uD0D5\uBA74 \uBCF4\uC218",
+        text: "\uD3EC\uD568",
+        refs: ["S1"]
+      },
+      {
+        subject: "\uB098\uB798",
+        field: "\uBC14\uD0D5\uBA74 \uBCF4\uC218",
+        text: "\uBCC4\uB3C4 \uBE44\uC6A9",
+        refs: ["S1"]
+      }
+    ],
+    openItems: [],
+    citations: [
+      {
+        id: "S1",
+        path: "1_Journal/daily/2026-12-16 \uC5C5\uBB34\uC77C\uC9C0.md",
+        line: 7,
+        headings: ["\uACBD\uC0AC\uB85C \uB3C4\uC0C9 \uACAC\uC801 \uAC80\uD1A0"],
+        excerpt: "\uB450 \uC5C5\uCCB4\uAC00 \uACAC\uC801\uC744 \uB0C8\uB2E4. \uAC00\uB78C\uC740 \uBC14\uD0D5\uBA74 \uBCF4\uC218 \uBE44\uC6A9\uC744 \uD3EC\uD568\uD588\uACE0 \uB098\uB798\uB294 \uBCC4\uB3C4 \uBE44\uC6A9\uC73C\uB85C \uD45C\uC2DC\uD588\uB2E4."
+      }
+    ],
+    relations: [],
+    warnings: []
+  },
+  {
+    version: 1,
+    conversationId: "sample-park",
+    turnId: "q3",
+    question: "\uACC4\uC57D \uD655\uC815 \uAE08\uC561\uC740?",
+    grounding: "insufficient",
+    asOf: null,
+    markdown: "\uD604\uC7AC \uC790\uB8CC\uC5D0\uC11C \uD655\uC815 \uAE08\uC561\uC744 \uD655\uC778\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.",
+    summary: [],
+    timeline: [],
+    comparison: [],
+    openItems: [],
+    citations: [],
+    relations: [],
+    warnings: ["\uACC4\uC57D\uC11C \uB610\uB294 \uC758\uACB0 \uC790\uB8CC \uD655\uC778 \uD544\uC694"]
+  }
+];
+var SAMPLE_VAULT_DOCS = {
+  "8_Wiki/issues/apt/\uC8FC\uCC28\uC7A5 \uB3C4\uC0C9 \uACF5\uC0AC.md": [
+    "---",
+    "type: issue",
+    "title: \uC8FC\uCC28\uC7A5 \uB3C4\uC0C9 \uACF5\uC0AC",
+    "status: \uC9C4\uD589\uC911",
+    "summary: \uD604\uC7A5 \uC810\uAC80 \uD6C4 \uC5C5\uCCB4 \uACAC\uC801 \uBE44\uAD50 \uC911",
+    "coverage_until: 2026-12-18",
+    "verification_status: draft",
+    "last_updated: 2026-12-18",
+    "sources:",
+    "  - 1_Journal/daily/2026-12-16 \uC5C5\uBB34\uC77C\uC9C0.md",
+    "  - 1_Journal/daily/2026-12-12 \uC5C5\uBB34\uC77C\uC9C0.md",
+    "  - 2_Notes/\uC8FC\uCC28\uC7A5 \uBBF8\uB044\uB7FC \uBC29\uC9C0 \uB300\uCC45.md",
+    "---",
+    "",
+    "# \uC8FC\uCC28\uC7A5 \uB3C4\uC0C9 \uACF5\uC0AC",
+    "",
+    "\uD604\uC7A5 \uC810\uAC80\uC744 \uB9C8\uCCE4\uACE0 \uC5C5\uCCB4 \uACAC\uC801\uC744 \uBE44\uAD50 \uC911\uC774\uB2E4. \uB3D9\uC77C \uBC94\uC704\uB85C \uC7AC\uACAC\uC801\uC744 \uC694\uCCAD\uD560 \uC608\uC815\uC774\uB2E4."
+  ].join("\n"),
+  "1_Journal/daily/2026-12-16 \uC5C5\uBB34\uC77C\uC9C0.md": [
+    "---",
+    "date: 2026-12-16",
+    "---",
+    "",
+    "# \uACBD\uC0AC\uB85C \uB3C4\uC0C9 \uACAC\uC801 \uAC80\uD1A0",
+    "",
+    "\uB450 \uC5C5\uCCB4\uAC00 \uACAC\uC801\uC744 \uB0C8\uB2E4. \uAC00\uB78C\uC740 \uBC14\uD0D5\uBA74 \uBCF4\uC218 \uBE44\uC6A9\uC744 \uD3EC\uD568\uD588\uACE0 \uB098\uB798\uB294 \uBCC4\uB3C4 \uBE44\uC6A9\uC73C\uB85C \uD45C\uC2DC\uD588\uB2E4."
+  ].join("\n"),
+  "1_Journal/daily/2026-12-12 \uC5C5\uBB34\uC77C\uC9C0.md": [
+    "---",
+    "date: 2026-12-12",
+    "---",
+    "",
+    "# \uD604\uC7A5 \uD569\uB3D9 \uC810\uAC80",
+    "",
+    "\uC785\uAD6C\uC640 \uCD9C\uAD6C \uACBD\uC0AC\uB85C\uC758 \uB3C4\uB9C9 \uBC97\uACA8\uC9D0\uC744 \uC810\uAC80\uD588\uB2E4."
+  ].join("\n"),
+  "2_Notes/\uC8FC\uCC28\uC7A5 \uBBF8\uB044\uB7FC \uBC29\uC9C0 \uB300\uCC45.md": [
+    "---",
+    "date: 2026-12-05",
+    "---",
+    "",
+    "# \uC8FC\uCC28\uC7A5 \uBBF8\uB044\uB7FC \uBC29\uC9C0 \uB300\uCC45",
+    "",
+    "\uBE44\uAC00 \uC62C \uB54C \uBBF8\uB044\uB7EC\uC9C0\uB294 \uACBD\uC0AC\uB85C\uB97C \uC6B0\uC120 \uC810\uAC80\uD558\uAE30\uB85C \uD588\uB2E4."
+  ].join("\n")
+};
+
+// src/dashboard/wiki-index.ts
+var WIKI_CATEGORY_ROOTS = [
+  { prefix: "8_Wiki/issues/apt/", category: "issues" },
+  { prefix: "8_Wiki/entities/", category: "entities" },
+  { prefix: "8_Wiki/decisions/", category: "decisions" },
+  { prefix: "8_Wiki/law/", category: "law" },
+  { prefix: "8_Wiki/facilities/", category: "facilities" }
+];
+var MANAGED_BASENAMES = /* @__PURE__ */ new Set([
+  "_index.md",
+  "_log.md",
+  "_schema.md",
+  "status.md"
+]);
+function detectWikiCategory(relPath) {
+  const norm = normalizeVaultPath(relPath);
+  for (const { prefix, category } of WIKI_CATEGORY_ROOTS) {
+    if (norm.startsWith(prefix)) return category;
+  }
+  return null;
+}
+function isManagedWikiFile(relPath) {
+  const lower = normalizeVaultPath(relPath).toLowerCase();
+  if (lower.endsWith(".base")) return true;
+  const base = lower.split("/").pop() ?? lower;
+  if (MANAGED_BASENAMES.has(base)) return true;
+  if (base.startsWith("_")) return true;
+  return false;
+}
+function extractJournalDate(relPath) {
+  const norm = normalizeVaultPath(relPath);
+  if (!norm.startsWith("1_Journal/daily/")) return null;
+  const match = /(\d{4}-\d{2}-\d{2})/.exec(norm);
+  if (!match) return null;
+  return isValidIsoDate(match[1]) ? match[1] : null;
+}
+function toStringArray(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => typeof item === "string" ? item.trim() : "").filter(Boolean);
+  }
+  if (typeof value === "string" && value.trim()) {
+    return [value.trim()];
+  }
+  return [];
+}
+function normalizeIssueStatus(raw) {
+  const s = typeof raw === "string" ? raw.replace(/\s+/g, "").trim() : "";
+  if (s === "\uC9C4\uD589\uC911" || s === "active" || s === "open") return "\uC9C4\uD589\uC911";
+  if (s === "\uBCF4\uB958" || s === "hold" || s === "pending") return "\uBCF4\uB958";
+  if (s === "\uC885\uACB0" || s === "\uC644\uB8CC" || s === "closed" || s === "done") {
+    return "\uC885\uACB0";
+  }
+  return "\uBBF8\uC0C1";
+}
+function normalizeVerificationStatus(raw) {
+  const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (s === "draft" || s === "reviewed" || s === "verified") return s;
+  return "unknown";
+}
+function readObsidianUserIgnoreFilters(app) {
+  try {
+    const vault = app.vault;
+    const filters = vault.getConfig?.("userIgnoreFilters");
+    if (Array.isArray(filters)) {
+      return filters.filter((f) => typeof f === "string" && Boolean(f.trim()));
+    }
+  } catch {
+  }
+  return [];
+}
+function getEffectiveExcludeGlobs(app, excludeGlobs) {
+  const expanded = [];
+  for (const pattern of readObsidianUserIgnoreFilters(app)) {
+    const raw = pattern.trim();
+    if (!raw) continue;
+    if (/^\/(.+)\/([gimsuy]*)$/.test(raw)) {
+      expanded.push(raw);
+      continue;
+    }
+    const norm = raw.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (!norm) continue;
+    if (norm.includes("*") || norm.includes("?")) {
+      expanded.push(norm);
+    } else {
+      expanded.push(norm, `${norm}/**`);
+    }
+  }
+  return [...excludeGlobs, ...expanded];
+}
+var WikiIndex = class {
+  constructor(app, getExcludeGlobs) {
+    this.app = app;
+    this.getExcludeGlobs = getExcludeGlobs;
+  }
+  entries = [];
+  latestJournalDate = null;
+  eventRefs = [];
+  listeners = /* @__PURE__ */ new Set();
+  onChange(listener) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  /** Build index strictly from file list + metadataCache (ZERO vault.read calls). */
+  refresh() {
+    const vault = this.app?.vault;
+    const cache = this.app?.metadataCache;
+    if (!vault || typeof vault.getMarkdownFiles !== "function") {
+      this.entries = [];
+      this.latestJournalDate = null;
+      return;
+    }
+    const excludes = getEffectiveExcludeGlobs(this.app, this.getExcludeGlobs());
+    const allFiles = vault.getMarkdownFiles();
+    const safeFileMap = /* @__PURE__ */ new Map();
+    let latestJournal = null;
+    for (const file of allFiles) {
+      const norm = normalizeVaultPath(file.path);
+      if (!isSafeDashboardPath(norm, excludes)) continue;
+      safeFileMap.set(norm, file);
+      const jDate = extractJournalDate(norm);
+      if (jDate && (!latestJournal || jDate > latestJournal)) {
+        latestJournal = jDate;
+      }
+    }
+    const rawFilePaths = new Set(allFiles.map((f) => normalizeVaultPath(f.path)));
+    const nextEntries = [];
+    for (const [normPath2, file] of safeFileMap.entries()) {
+      const category = detectWikiCategory(normPath2);
+      if (!category) continue;
+      if (isManagedWikiFile(normPath2)) continue;
+      const fileCache = cache?.getFileCache?.(file);
+      const fm = fileCache?.frontmatter && typeof fileCache.frontmatter === "object" ? fileCache.frontmatter : null;
+      const frontmatterWarning = fileCache?.frontmatterError !== void 0 && fileCache?.frontmatterError !== null ? "\uD504\uB860\uD2B8\uB9E4\uD130 \uD30C\uC2F1 \uC624\uB958" : null;
+      const basename = file.basename || normPath2.split("/").pop()?.replace(/\.md$/i, "") || normPath2;
+      const name = typeof fm?.title === "string" && fm.title.trim() || typeof fm?.name === "string" && fm.name.trim() || basename;
+      const aliases = toStringArray(fm?.aliases);
+      const summary = typeof fm?.summary === "string" ? fm.summary.trim() : "";
+      const status = normalizeIssueStatus(fm?.status);
+      const verificationStatus = normalizeVerificationStatus(fm?.verification_status);
+      const coverageUntil = isValidIsoDate(fm?.coverage_until) ? fm.coverage_until : null;
+      const lastUpdated = isValidIsoDate(fm?.last_updated) ? fm.last_updated : null;
+      const hasNewerJournal = Boolean(
+        coverageUntil && latestJournal && latestJournal > coverageUntil
+      );
+      const rawSources = toStringArray(fm?.sources);
+      const sources = [];
+      for (const rawSrc of rawSources) {
+        const cleanSrc = normalizeVaultPath(rawSrc.replace(/^\[\[|\]\]$/g, "").split("|")[0]);
+        if (!isSafeDashboardPath(cleanSrc, excludes)) {
+          sources.push({ raw: "", status: "excluded", resolvedPath: null });
+          continue;
+        }
+        if (safeFileMap.has(cleanSrc)) {
+          sources.push({
+            raw: cleanSrc,
+            status: "resolved",
+            resolvedPath: cleanSrc
+          });
+        } else if (rawFilePaths.has(cleanSrc)) {
+          sources.push({ raw: "", status: "excluded", resolvedPath: null });
+        } else {
+          sources.push({
+            raw: cleanSrc,
+            status: "missing",
+            resolvedPath: null
+          });
+        }
+      }
+      const rawRelated = toStringArray(fm?.related_wiki);
+      const relatedWiki = rawRelated.filter(
+        (rel) => isSafeDashboardPath(rel.replace(/^\[\[|\]\]$/g, "").split("|")[0], excludes)
+      );
+      nextEntries.push({
+        path: normPath2,
+        category,
+        name,
+        aliases,
+        summary,
+        status,
+        verificationStatus,
+        coverageUntil,
+        lastUpdated,
+        hasNewerJournal,
+        sources,
+        relatedWiki,
+        frontmatterWarning,
+        mtime: file.stat?.mtime ?? 0
+      });
+    }
+    nextEntries.sort((a, b) => {
+      const dateA = a.lastUpdated ?? "";
+      const dateB = b.lastUpdated ?? "";
+      if (dateA !== dateB) return dateB.localeCompare(dateA);
+      return b.mtime - a.mtime;
+    });
+    this.entries = nextEntries;
+    this.latestJournalDate = latestJournal;
+    for (const listener of this.listeners) listener();
+  }
+  subscribe() {
+    this.unsubscribe();
+    this.refresh();
+    const vault = this.app?.vault;
+    const cache = this.app?.metadataCache;
+    const onVaultChange = () => this.refresh();
+    for (const evt of ["create", "modify", "delete", "rename"]) {
+      const ref = vault?.on?.(evt, onVaultChange);
+      if (ref) this.eventRefs.push({ ref, source: "vault" });
+    }
+    const cacheRef = cache?.on?.("changed", onVaultChange);
+    if (cacheRef) {
+      this.eventRefs.push({ ref: cacheRef, source: "cache" });
+    }
+  }
+  unsubscribe() {
+    const vault = this.app?.vault;
+    const cache = this.app?.metadataCache;
+    for (const wrapped of this.eventRefs.splice(0)) {
+      const entry = wrapped;
+      if (entry.source === "vault") vault?.offref?.(entry.ref);
+      else cache?.offref?.(entry.ref);
+    }
+  }
+  dispose() {
+    this.unsubscribe();
+    this.listeners.clear();
+  }
+  getAll() {
+    return [...this.entries];
+  }
+  getStats() {
+    const byCategory = {
+      issues: 0,
+      entities: 0,
+      decisions: 0,
+      law: 0,
+      facilities: 0
+    };
+    let activeIssues = 0;
+    let onHoldIssues = 0;
+    let closedIssues = 0;
+    let draftCount = 0;
+    let reviewedCount = 0;
+    let verifiedCount = 0;
+    let missingSourceCount = 0;
+    for (const entry of this.entries) {
+      byCategory[entry.category]++;
+      if (entry.category === "issues") {
+        if (entry.status === "\uC9C4\uD589\uC911") activeIssues++;
+        else if (entry.status === "\uBCF4\uB958") onHoldIssues++;
+        else if (entry.status === "\uC885\uACB0") closedIssues++;
+      }
+      if (entry.verificationStatus === "draft") draftCount++;
+      else if (entry.verificationStatus === "reviewed") reviewedCount++;
+      else if (entry.verificationStatus === "verified") verifiedCount++;
+      missingSourceCount += entry.sources.filter((s) => s.status === "missing").length;
+    }
+    return {
+      total: this.entries.length,
+      byCategory,
+      activeIssues,
+      onHoldIssues,
+      closedIssues,
+      draftCount,
+      reviewedCount,
+      verifiedCount,
+      latestJournalDate: this.latestJournalDate,
+      missingSourceCount
+    };
+  }
+  filter(criteria) {
+    const query = (criteria.query || "").trim().toLowerCase();
+    return this.entries.filter((entry) => {
+      if (criteria.category && criteria.category !== "all" && entry.category !== criteria.category) {
+        return false;
+      }
+      if (criteria.status && criteria.status !== "all" && entry.status !== criteria.status) {
+        return false;
+      }
+      if (criteria.verificationStatus && criteria.verificationStatus !== "all" && entry.verificationStatus !== criteria.verificationStatus) {
+        return false;
+      }
+      if (criteria.dateFrom) {
+        const refDate = entry.coverageUntil ?? entry.lastUpdated;
+        if (!refDate || refDate < criteria.dateFrom) return false;
+      }
+      if (criteria.dateTo) {
+        const refDate = entry.coverageUntil ?? entry.lastUpdated;
+        if (!refDate || refDate > criteria.dateTo) return false;
+      }
+      if (query) {
+        const haystack = [
+          entry.name,
+          entry.summary,
+          entry.path,
+          ...entry.aliases
+        ].join(" ").toLowerCase();
+        if (!haystack.includes(query)) return false;
+      }
+      return true;
+    });
+  }
+};
+
+// src/dashboard/evidence-reader.ts
+function findHeadingSectionRange(lines, targetHeading) {
+  if (!targetHeading || !targetHeading.trim()) {
+    return [0, lines.length];
+  }
+  const needle = targetHeading.trim();
+  let startIdx = -1;
+  let startLevel = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const match = /^(#{1,6})\s+(.+?)\s*$/.exec(lines[i]);
+    if (!match) continue;
+    const level = match[1].length;
+    const text = match[2].trim();
+    if (startIdx < 0) {
+      if (text === needle) {
+        startIdx = i + 1;
+        startLevel = level;
+      }
+    } else if (level <= startLevel) {
+      return [startIdx, i];
+    }
+  }
+  if (startIdx >= 0) return [startIdx, lines.length];
+  return [0, lines.length];
+}
+function buildContextLines(lines, centerIdx, radius = 2) {
+  const start = Math.max(0, centerIdx - radius);
+  const end = Math.min(lines.length, centerIdx + radius + 1);
+  const out = [];
+  for (let i = start; i < end; i++) {
+    const text = lines[i];
+    const highlighted = i === centerIdx;
+    if (!text.trim() && !highlighted) continue;
+    out.push({ lineNo: i + 1, text, highlighted });
+  }
+  return out;
+}
+async function readVerifiedEvidence(app, citation, excludeGlobs, fallbackText) {
+  const normPath2 = normalizeVaultPath(citation.path);
+  const effectiveExcludes = getEffectiveExcludeGlobs(app, excludeGlobs);
+  if (!isSafeDashboardPath(normPath2, effectiveExcludes)) {
+    return {
+      status: "excluded",
+      citationId: citation.id,
+      path: "",
+      resolvedLine: null,
+      contextLines: [],
+      warning: "\uC81C\uC678\uB41C \uBB38\uC11C\uC774\uBBC0\uB85C \uB0B4\uC6A9\uC744 \uD45C\uC2DC\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4."
+    };
+  }
+  let content = null;
+  if (fallbackText !== void 0) {
+    content = fallbackText;
+  } else {
+    const abstract = app?.vault?.getAbstractFileByPath?.(normPath2);
+    if (!abstract || typeof app?.vault?.read !== "function") {
+      return {
+        status: "missing",
+        citationId: citation.id,
+        path: normPath2,
+        resolvedLine: null,
+        contextLines: [],
+        warning: "\uC6D0\uBB38 \uD30C\uC77C\uC774 \uC5C6\uAC70\uB098 \uC774\uB3D9\uB418\uC5C8\uC2B5\uB2C8\uB2E4."
+      };
+    }
+    try {
+      content = await app.vault.read(abstract);
+    } catch {
+      return {
+        status: "missing",
+        citationId: citation.id,
+        path: normPath2,
+        resolvedLine: null,
+        contextLines: [],
+        warning: "\uC6D0\uBB38 \uD30C\uC77C\uC744 \uC77D\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4."
+      };
+    }
+  }
+  const lines = content.replace(/\r\n/g, "\n").split("\n");
+  const expected = citation.excerpt.replace(/\r\n/g, "\n").trim();
+  const normBlock = (s) => s.replace(/\s+/g, " ").trim();
+  const expectedNorm = normBlock(expected);
+  const expectedLineCount = expected ? expected.split("\n").length : 1;
+  const matchesAtLine = (idx) => {
+    if (!expectedNorm) return true;
+    if (lines[idx].trim() === expected) return true;
+    if (expectedLineCount > 1) {
+      const windowEnd = Math.min(lines.length, idx + expectedLineCount + 2);
+      const joined = normBlock(lines.slice(idx, windowEnd).join("\n"));
+      if (joined.includes(expectedNorm)) return true;
+    } else if (normBlock(lines[idx]).includes(expectedNorm)) {
+      return true;
+    }
+    return false;
+  };
+  const targetIdx = citation.line - 1;
+  if (targetIdx >= 0 && targetIdx < lines.length && matchesAtLine(targetIdx)) {
+    return {
+      status: "matched",
+      citationId: citation.id,
+      path: normPath2,
+      resolvedLine: targetIdx + 1,
+      contextLines: buildContextLines(lines, targetIdx),
+      warning: null
+    };
+  }
+  if (expected) {
+    const lastHeading = citation.headings[citation.headings.length - 1];
+    const [secStart, secEnd] = findHeadingSectionRange(lines, lastHeading);
+    const firstExpectedLine = normBlock(expected.split("\n")[0]);
+    const matches = [];
+    for (let i = secStart; i < secEnd; i++) {
+      if (lines[i].trim() === expected) {
+        matches.push(i);
+      } else if (expectedLineCount > 1 && firstExpectedLine && normBlock(lines[i]).includes(firstExpectedLine) && matchesAtLine(i)) {
+        matches.push(i);
+      }
+    }
+    if (matches.length === 1) {
+      return {
+        status: "relocated",
+        citationId: citation.id,
+        path: normPath2,
+        resolvedLine: matches[0] + 1,
+        contextLines: buildContextLines(lines, matches[0]),
+        warning: "\uC6D0\uBB38 \uC904 \uBC88\uD638\uAC00 \uBCC0\uACBD\uB418\uC5B4 \uAC19\uC740 \uC81C\uBAA9 \uC544\uB798\uC5D0\uC11C \uC704\uCE58\uB97C \uB2E4\uC2DC \uCC3E\uC558\uC2B5\uB2C8\uB2E4."
+      };
+    }
+  }
+  return {
+    status: "changed",
+    citationId: citation.id,
+    path: normPath2,
+    resolvedLine: null,
+    contextLines: [],
+    warning: "\uC778\uC6A9 \uC774\uD6C4 \uC6D0\uBB38\uC774 \uBCC0\uACBD\uB418\uC5B4 \uC815\uD655\uD55C \uC904\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uBB38\uC11C \uC804\uCCB4\uB97C \uC5F4\uC5B4 \uD655\uC778\uD558\uC138\uC694."
+  };
+}
+
+// src/dashboard/scope.ts
+function createDefaultScopeState() {
+  return {
+    scope: "vault",
+    selectedKeys: [],
+    dateFrom: null,
+    dateTo: null
+  };
+}
+function toggleSelectedEvidence(state, key) {
+  const encoded = makeEvidenceKey(key);
+  const exists = state.selectedKeys.some((k) => makeEvidenceKey(k) === encoded);
+  const selectedKeys = exists ? state.selectedKeys.filter((k) => makeEvidenceKey(k) !== encoded) : [...state.selectedKeys, key];
+  return {
+    ...state,
+    selectedKeys,
+    scope: selectedKeys.length === 0 && state.scope === "selected" ? "vault" : state.scope
+  };
+}
+function resolveSelectedPaths(turns, selectedKeys, excludeGlobs = []) {
+  const paths = /* @__PURE__ */ new Set();
+  for (const key of selectedKeys) {
+    const turn = turns.find(
+      (t) => t.conversationId === key.conversationId && t.turnId === key.turnId
+    );
+    if (!turn) continue;
+    const citation = turn.citations.find((c) => c.id === key.citationId);
+    if (!citation) continue;
+    if (!isSafeDashboardPath(citation.path, excludeGlobs)) continue;
+    paths.add(normalizeVaultPath(citation.path));
+  }
+  return [...paths].sort();
+}
+function canExecuteScopedQuery(state, turns, options) {
+  const hasDateFilter = Boolean(state.dateFrom || state.dateTo);
+  if (state.dateFrom && !isValidIsoDate(state.dateFrom)) {
+    return {
+      allowed: false,
+      reason: "\uC2DC\uC791 \uB0A0\uC9DC \uD615\uC2DD\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4 (YYYY-MM-DD).",
+      allowedPaths: []
+    };
+  }
+  if (state.dateTo && !isValidIsoDate(state.dateTo)) {
+    return {
+      allowed: false,
+      reason: "\uC885\uB8CC \uB0A0\uC9DC \uD615\uC2DD\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4 (YYYY-MM-DD).",
+      allowedPaths: []
+    };
+  }
+  if (state.dateFrom && state.dateTo && state.dateFrom > state.dateTo) {
+    return {
+      allowed: false,
+      reason: "\uC2DC\uC791 \uB0A0\uC9DC\uAC00 \uC885\uB8CC \uB0A0\uC9DC\uBCF4\uB2E4 \uB2A6\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.",
+      allowedPaths: []
+    };
+  }
+  if (state.scope === "selected") {
+    const allowedPaths = resolveSelectedPaths(
+      turns,
+      state.selectedKeys,
+      options.excludeGlobs ?? []
+    );
+    if (allowedPaths.length === 0) {
+      return {
+        allowed: false,
+        reason: "\uC120\uD0DD\uD55C \uADFC\uAC70 \uBB38\uC11C\uAC00 \uC5C6\uC5B4 \uC9C8\uBB38\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uADFC\uAC70\uB97C \uC120\uD0DD\uD558\uAC70\uB098 \uC804\uCCB4 \uBCFC\uD2B8\uB85C \uC804\uD658\uD558\uC138\uC694.",
+        allowedPaths: []
+      };
+    }
+    if (!options.supportsDashboardScope) {
+      return {
+        allowed: false,
+        reason: "\uD604\uC7AC \uAC80\uC0C9 \uBC31\uC5D4\uB4DC\uAC00 \uC120\uD0DD \uADFC\uAC70 \uBC94\uC704 \uC81C\uD55C\uC744 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC544 \uC2E4\uD589\uC744 \uCC28\uB2E8\uD588\uC2B5\uB2C8\uB2E4.",
+        allowedPaths: []
+      };
+    }
+    return { allowed: true, reason: null, allowedPaths };
+  }
+  if (hasDateFilter && !options.supportsDashboardScope) {
+    return {
+      allowed: false,
+      reason: "\uD604\uC7AC \uAC80\uC0C9 \uBC31\uC5D4\uB4DC\uAC00 \uAE30\uAC04 \uD544\uD130 \uC81C\uD55C\uC744 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC544 \uC2E4\uD589\uC744 \uCC28\uB2E8\uD588\uC2B5\uB2C8\uB2E4.",
+      allowedPaths: []
+    };
+  }
+  return { allowed: true, reason: null, allowedPaths: [] };
+}
+
+// src/dashboard/view-renderers.ts
+function fileStem(filePath) {
+  const base = filePath.split("/").pop() ?? filePath;
+  return base.replace(/\.md$/i, "");
+}
+function citationNumber(id) {
+  const match = /^S([1-9][0-9]*)$/.exec(id);
+  return match ? match[1] : id;
+}
+function createRefButton(container, citationId, citations, callbacks) {
+  const found = citations.find((c) => c.id === citationId);
+  if (!found) {
+    container.createSpan({ text: `[${citationId}]` });
+    return;
+  }
+  const num = citationNumber(citationId);
+  const btn = container.createEl("button", {
+    cls: `vs-dash-cite-btn${callbacks.selectedCitationId === citationId ? " is-active" : ""}`,
+    text: num,
+    attr: {
+      type: "button",
+      "data-citation-id": citationId,
+      "aria-label": `\uADFC\uAC70 ${num}: ${found.path} ${found.line}\uD589`
+    }
+  });
+  btn.addEventListener("click", () => callbacks.onOpenCitation(citationId, btn));
+}
+function renderInlineMarkdownWithRefs(container, text, citations, callbacks) {
+  const pattern = /\[(S[1-9][0-9]*)\]/g;
+  let cursor = 0;
+  for (const match of text.matchAll(pattern)) {
+    const idx = match.index ?? 0;
+    if (idx > cursor) container.createSpan({ text: text.slice(cursor, idx) });
+    createRefButton(container, match[1], citations, callbacks);
+    cursor = idx + match[0].length;
+  }
+  if (cursor < text.length) container.createSpan({ text: text.slice(cursor) });
+}
+function renderAnswerTabView(container, turn, callbacks) {
+  const card = container.createDiv({ cls: "vs-dash-summary-card" });
+  const top = card.createDiv({ cls: "vs-dash-summary-top" });
+  const label = turn.grounding === "supported" ? "\uADFC\uAC70 \uD655\uC778" : turn.grounding === "partial" ? "\uBD80\uBD84 \uD655\uC778" : "\uADFC\uAC70 \uBD80\uC871";
+  top.createSpan({
+    cls: `vs-dash-status-badge is-${turn.grounding}`,
+    text: `\u25CF ${label}`
+  });
+  if (turn.asOf) {
+    top.createSpan({
+      cls: "vs-dash-asof",
+      text: `${turn.asOf.replace(/-/g, ".")} \uAE30\uC900`
+    });
+  }
+  if (turn.summary.length > 0) {
+    const conclusionEl = card.createDiv({ cls: "vs-dash-conclusion" });
+    renderInlineMarkdownWithRefs(
+      conclusionEl,
+      turn.summary[0].text,
+      turn.citations,
+      callbacks
+    );
+    if (turn.summary[0].refs?.length) {
+      const refs = conclusionEl.createSpan({ cls: "vs-dash-ref-group" });
+      for (const ref of turn.summary[0].refs) {
+        createRefButton(refs, ref, turn.citations, callbacks);
+      }
+    }
+  }
+  const body = container.createDiv({ cls: "vs-dash-answer-body" });
+  renderInlineMarkdownWithRefs(body, turn.markdown, turn.citations, callbacks);
+  if (turn.openItems.length > 0) {
+    const sec = container.createDiv({ cls: "vs-dash-progress" });
+    sec.createEl("h3", { text: "\uB0A8\uC740 \uC77C" });
+    for (const item of turn.openItems) {
+      const row = sec.createDiv({ cls: "vs-dash-progress-row" });
+      row.createSpan({ cls: "vs-dash-progress-text", text: item.text });
+      for (const ref of item.refs) {
+        createRefButton(row, ref, turn.citations, callbacks);
+      }
+    }
+  }
+  if (turn.timeline.length > 0) {
+    renderTimelineTabView(container, turn, callbacks, "\uC9C4\uD589 \uACBD\uACFC");
+  }
+  if (turn.warnings.length > 0) {
+    const warnBox = container.createDiv({ cls: "vs-dash-warnings" });
+    for (const w of turn.warnings) {
+      warnBox.createDiv({ cls: "vs-dash-warning-item", text: `\uC8FC\uC758: ${w}` });
+    }
+  }
+}
+function renderTimelineTabView(container, turn, callbacks, heading = "\uD0C0\uC784\uB77C\uC778") {
+  if (turn.timeline.length === 0) {
+    container.createDiv({
+      cls: "vs-dash-muted",
+      text: "\uD45C\uC2DC\uD560 \uD0C0\uC784\uB77C\uC778 \uD56D\uBAA9\uC774 \uC5C6\uC2B5\uB2C8\uB2E4."
+    });
+    return;
+  }
+  const dated = turn.timeline.filter((item) => item.date !== null).sort((a, b) => (b.date ?? "").localeCompare(a.date ?? ""));
+  const undated = turn.timeline.filter((item) => item.date === null);
+  const sec = container.createDiv({ cls: "vs-dash-progress" });
+  const head = sec.createDiv({ cls: "vs-dash-progress-head" });
+  head.createEl("h3", { text: heading });
+  head.createSpan({ cls: "vs-dash-muted", text: "\uC0AC\uAC74 \uB0A0\uC9DC \uAE30\uC900" });
+  for (const item of dated) {
+    const row = sec.createDiv({ cls: "vs-dash-progress-row vs-dash-timeline-row" });
+    row.createSpan({
+      cls: "vs-dash-progress-date",
+      text: item.date.replace(/-/g, ".")
+    });
+    const textEl = row.createSpan({ cls: "vs-dash-progress-text", text: item.text });
+    textEl.addEventListener("click", () => {
+      if (item.refs[0]) callbacks.onOpenCitation(item.refs[0], row);
+    });
+    const refWrap = row.createSpan({ cls: "vs-dash-ref-group" });
+    for (const ref of item.refs) {
+      createRefButton(refWrap, ref, turn.citations, callbacks);
+    }
+  }
+  if (undated.length > 0) {
+    const group = sec.createDiv({ cls: "vs-dash-undated-group" });
+    group.createDiv({ cls: "vs-dash-section-label", text: "\uB0A0\uC9DC \uBBF8\uC0C1" });
+    for (const item of undated) {
+      const row = group.createDiv({ cls: "vs-dash-progress-row vs-dash-timeline-row" });
+      row.createSpan({ cls: "vs-dash-progress-date", text: "\uB0A0\uC9DC \uBBF8\uC0C1" });
+      row.createSpan({ cls: "vs-dash-progress-text", text: item.text });
+      const refWrap = row.createSpan({ cls: "vs-dash-ref-group" });
+      for (const ref of item.refs) {
+        createRefButton(refWrap, ref, turn.citations, callbacks);
+      }
+    }
+  }
+}
+function renderComparisonTabView(container, turn, callbacks) {
+  if (turn.comparison.length === 0) {
+    container.createDiv({
+      cls: "vs-dash-muted",
+      text: "\uBE44\uAD50\uD560 \uD56D\uBAA9\uC774 \uC5C6\uC2B5\uB2C8\uB2E4."
+    });
+    return;
+  }
+  const subjects = [];
+  const fields = [];
+  const cellMap = /* @__PURE__ */ new Map();
+  for (const row of turn.comparison) {
+    if (!subjects.includes(row.subject)) subjects.push(row.subject);
+    if (!fields.includes(row.field)) fields.push(row.field);
+    cellMap.set(`${row.field}::${row.subject}`, {
+      text: row.text,
+      refs: row.refs
+    });
+  }
+  const wrap = container.createDiv({ cls: "vs-dash-table-scroll" });
+  const table = wrap.createEl("table", { cls: "vs-dash-table" });
+  const theadRow = table.createEl("thead").createEl("tr");
+  theadRow.createEl("th", { text: "\uD56D\uBAA9" });
+  for (const subject of subjects) {
+    theadRow.createEl("th", { text: subject });
+  }
+  const tbody = table.createEl("tbody");
+  for (const field of fields) {
+    const tr = tbody.createEl("tr");
+    tr.createEl("th", { text: field });
+    for (const subject of subjects) {
+      const td2 = tr.createEl("td");
+      const cell = cellMap.get(`${field}::${subject}`);
+      if (!cell) {
+        td2.createSpan({ cls: "vs-dash-muted", text: "\uD655\uC778 \uD544\uC694" });
+      } else {
+        td2.createSpan({ text: cell.text });
+        const refs = td2.createSpan({ cls: "vs-dash-ref-group" });
+        for (const ref of cell.refs) {
+          createRefButton(refs, ref, turn.citations, callbacks);
+        }
+      }
+    }
+  }
+}
+function renderNotesTabView(container, turn, callbacks) {
+  if (turn.citations.length === 0 && !callbacks.candidateEvidencePaths?.length) {
+    container.createDiv({
+      cls: "vs-dash-muted",
+      text: "\uAD00\uB828 \uBB38\uC11C\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4."
+    });
+    return;
+  }
+  const byPath = /* @__PURE__ */ new Map();
+  for (const c of turn.citations) {
+    const list = byPath.get(c.path) ?? [];
+    list.push(c);
+    byPath.set(c.path, list);
+  }
+  if (byPath.size > 0) {
+    const citedSec = container.createDiv({ cls: "vs-dash-note-list" });
+    citedSec.createDiv({
+      cls: "vs-dash-section-label",
+      text: `\uC778\uC6A9\uB41C \uADFC\uAC70 (${byPath.size})`
+    });
+    for (const [path, items] of byPath.entries()) {
+      const primary = items[0];
+      const key = {
+        conversationId: turn.conversationId,
+        turnId: turn.turnId,
+        citationId: primary.id
+      };
+      const encoded = makeEvidenceKey(key);
+      const isSelected = callbacks.selectedEvidenceKeys.has(encoded);
+      const card = citedSec.createDiv({ cls: "vs-dash-note-card vs-dash-note-selectable" });
+      const rowHead = card.createDiv({ cls: "vs-dash-note-head" });
+      const checkbox = rowHead.createEl("input", {
+        cls: "vs-dash-select-check",
+        attr: {
+          type: "checkbox",
+          "aria-label": `${fileStem(path)} \uC120\uD0DD`,
+          ...isSelected ? { checked: "checked" } : {}
+        }
+      });
+      checkbox.addEventListener(
+        "change",
+        () => callbacks.onToggleSelectEvidence(key)
+      );
+      const titleBtn = rowHead.createEl("button", {
+        cls: "vs-dash-note-link-btn",
+        text: fileStem(path),
+        attr: { type: "button" }
+      });
+      titleBtn.addEventListener(
+        "click",
+        () => callbacks.onOpenCitation(primary.id, titleBtn)
+      );
+      rowHead.createSpan({
+        cls: "vs-dash-badge is-mint",
+        text: `\uC778\uC6A9 ${items.length}`
+      });
+      card.createDiv({ cls: "vs-dash-muted", text: path });
+    }
+  }
+  const citedPaths = new Set(byPath.keys());
+  const candidates = (callbacks.candidateEvidencePaths ?? []).filter(
+    (item) => !citedPaths.has(item.path)
+  );
+  if (candidates.length > 0) {
+    const candSec = container.createDiv({ cls: "vs-dash-note-list" });
+    candSec.createDiv({
+      cls: "vs-dash-section-label",
+      text: `\uAC80\uC0C9 \uD6C4\uBCF4 (${candidates.length})`
+    });
+    for (const cand of candidates) {
+      const card = candSec.createDiv({ cls: "vs-dash-note-card" });
+      const rowHead = card.createDiv({ cls: "vs-dash-note-head" });
+      rowHead.createSpan({ cls: "vs-dash-note-title", text: fileStem(cand.path) });
+      rowHead.createSpan({ cls: "vs-dash-badge", text: "\uD6C4\uBCF4" });
+      card.createDiv({ cls: "vs-dash-muted", text: cand.path });
+    }
+  }
+}
+function renderRelationsTabView(container, turn, callbacks) {
+  if (turn.relations.length === 0) {
+    container.createDiv({
+      cls: "vs-dash-muted",
+      text: "\uD655\uC778\uB41C \uC5F0\uACB0 \uAD00\uACC4\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4."
+    });
+    return;
+  }
+  const list = container.createDiv({ cls: "vs-dash-rel-list" });
+  list.createDiv({
+    cls: "vs-dash-section-label",
+    text: `\uD655\uC778\uB41C 1\uB2E8\uACC4 \uC5F0\uACB0 (${turn.relations.length})`
+  });
+  for (const edge of turn.relations) {
+    const fromDoc = turn.citations.find((c) => c.id === edge.from);
+    const toDoc = turn.citations.find((c) => c.id === edge.to);
+    if (!fromDoc || !toDoc) continue;
+    const row = list.createDiv({ cls: "vs-dash-rel-row" });
+    const left = row.createEl("button", {
+      cls: "vs-dash-note-link-btn",
+      text: `${fileStem(fromDoc.path)} \u2192 ${fileStem(toDoc.path)}`,
+      attr: { type: "button" }
+    });
+    left.addEventListener("click", () => callbacks.onOpenCitation(toDoc.id, left));
+    row.createSpan({
+      cls: "vs-dash-rel-kind",
+      text: edge.kind === "source" ? "\uCD9C\uCC98" : "\uC704\uD0A4\uB9C1\uD06C"
+    });
+  }
+}
+
+// src/dashboard/note-export.ts
+var import_obsidian20 = require("obsidian");
+function buildDashboardNoteMarkdown(turn) {
+  const legacyCitations = turn.citations.map((c, idx) => ({
+    id: c.id,
+    file_path: c.path,
+    start_line: Math.max(1, c.line),
+    heading_path: c.headings,
+    rank: idx + 1,
+    score: 0
+  }));
+  return toNoteMarkdown(turn.markdown, legacyCitations);
+}
+function prepareNewNoteTarget(app, turn, explicitFolder) {
+  const markdown = buildDashboardNoteMarkdown(turn);
+  const { title } = extractCleanNoteTitleAndBody(turn.question, markdown);
+  const folder = resolveTargetFolder(app, explicitFolder);
+  const fullPath = getUniqueFilePath(app, folder, title);
+  return { title, folder, fullPath, markdown };
+}
+async function executeCreateDashboardNote(app, prepared) {
+  return createNoteFromMarkdown(app, {
+    title: prepared.title,
+    content: prepared.markdown,
+    folder: prepared.folder || void 0,
+    openInNewTab: true
+  });
+}
+function captureActiveInsertTarget(app) {
+  const view = app?.workspace?.getActiveViewOfType?.(import_obsidian20.MarkdownView);
+  const filePath = view?.file?.path;
+  if (!view || !view.editor || !filePath) return null;
+  return { view, filePath };
+}
+function executeInsertToCapturedTarget(app, target, markdown) {
+  const currentActive = app?.workspace?.getActiveViewOfType?.(import_obsidian20.MarkdownView);
+  if (!currentActive || currentActive !== target.view || currentActive.file?.path !== target.filePath) {
+    return {
+      ok: false,
+      reason: "\uD65C\uC131 \uD0ED\uC774 \uBCC0\uACBD\uB418\uC5B4 \uC0BD\uC785\uC744 \uC911\uB2E8\uD588\uC2B5\uB2C8\uB2E4. \uB300\uC0C1 \uB178\uD2B8\uB97C \uB2E4\uC2DC \uD655\uC778\uD558\uC138\uC694."
+    };
+  }
+  const editor = target.view.editor;
+  if (!editor) {
+    return { ok: false, reason: "\uC5D0\uB514\uD130\uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4." };
+  }
+  const content = editor.getValue();
+  if (content.length === 0) {
+    editor.setValue(markdown);
+  } else {
+    const pos = editor.somethingSelected?.() ? editor.getCursor?.("to") ?? editor.getCursor?.() ?? { line: 0, ch: 0 } : editor.getCursor?.() ?? { line: 0, ch: 0 };
+    const lineText = editor.getLine?.(pos.line) ?? "";
+    if (lineText.trim().length > 0) {
+      editor.replaceRange(`
+
+${markdown}
+`, pos);
+    } else {
+      editor.replaceRange(`${markdown}
+`, pos);
+    }
+  }
+  return { ok: true };
+}
+async function copyDashboardTurnMarkdown(turn) {
+  return copyMarkdownToClipboard(buildDashboardNoteMarkdown(turn));
+}
+
+// src/dashboard/dashboard-view.ts
+var VALID_SECTIONS = [
+  "home",
+  "ai",
+  "wiki",
+  "active",
+  "bookmarks"
+];
+var VALID_TABS = [
+  "answer",
+  "timeline",
+  "comparison",
+  "notes",
+  "relations"
+];
+function fileDisplayName(filePath) {
+  const base = filePath.split("/").pop() ?? filePath;
+  return base.replace(/\.md$/i, "");
+}
+function citationIndex(id) {
+  const match = /^S([1-9][0-9]*)$/.exec(id);
+  return match ? Number(match[1]) : 0;
+}
+function folderLabel(filePath) {
+  if (filePath.startsWith("8_Wiki/")) return "\uC704\uD0A4";
+  if (filePath.startsWith("1_Journal/daily/")) return "\uC5C5\uBB34\uC77C\uC9C0";
+  if (filePath.startsWith("2_Notes/")) return "\uB178\uD2B8";
+  if (filePath.startsWith("3_External/")) return "\uC678\uBD80\uC790\uB8CC";
+  return filePath.split("/")[0] || "\uBB38\uC11C";
+}
+function docDateLabel(filePath, content) {
+  if (content) {
+    const match = /^(?:date|coverage_until):\s*(\d{4}-\d{2}-\d{2})/m.exec(
+      content
+    );
+    if (match) return match[1].replace(/-/g, ".");
+  }
+  const fileMatch = /(\d{4}-\d{2}-\d{2})/.exec(filePath);
+  if (fileMatch) return fileMatch[1].replace(/-/g, ".");
+  return "";
+}
+var WikiDashboardView = class extends import_obsidian21.ItemView {
+  constructor(viewLeaf, owner) {
+    super(viewLeaf);
+    this.owner = owner;
+  }
+  listeners = [];
+  resizeObserver = null;
+  rootEl;
+  leftPaneEl;
+  centerPaneEl;
+  centerScrollEl;
+  rightPaneEl;
+  inputEl;
+  cancelBtnEl;
+  sendBtnEl;
+  statusTextEl;
+  sidebarToggleEl;
+  modelSelectEl;
+  effortSelectEl;
+  transientStateEl;
+  session;
+  layoutMode = "three-column";
+  layoutPrefs = loadLayoutPrefs();
+  section = "home";
+  activeTab = "answer";
+  draftQuery = "";
+  lastSubmittedQuery = "";
+  centerScrollTop = 0;
+  isSampleMode = false;
+  conversationId = `dash-${Date.now()}`;
+  sessionCreated = "";
+  sessionTitle = "";
+  turns = [];
+  historyMetas = [];
+  lastLiveError = null;
+  activeTurnIndex = 0;
+  selectedCitationId = null;
+  evidenceDrawerOpen = false;
+  lastCitationInvoker = null;
+  isBusy = false;
+  wikiIndex = null;
+  wikiUnsubscribe = null;
+  wikiFilterCategory = "all";
+  wikiFilterStatus = "all";
+  wikiFilterVerification = "all";
+  wikiSearchQuery = "";
+  selectedWikiPath = null;
+  selectedWikiBody = "";
+  previewCache = /* @__PURE__ */ new Map();
+  previewRequestSeq = 0;
+  scopeState = createDefaultScopeState();
+  scopeBarEl;
+  bookmarks = [];
+  activeResizeCleanup = null;
+  lastSubmittedAllowedPaths = void 0;
+  turnCandidates = /* @__PURE__ */ new Map();
+  onKeyDownGlobal = (event) => {
+    if (event.key !== "Escape") return;
+    if (this.selectedCitationId || this.evidenceDrawerOpen) {
+      event.preventDefault();
+      this.closeEvidencePreview(true);
+    }
+  };
+  getViewType() {
+    return VIEW_TYPE_WIKI_DASHBOARD;
+  }
+  getDisplayText() {
+    return "Wiki Dashboard";
+  }
+  getIcon() {
+    return ICON_DASHBOARD;
+  }
+  getState() {
+    if (this.inputEl) this.draftQuery = this.inputEl.value;
+    if (this.centerScrollEl) {
+      this.centerScrollTop = this.centerScrollEl.scrollTop || 0;
+    }
+    return {
+      draftQuery: this.draftQuery,
+      section: this.section,
+      activeTab: this.activeTab,
+      centerScrollTop: this.centerScrollTop,
+      isSampleMode: this.isSampleMode
+    };
+  }
+  async setState(state, result) {
+    await super.setState(state, result);
+    if (state && typeof state === "object") {
+      const s = state;
+      if (typeof s.draftQuery === "string") this.draftQuery = s.draftQuery;
+      if (s.section && VALID_SECTIONS.includes(s.section)) {
+        this.section = s.section;
+      }
+      if (s.activeTab && VALID_TABS.includes(s.activeTab)) {
+        this.activeTab = s.activeTab;
+      }
+      if (typeof s.centerScrollTop === "number" && s.centerScrollTop >= 0) {
+        this.centerScrollTop = s.centerScrollTop;
+      }
+      if (s.isSampleMode) {
+        this.isSampleMode = true;
+        this.turns = SAMPLE_SESSION_TURNS.map((t) => ({ ...t }));
+        this.conversationId = "sample-park";
+      }
+    }
+    if (this.rootEl) {
+      if (this.inputEl) this.inputEl.value = this.draftQuery;
+      this.renderAll();
+      if (this.centerScrollEl) {
+        this.centerScrollEl.scrollTop = this.centerScrollTop;
+      }
+    }
+  }
+  /** Exposed for explicit preview mode & deterministic UI verification. */
+  loadSampleSession(initialTurnId = "q1") {
+    this.isSampleMode = true;
+    this.conversationId = "sample-park";
+    this.turns = SAMPLE_SESSION_TURNS.map((t) => ({ ...t }));
+    const foundIndex = this.turns.findIndex(
+      (turn) => turn.turnId === initialTurnId
+    );
+    this.activeTurnIndex = foundIndex >= 0 ? foundIndex : 0;
+    this.section = "ai";
+    this.activeTab = "answer";
+    this.selectedCitationId = null;
+    this.evidenceDrawerOpen = false;
+    this.renderAll();
+  }
+  /** Programmatic layout width hook for tests and ResizeObserver callbacks. */
+  applyContainerWidth(width) {
+    const mode = computeLayoutMode(width);
+    this.layoutMode = mode;
+    if (this.rootEl) {
+      this.rootEl.setAttribute("data-layout", mode);
+      const effectiveCollapsed = mode === "three-column" ? this.layoutPrefs.sidebarCollapsed : true;
+      this.rootEl.setAttribute(
+        "data-sidebar-collapsed",
+        effectiveCollapsed ? "true" : "false"
+      );
+      this.rootEl.setAttribute(
+        "data-evidence-open",
+        this.isEvidenceOpen() ? "true" : "false"
+      );
+    }
+    return mode;
+  }
+  updateBackendStatus(status) {
+    if (!this.statusTextEl) return;
+    if (status.state === "error") {
+      this.statusTextEl.setText(
+        status.error || "\uAC80\uC0C9 \uC11C\uBE44\uC2A4 \uC624\uB958\uAC00 \uBC1C\uC0DD\uD588\uC2B5\uB2C8\uB2E4."
+      );
+    } else if (status.state === "starting" || status.state === "loading_model") {
+      this.statusTextEl.setText("\uAC80\uC0C9 \uBAA8\uB378\uC744 \uC900\uBE44\uD558\uB294 \uC911\u2026");
+    } else if (status.state === "ready") {
+      this.statusTextEl.setText("\uAC80\uC0C9 \uC900\uBE44\uB428");
+    } else {
+      this.statusTextEl.setText("\uB300\uAE30 \uC911 \xB7 \uC9C8\uBB38 \uC2DC \uC2DC\uC791");
+    }
+  }
+  refreshModelSelector() {
+    if (!this.modelSelectEl) return;
+    const options = this.owner.getAnswerModelOptions();
+    const currentProvider = this.owner.settings.answerProvider;
+    const currentModel = this.owner.settings.answerModel;
+    this.modelSelectEl.empty();
+    if (options.length > 0) {
+      for (const option of options) {
+        const cross = option.provider !== currentProvider;
+        const text = cross ? `${option.model} (${option.provider})` : option.model;
+        this.modelSelectEl.createEl("option", {
+          text,
+          value: `${option.provider}::${option.model}`
+        });
+      }
+      this.modelSelectEl.value = `${currentProvider}::${currentModel}`;
+    } else {
+      this.modelSelectEl.createEl("option", {
+        text: "\uBAA8\uB378 \uBBF8\uC120\uD0DD",
+        value: ""
+      });
+      this.modelSelectEl.value = "";
+    }
+    if (this.effortSelectEl) {
+      const levels = this.owner.getAnswerReasoningEffortOptions();
+      const currentEffort = this.owner.settings.answerReasoningEffort;
+      this.effortSelectEl.empty();
+      for (const level of levels) {
+        this.effortSelectEl.createEl("option", {
+          text: level === "auto" ? "\uCD94\uB860 \uC790\uB3D9" : `\uCD94\uB860 ${level}`,
+          value: level
+        });
+      }
+      this.effortSelectEl.value = levels.includes(currentEffort) ? currentEffort : "auto";
+    }
+  }
+  async onOpen() {
+    this.owner.registerDashboardView(this);
+    this.contentEl.empty();
+    this.rootEl = this.contentEl.createDiv({ cls: "vs-wiki-dashboard" });
+    this.applyLayoutStyles();
+    this.applyContainerWidth(this.initialContainerWidth());
+    this.bookmarks = loadDashboardBookmarks();
+    this.leftPaneEl = this.rootEl.createDiv({ cls: "vs-dash-left" });
+    const leftResizer = this.createResizer("left");
+    this.centerPaneEl = this.rootEl.createDiv({ cls: "vs-dash-center" });
+    const rightResizer = this.createResizer("right");
+    this.rightPaneEl = this.rootEl.createDiv({ cls: "vs-dash-right" });
+    this.bindResizer(leftResizer, "left");
+    this.bindResizer(rightResizer, "right");
+    this.session = new AnswerSession(
+      buildAnswerTransport(this.owner),
+      (state) => this.renderAnswerState(state)
+    );
+    if (this.app?.vault && typeof this.app.vault.getMarkdownFiles === "function") {
+      this.wikiIndex = new WikiIndex(
+        this.app,
+        () => this.owner.settings.excludeGlobs || []
+      );
+      this.wikiUnsubscribe = this.wikiIndex.onChange(() => {
+        this.previewCache.clear();
+        if (this.section === "home" || this.section === "wiki" || this.section === "active") {
+          this.renderCenterContent();
+        }
+      });
+      this.wikiIndex.subscribe();
+    }
+    if (!this.owner.isMobileMode && this.app?.vault) {
+      void listDashboardHistory(
+        this.app.vault,
+        this.owner.settings.historyFolder
+      ).then((metas) => {
+        this.historyMetas = metas;
+        this.renderLeftPane();
+      }).catch(() => void 0);
+    }
+    this.buildCenterShell();
+    this.refreshModelSelector();
+    this.renderAll();
+    this.updateBackendStatus(this.owner.backend.status);
+    if (typeof document !== "undefined") {
+      document.addEventListener("keydown", this.onKeyDownGlobal);
+      this.listeners.push(
+        () => document.removeEventListener("keydown", this.onKeyDownGlobal)
+      );
+    }
+    if (typeof ResizeObserver !== "undefined") {
+      this.resizeObserver = new ResizeObserver((entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        this.applyContainerWidth(entry.contentRect.width);
+      });
+      this.resizeObserver.observe(this.rootEl);
+    }
+  }
+  async onClose() {
+    this.wikiUnsubscribe?.();
+    this.wikiUnsubscribe = null;
+    this.wikiIndex?.dispose();
+    this.wikiIndex = null;
+    this.session?.dispose();
+    if (this.resizeObserver) {
+      this.resizeObserver.disconnect();
+      this.resizeObserver = null;
+    }
+    if (this.activeResizeCleanup) {
+      this.activeResizeCleanup();
+      this.activeResizeCleanup = null;
+    }
+    for (const remove of this.listeners.splice(0)) remove();
+    this.owner.unregisterDashboardView(this);
+    this.contentEl.empty();
+  }
+  initialContainerWidth() {
+    const el = this.contentEl;
+    if (typeof el.clientWidth === "number" && el.clientWidth > 0) {
+      return el.clientWidth;
+    }
+    return 1280;
+  }
+  createResizer(side) {
+    return this.rootEl.createDiv({
+      cls: `vs-dash-resizer is-${side}`,
+      attr: {
+        role: "separator",
+        "aria-orientation": "vertical",
+        "aria-label": side === "left" ? "\uC88C\uCE21 \uC5F4 \uB108\uBE44 \uC870\uC808" : "\uC6B0\uCE21 \uADFC\uAC70 \uC5F4 \uB108\uBE44 \uC870\uC808",
+        tabindex: "0"
+      }
+    });
+  }
+  bindResizer(el, side) {
+    const applyWidth = (width, persist) => {
+      if (side === "left") {
+        this.layoutPrefs = { ...this.layoutPrefs, leftWidth: clampLeftWidth(width) };
+      } else {
+        this.layoutPrefs = { ...this.layoutPrefs, rightWidth: clampRightWidth(width) };
+      }
+      this.applyLayoutStyles();
+      if (persist) saveLayoutPrefs(this.layoutPrefs);
+    };
+    const onPointerDown = (event) => {
+      if (typeof window === "undefined") return;
+      event.preventDefault();
+      this.activeResizeCleanup?.();
+      const startX = event.clientX;
+      const startWidth = side === "left" ? this.layoutPrefs.leftWidth : this.layoutPrefs.rightWidth;
+      const onMove = (moveEvent) => {
+        const delta = moveEvent.clientX - startX;
+        applyWidth(side === "left" ? startWidth + delta : startWidth - delta, false);
+      };
+      const onUp = () => {
+        saveLayoutPrefs(this.layoutPrefs);
+        cleanup();
+      };
+      const cleanup = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        if (this.activeResizeCleanup === cleanup) this.activeResizeCleanup = null;
+      };
+      this.activeResizeCleanup = cleanup;
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    };
+    const onKeyDown = (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      const step = event.key === "ArrowRight" ? 10 : -10;
+      const current = side === "left" ? this.layoutPrefs.leftWidth : this.layoutPrefs.rightWidth;
+      applyWidth(side === "left" ? current + step : current - step, true);
+    };
+    el.addEventListener("pointerdown", onPointerDown);
+    el.addEventListener("keydown", onKeyDown);
+    this.listeners.push(() => {
+      el.removeEventListener("pointerdown", onPointerDown);
+      el.removeEventListener("keydown", onKeyDown);
+    });
+  }
+  isBookmarked(id) {
+    return this.bookmarks.some((b) => b.id === id);
+  }
+  toggleBookmark(item) {
+    const exists = this.isBookmarked(item.id);
+    if (exists) {
+      this.bookmarks = this.bookmarks.filter((b) => b.id !== item.id);
+    } else {
+      this.bookmarks = [{ ...item, savedAt: (/* @__PURE__ */ new Date()).toISOString() }, ...this.bookmarks];
+    }
+    saveDashboardBookmarks(this.bookmarks);
+    this.renderAll();
+  }
+  applyLayoutStyles() {
+    if (!this.rootEl?.style) return;
+    this.rootEl.style.setProperty?.(
+      "--vs-dash-left-width",
+      `${clampLeftWidth(this.layoutPrefs.leftWidth)}px`
+    );
+    this.rootEl.style.setProperty?.(
+      "--vs-dash-right-width",
+      `${clampRightWidth(this.layoutPrefs.rightWidth)}px`
+    );
+  }
+  isEvidenceOpen() {
+    return this.evidenceDrawerOpen || this.selectedCitationId !== null;
+  }
+  buildCenterShell() {
+    this.centerPaneEl.empty();
+    const topBar = this.centerPaneEl.createDiv({ cls: "vs-dash-topbar" });
+    this.sidebarToggleEl = topBar.createEl("button", {
+      cls: "vs-dash-icon-btn",
+      text: "\u2630",
+      attr: { type: "button", "aria-label": "\uD0D0\uC0C9 \uC5F4 \uC811\uAE30 \uB610\uB294 \uD3BC\uCE58\uAE30" }
+    });
+    this.sidebarToggleEl.addEventListener("click", () => {
+      this.layoutPrefs = {
+        ...this.layoutPrefs,
+        sidebarCollapsed: !this.layoutPrefs.sidebarCollapsed
+      };
+      saveLayoutPrefs(this.layoutPrefs);
+      this.rootEl.setAttribute(
+        "data-sidebar-collapsed",
+        this.layoutPrefs.sidebarCollapsed ? "true" : "false"
+      );
+    });
+    this.statusTextEl = topBar.createSpan({
+      cls: "vs-dash-status-text",
+      text: "\uB300\uAE30 \uC911 \xB7 \uC9C8\uBB38 \uC2DC \uC2DC\uC791"
+    });
+    const openEvidenceBtn = topBar.createEl("button", {
+      cls: "vs-dash-icon-btn vs-dash-evidence-toggle",
+      text: "\uADFC\uAC70 \uBCF4\uAE30",
+      attr: { type: "button", "aria-label": "\uADFC\uAC70 \uBB38\uC11C \uC5F4\uAE30" }
+    });
+    openEvidenceBtn.addEventListener("click", () => {
+      this.evidenceDrawerOpen = true;
+      this.rootEl.setAttribute("data-evidence-open", "true");
+      this.renderRightPane();
+    });
+    if (!this.owner.isMobileMode) {
+      const saveBtn = topBar.createEl("button", {
+        cls: "vs-dash-icon-btn vs-dash-save-note-btn",
+        text: "\uB178\uD2B8\uB85C \uC800\uC7A5",
+        attr: { type: "button", "aria-label": "\uD604\uC7AC \uB2F5\uBCC0\uC744 \uB178\uD2B8\uB85C \uC800\uC7A5" }
+      });
+      saveBtn.addEventListener("click", () => this.openSaveNotePanel());
+    }
+    this.centerScrollEl = this.centerPaneEl.createDiv({
+      cls: "vs-dash-center-scroll"
+    });
+    this.centerScrollEl.addEventListener("scroll", () => {
+      this.centerScrollTop = this.centerScrollEl.scrollTop || 0;
+    });
+    this.transientStateEl = this.centerPaneEl.createDiv({
+      cls: "vs-dash-transient"
+    });
+    this.scopeBarEl = this.centerPaneEl.createDiv({
+      cls: "vs-dash-scope-bar"
+    });
+    const composer = this.centerPaneEl.createDiv({ cls: "vs-dash-composer" });
+    this.inputEl = composer.createEl("textarea", {
+      cls: "vs-dash-input",
+      attr: {
+        rows: "2",
+        placeholder: "\uC5C5\uBB34 \uC9C8\uBB38\uD558\uAE30\u2026 (Enter: \uC804\uC1A1 \xB7 Shift+Enter: \uC904\uBC14\uAFC8)",
+        "aria-label": "Wiki Dashboard \uC9C8\uBB38 \uC785\uB825"
+      }
+    });
+    this.inputEl.value = this.draftQuery;
+    const onInput = () => {
+      this.draftQuery = this.inputEl.value;
+    };
+    this.inputEl.addEventListener("input", onInput);
+    this.listeners.push(
+      () => this.inputEl.removeEventListener("input", onInput)
+    );
+    const onKeyDown = (event) => {
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        this.handleSubmit();
+      }
+    };
+    this.inputEl.addEventListener("keydown", onKeyDown);
+    this.listeners.push(
+      () => this.inputEl.removeEventListener("keydown", onKeyDown)
+    );
+    const actions = composer.createDiv({ cls: "vs-dash-composer-actions" });
+    this.modelSelectEl = actions.createEl("select", {
+      cls: "vs-dash-select",
+      attr: { "aria-label": "\uB300\uC2DC\uBCF4\uB4DC \uB2F5\uBCC0 \uBAA8\uB378" }
+    });
+    const onModelChange = async () => {
+      const [provider, model] = this.modelSelectEl.value.split("::", 2);
+      if (!provider || !model) return;
+      this.modelSelectEl.disabled = true;
+      try {
+        await this.owner.setAnswerModel(provider, model);
+      } catch (error) {
+        new import_obsidian21.Notice(
+          `\uBAA8\uB378 \uBCC0\uACBD \uC2E4\uD328: ${error instanceof Error ? error.message : String(error)}`,
+          8e3
+        );
+        this.refreshModelSelector();
+      } finally {
+        this.modelSelectEl.disabled = false;
+      }
+    };
+    this.modelSelectEl.addEventListener("change", onModelChange);
+    this.listeners.push(
+      () => this.modelSelectEl.removeEventListener("change", onModelChange)
+    );
+    this.effortSelectEl = actions.createEl("select", {
+      cls: "vs-dash-select",
+      attr: { "aria-label": "\uB300\uC2DC\uBCF4\uB4DC \uCD94\uB860 \uAC15\uB3C4" }
+    });
+    const onEffortChange = async () => {
+      const value = this.effortSelectEl.value;
+      if (!value) return;
+      this.effortSelectEl.disabled = true;
+      try {
+        await this.owner.setAnswerReasoningEffort(value);
+      } catch (error) {
+        new import_obsidian21.Notice(
+          `\uCD94\uB860 \uAC15\uB3C4 \uC124\uC815 \uC2E4\uD328: ${error instanceof Error ? error.message : String(error)}`,
+          8e3
+        );
+        this.refreshModelSelector();
+      } finally {
+        this.effortSelectEl.disabled = false;
+      }
+    };
+    this.effortSelectEl.addEventListener("change", onEffortChange);
+    this.listeners.push(
+      () => this.effortSelectEl.removeEventListener("change", onEffortChange)
+    );
+    actions.createSpan({
+      cls: "vs-dash-composer-hint",
+      text: "Enter \uC804\uC1A1 \xB7 Shift+Enter \uC904\uBC14\uAFC8 \xB7 Esc \uBBF8\uB9AC\uBCF4\uAE30 \uB2EB\uAE30"
+    });
+    this.cancelBtnEl = actions.createEl("button", {
+      cls: "vs-dash-cancel-btn",
+      text: "\uCDE8\uC18C",
+      attr: { type: "button", "aria-label": "\uC9C4\uD589 \uC911\uC778 \uC694\uCCAD \uCDE8\uC18C" }
+    });
+    this.cancelBtnEl.addEventListener("click", () => this.handleCancel());
+    this.sendBtnEl = actions.createEl("button", {
+      cls: "vs-dash-send-btn",
+      text: "\uC9C8\uBB38",
+      attr: { type: "button", "aria-label": "\uC9C8\uBB38 \uC804\uC1A1" }
+    });
+    this.sendBtnEl.addEventListener("click", () => this.handleSubmit());
+  }
+  supportsDashboardScope() {
+    const status = this.owner.backend?.status;
+    return Boolean(status?.dashboard_v1 || status?.capabilities?.dashboard_v1);
+  }
+  renderScopeBar() {
+    if (!this.scopeBarEl) return;
+    this.scopeBarEl.empty();
+    const selectedPaths = resolveSelectedPaths(
+      this.turns,
+      this.scopeState.selectedKeys,
+      this.owner.settings.excludeGlobs || []
+    );
+    const hasDate = Boolean(this.scopeState.dateFrom || this.scopeState.dateTo);
+    if (selectedPaths.length === 0 && this.scopeState.scope === "vault" && !hasDate) {
+      return;
+    }
+    if (hasDate) {
+      this.scopeBarEl.createSpan({
+        cls: "vs-dash-scope-summary",
+        text: `\uAE30\uAC04: ${this.scopeState.dateFrom || "\uCC98\uC74C"} \u2013 ${this.scopeState.dateTo || "\uD604\uC7AC"}`
+      });
+      const clearDateBtn = this.scopeBarEl.createEl("button", {
+        cls: "vs-dash-nav-mini",
+        text: "\uAE30\uAC04 \uCD08\uAE30\uD654",
+        attr: { type: "button" }
+      });
+      clearDateBtn.addEventListener("click", () => {
+        this.scopeState = { ...this.scopeState, dateFrom: null, dateTo: null };
+        this.renderScopeBar();
+        this.renderCenterContent();
+      });
+    }
+    if (selectedPaths.length === 0 && this.scopeState.scope === "vault") {
+      return;
+    }
+    this.scopeBarEl.createSpan({
+      cls: "vs-dash-scope-summary",
+      text: this.scopeState.scope === "selected" ? `\uC120\uD0DD\uD55C \uADFC\uAC70 ${selectedPaths.length}\uAC74\uC73C\uB85C \uC9C8\uBB38` : `\uC120\uD0DD\uB428 ${selectedPaths.length}\uAC74 (\uD604\uC7AC \uC804\uCCB4 \uBCFC\uD2B8)`
+    });
+    if (selectedPaths.length > 0 && this.scopeState.scope === "vault") {
+      const useSelectedBtn = this.scopeBarEl.createEl("button", {
+        cls: "vs-dash-nav-mini",
+        text: "\uC120\uD0DD\uD55C \uADFC\uAC70\uB85C \uC9C8\uBB38",
+        attr: { type: "button" }
+      });
+      useSelectedBtn.addEventListener("click", () => {
+        this.scopeState = { ...this.scopeState, scope: "selected" };
+        this.renderScopeBar();
+      });
+    }
+    if (this.scopeState.scope === "selected") {
+      const switchBtn = this.scopeBarEl.createEl("button", {
+        cls: "vs-dash-nav-mini",
+        text: "\uC804\uCCB4 \uBCFC\uD2B8\uB85C \uC804\uD658",
+        attr: { type: "button" }
+      });
+      switchBtn.addEventListener("click", () => {
+        this.scopeState = { ...this.scopeState, scope: "vault" };
+        this.renderScopeBar();
+      });
+    }
+    const clearBtn = this.scopeBarEl.createEl("button", {
+      cls: "vs-dash-nav-mini",
+      text: "\uC120\uD0DD \uD574\uC81C",
+      attr: { type: "button" }
+    });
+    clearBtn.addEventListener("click", () => {
+      this.scopeState = createDefaultScopeState();
+      this.renderScopeBar();
+      this.renderCenterContent();
+    });
+  }
+  handleSubmit() {
+    const query = (this.inputEl?.value ?? this.draftQuery).trim();
+    if (query.length < 2) return;
+    if (!this.owner.settings.answerModel) {
+      this.statusTextEl?.setText(
+        "\uB2F5\uBCC0 \uBAA8\uB378\uC744 \uBA3C\uC800 \uC120\uD0DD\uD574 \uC8FC\uC138\uC694. (\uC124\uC815\uC5D0\uC11C \uC990\uACA8\uCC3E\uAE30 \uC9C0\uC815)"
+      );
+      return;
+    }
+    const scopeCheck = canExecuteScopedQuery(this.scopeState, this.turns, {
+      supportsDashboardScope: this.supportsDashboardScope(),
+      excludeGlobs: this.owner.settings.excludeGlobs || []
+    });
+    if (!scopeCheck.allowed) {
+      this.statusTextEl?.setText(scopeCheck.reason || "\uC9C8\uBB38 \uBC94\uC704 \uC870\uAC74\uC744 \uD655\uC778\uD558\uC138\uC694.");
+      return;
+    }
+    if (this.isSampleMode) {
+      this.turns = [];
+      this.conversationId = `dash-${Date.now()}`;
+      this.sessionCreated = "";
+      this.sessionTitle = "";
+      this.activeTurnIndex = 0;
+      this.turnCandidates.clear();
+      this.previewCache.clear();
+      this.isSampleMode = false;
+    }
+    this.draftQuery = "";
+    if (this.inputEl) this.inputEl.value = "";
+    this.lastSubmittedQuery = query;
+    this.lastSubmittedAllowedPaths = this.scopeState.scope === "selected" ? scopeCheck.allowedPaths : void 0;
+    this.lastLiveError = null;
+    this.section = "ai";
+    this.isBusy = true;
+    const submitOptions = this.supportsDashboardScope() || this.scopeState.scope === "selected" ? {
+      dashboard_version: 1,
+      scope: this.scopeState.scope,
+      ...this.scopeState.scope === "selected" ? { selected_paths: scopeCheck.allowedPaths } : {},
+      ...this.scopeState.dateFrom ? { date_from: this.scopeState.dateFrom } : {},
+      ...this.scopeState.dateTo ? { date_to: this.scopeState.dateTo } : {}
+    } : { dashboard_version: 1 };
+    this.session.submit(query, submitOptions);
+    this.renderAll();
+  }
+  handleCancel() {
+    const hadActive = Boolean(this.session?.activeRun);
+    this.isBusy = false;
+    this.transientStateEl?.empty();
+    if (this.session) void this.session.cancelActive();
+    this.statusTextEl?.setText(
+      hadActive ? "\uC694\uCCAD\uC774 \uCDE8\uC18C\uB418\uC5C8\uC2B5\uB2C8\uB2E4." : "\uB300\uAE30 \uC911 \xB7 \uC9C8\uBB38 \uC2DC \uC2DC\uC791"
+    );
+  }
+  renderAnswerState(state) {
+    this.transientStateEl?.empty();
+    if (state.kind === "idle") {
+      this.isBusy = false;
+      this.statusTextEl?.setText("\uB300\uAE30 \uC911 \xB7 \uC9C8\uBB38 \uC2DC \uC2DC\uC791");
+      return;
+    }
+    if (state.kind === "retrieving") {
+      this.isBusy = true;
+      this.statusTextEl?.setText("\uBCFC\uD2B8 \uADFC\uAC70\uB97C \uCC3E\uB294 \uC911\u2026");
+      return;
+    }
+    if (state.kind === "answering") {
+      this.isBusy = true;
+      this.statusTextEl?.setText("\uB2F5\uBCC0\uC744 \uC791\uC131\uD558\uB294 \uC911\u2026");
+      return;
+    }
+    if (state.kind === "tool-approval") {
+      this.isBusy = true;
+      this.statusTextEl?.setText("\uC2B9\uC778 \uB300\uAE30 \uC911");
+      this.renderDashboardApprovalCards(state.runId, state.calls);
+      return;
+    }
+    if (state.kind === "tool-running") {
+      this.isBusy = true;
+      this.statusTextEl?.setText("\uB3C4\uAD6C \uC2E4\uD589 \uC911\u2026");
+      if (this.transientStateEl) {
+        renderToolRunning(
+          this.transientStateEl,
+          state.calls,
+          () => this.handleCancel()
+        );
+      }
+      return;
+    }
+    if (state.kind === "answer") {
+      this.isBusy = false;
+      this.lastLiveError = null;
+      if (this.isSampleMode) {
+        this.turns = [];
+        this.conversationId = `dash-${Date.now()}`;
+        this.sessionCreated = "";
+        this.sessionTitle = "";
+      }
+      this.isSampleMode = false;
+      const turnId = `q${this.turns.length + 1}`;
+      const question = this.lastSubmittedQuery || "\uC9C8\uBB38";
+      const effectiveExcludes = getEffectiveExcludeGlobs(
+        this.app,
+        this.owner.settings.excludeGlobs || []
+      );
+      const adapted = adaptBackendAnswerResult(state.result, {
+        conversationId: this.conversationId,
+        turnId,
+        question,
+        allowedPaths: this.lastSubmittedAllowedPaths,
+        excludeGlobs: effectiveExcludes
+      });
+      this.turns.push(adapted);
+      this.turnCandidates.set(
+        `${this.conversationId}:${turnId}`,
+        (state.result.evidence || []).filter((ev) => {
+          const norm = normalizeVaultPath(ev.file_path || "");
+          if (!isSafeDashboardPath(norm, effectiveExcludes)) return false;
+          return !this.lastSubmittedAllowedPaths || this.lastSubmittedAllowedPaths.includes(norm);
+        }).map((ev) => ({
+          path: normalizeVaultPath(ev.file_path || ""),
+          heading: ev.heading_path?.[0],
+          excerpt: ev.content
+        }))
+      );
+      if (!this.sessionCreated) this.sessionCreated = (/* @__PURE__ */ new Date()).toISOString();
+      if (!this.sessionTitle) this.sessionTitle = question.slice(0, 60);
+      this.activeTurnIndex = this.turns.length - 1;
+      this.selectedCitationId = null;
+      this.section = "ai";
+      this.statusTextEl?.setText("\uB2F5\uBCC0 \uC644\uB8CC");
+      this.renderAll();
+      if (this.owner.settings.historyAutosave && this.app?.vault) {
+        void this.persistCurrentSession().catch(() => void 0);
+      }
+      return;
+    }
+    this.isBusy = false;
+    const message = this.formatUnavailableMessage(state);
+    this.lastLiveError = {
+      code: state.code,
+      message,
+      query: this.lastSubmittedQuery
+    };
+    this.statusTextEl?.setText(`\uC624\uB958: ${message}`);
+    this.renderTransientError(message);
+    this.renderCenterContent();
+  }
+  openSaveNotePanel() {
+    const rawTurn = this.activeDisplayTurn();
+    if (!rawTurn || !this.transientStateEl) {
+      this.statusTextEl?.setText("\uC800\uC7A5\uD560 \uB2F5\uBCC0\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      return;
+    }
+    const effectiveExcludes = getEffectiveExcludeGlobs(
+      this.app,
+      this.owner.settings.excludeGlobs || []
+    );
+    const sanitized = validateAnswerView(rawTurn, {
+      excludeGlobs: effectiveExcludes
+    });
+    const turn = sanitized.view ?? rawTurn;
+    this.transientStateEl.empty();
+    const box = this.transientStateEl.createDiv({ cls: "vs-dash-export-box" });
+    const prepared = prepareNewNoteTarget(this.app, turn);
+    const captured = captureActiveInsertTarget(this.app);
+    box.createDiv({
+      cls: "vs-dash-export-title",
+      text: `\uB178\uD2B8\uB85C \uC800\uC7A5 (${turn.turnId}) \u2014 \uC608\uC0C1 \uD30C\uC77C: ${prepared.fullPath}`
+    });
+    const row = box.createDiv({ cls: "vs-dash-export-actions" });
+    const copyBtn = row.createEl("button", {
+      cls: "vs-dash-nav-mini",
+      text: "\uBCF5\uC0AC",
+      attr: { type: "button" }
+    });
+    copyBtn.addEventListener("click", () => {
+      void copyDashboardTurnMarkdown(turn).then(() => {
+        this.transientStateEl?.empty();
+      });
+    });
+    const createBtn = row.createEl("button", {
+      cls: "vs-dash-nav-mini",
+      text: "\uC0C8 \uB178\uD2B8 \uC0DD\uC131 \uD655\uC778",
+      attr: { type: "button" }
+    });
+    createBtn.addEventListener("click", () => {
+      void executeCreateDashboardNote(this.app, prepared).then(() => {
+        this.transientStateEl?.empty();
+      });
+    });
+    if (captured) {
+      const insertBtn = row.createEl("button", {
+        cls: "vs-dash-nav-mini",
+        text: `\uD604\uC7AC \uB178\uD2B8 \uC0BD\uC785 (${captured.filePath})`,
+        attr: { type: "button" }
+      });
+      insertBtn.addEventListener("click", () => {
+        const res = executeInsertToCapturedTarget(
+          this.app,
+          captured,
+          prepared.markdown
+        );
+        if (!res.ok) {
+          new import_obsidian21.Notice(res.reason || "\uC0BD\uC785 \uC2E4\uD328", 6e3);
+        } else {
+          new import_obsidian21.Notice(`\uB178\uD2B8\uC5D0 \uC0BD\uC785\uD588\uC2B5\uB2C8\uB2E4: ${captured.filePath}`);
+        }
+        this.transientStateEl?.empty();
+      });
+    }
+    const closeBtn = row.createEl("button", {
+      cls: "vs-dash-nav-mini",
+      text: "\uB2EB\uAE30",
+      attr: { type: "button" }
+    });
+    closeBtn.addEventListener("click", () => this.transientStateEl?.empty());
+  }
+  renderDashboardApprovalCards(runId, calls) {
+    if (!this.transientStateEl) return;
+    const wrap = this.transientStateEl.createDiv({
+      cls: "vs-dash-approval-wrap"
+    });
+    const budgetCalls = calls.filter((call) => isTurnBudgetCall(call));
+    const toolCalls = calls.filter((call) => !isTurnBudgetCall(call));
+    const handleCancel = () => {
+      if (this.session.activeRun !== runId) return;
+      this.handleCancel();
+    };
+    for (const call of budgetCalls) {
+      renderTurnBudgetCard(wrap, call, {
+        onDecide: (decision) => {
+          if (this.session.activeRun !== runId) return;
+          this.session.decide([decision]);
+        },
+        onCancel: handleCancel
+      });
+    }
+    if (toolCalls.length > 0) {
+      const collected = /* @__PURE__ */ new Map();
+      for (const call of toolCalls) {
+        renderToolApprovalCard(wrap, call, {
+          onDecide: (decision) => {
+            if (this.session.activeRun !== runId) return;
+            if (toolCalls.length === 1) {
+              this.session.decide([decision]);
+              return;
+            }
+            collected.set(decision.call_id, decision);
+            if (collected.size === toolCalls.length) {
+              this.session.decide(
+                toolCalls.map((pending) => collected.get(pending.call_id))
+              );
+            }
+          },
+          onCancel: handleCancel
+        });
+      }
+    }
+  }
+  formatUnavailableMessage(state) {
+    const code = state.code || "";
+    if (code === "LLM_AUTH_FAILED") {
+      return "API \uD0A4\uAC00 \uC720\uD6A8\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4. \uC124\uC815\uC5D0\uC11C \uD655\uC778\uD574 \uC8FC\uC138\uC694.";
+    }
+    if (code === "LLM_TIMEOUT") {
+      return "AI \uC751\uB2F5 \uC2DC\uAC04\uC774 \uCD08\uACFC\uB418\uC5C8\uC2B5\uB2C8\uB2E4. \uB2E4\uC2DC \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694.";
+    }
+    if (code === "RUN_EXPIRED" || code === "RUN_NOT_FOUND") {
+      return "\uC774\uC804 \uC2E4\uD589\uC774 \uB9CC\uB8CC\uB418\uC5C8\uC2B5\uB2C8\uB2E4. \uB2E4\uC2DC \uC9C8\uBB38\uD574 \uC8FC\uC138\uC694.";
+    }
+    if (code.startsWith("LOCAL_BACKEND")) {
+      return "\uB85C\uCEEC \uAC80\uC0C9 \uC11C\uBE44\uC2A4\uC5D0 \uC5F0\uACB0\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.";
+    }
+    return state.message || "\uC77C\uC2DC\uC801\uC778 \uC624\uB958\uAC00 \uBC1C\uC0DD\uD588\uC2B5\uB2C8\uB2E4.";
+  }
+  renderTransientError(message) {
+    if (!this.transientStateEl) return;
+    const box = this.transientStateEl.createDiv({ cls: "vs-dash-error-box" });
+    box.createSpan({ cls: "vs-dash-error-text", text: message });
+    if (this.lastSubmittedQuery) {
+      const retryBtn = box.createEl("button", {
+        cls: "vs-dash-nav-mini",
+        text: "\uB2E4\uC2DC \uC2DC\uB3C4",
+        attr: { type: "button" }
+      });
+      retryBtn.addEventListener("click", () => {
+        if (!this.lastSubmittedQuery) return;
+        this.draftQuery = this.lastSubmittedQuery;
+        if (this.inputEl) this.inputEl.value = this.lastSubmittedQuery;
+        this.handleSubmit();
+      });
+    }
+  }
+  renderAll() {
+    this.renderLeftPane();
+    this.renderCenterContent();
+    this.renderScopeBar();
+    this.renderRightPane();
+    this.rootEl?.setAttribute(
+      "data-evidence-open",
+      this.isEvidenceOpen() ? "true" : "false"
+    );
+  }
+  async persistCurrentSession() {
+    if (!this.app?.vault || this.isSampleMode || this.turns.length === 0) return;
+    const session = {
+      schema: 2,
+      conversationId: this.conversationId,
+      title: this.sessionTitle || this.turns[0].question.slice(0, 60),
+      created: this.sessionCreated || (/* @__PURE__ */ new Date()).toISOString(),
+      provider: this.owner.settings.answerProvider,
+      model: this.owner.settings.answerModel,
+      reasoningEffort: this.owner.settings.answerReasoningEffort,
+      turns: this.turns
+    };
+    await saveDashboardHistory(
+      this.app.vault,
+      this.owner.settings.historyFolder,
+      session
+    );
+    this.historyMetas = await listDashboardHistory(
+      this.app.vault,
+      this.owner.settings.historyFolder
+    );
+    this.renderLeftPane();
+  }
+  async restoreHistoryMeta(meta) {
+    if (!this.app?.vault) return;
+    const effectiveExcludes = getEffectiveExcludeGlobs(
+      this.app,
+      this.owner.settings.excludeGlobs || []
+    );
+    const loaded = await loadDashboardHistory(this.app.vault, meta.file, {
+      excludeGlobs: effectiveExcludes
+    });
+    if (!loaded) {
+      new import_obsidian21.Notice("\uB300\uD654\uB97C \uBD88\uB7EC\uC62C \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      return;
+    }
+    this.isSampleMode = false;
+    this.conversationId = loaded.conversationId;
+    this.sessionCreated = loaded.created;
+    this.sessionTitle = loaded.title;
+    this.turns = loaded.turns;
+    this.activeTurnIndex = Math.max(0, this.turns.length - 1);
+    this.selectedCitationId = null;
+    this.section = "ai";
+    this.activeTab = "answer";
+    this.renderAll();
+  }
+  renderLeftPane() {
+    if (!this.leftPaneEl) return;
+    this.leftPaneEl.empty();
+    const brand = this.leftPaneEl.createDiv({ cls: "vs-dash-brand" });
+    brand.createSpan({ cls: "vs-dash-brand-badge", text: "K" });
+    brand.createSpan({ cls: "vs-dash-brand-title", text: "K_Notes" });
+    const newQuestionBtn = this.leftPaneEl.createEl("button", {
+      cls: "vs-dash-new-btn",
+      text: "+ \uC0C8 \uC9C8\uBB38",
+      attr: { type: "button" }
+    });
+    newQuestionBtn.addEventListener("click", () => {
+      this.section = "home";
+      this.isSampleMode = false;
+      this.turns = [];
+      this.conversationId = `dash-${Date.now()}`;
+      this.sessionCreated = "";
+      this.sessionTitle = "";
+      this.activeTurnIndex = 0;
+      this.selectedCitationId = null;
+      this.evidenceDrawerOpen = false;
+      this.scopeState = createDefaultScopeState();
+      this.turnCandidates.clear();
+      this.previewCache.clear();
+      this.session?.clear();
+      this.renderAll();
+      this.inputEl?.focus();
+    });
+    const navItems = [
+      { id: "home", label: "\uC5C5\uBB34 \uD648" },
+      { id: "ai", label: "AI \uAC80\uC0C9" },
+      { id: "wiki", label: "\uC704\uD0A4 \uD0D0\uC0C9" },
+      { id: "active", label: "\uC9C4\uD589 \uC911" },
+      { id: "bookmarks", label: "\uBD81\uB9C8\uD06C" }
+    ];
+    const nav = this.leftPaneEl.createDiv({ cls: "vs-dash-nav" });
+    for (const item of navItems) {
+      const btn = nav.createEl("button", {
+        cls: `vs-dash-nav-item${this.section === item.id ? " is-active" : ""}`,
+        text: item.label,
+        attr: { type: "button" }
+      });
+      btn.addEventListener("click", () => {
+        this.section = item.id;
+        this.renderAll();
+      });
+    }
+    const recentSection = this.leftPaneEl.createDiv({ cls: "vs-dash-recent" });
+    recentSection.createDiv({
+      cls: "vs-dash-section-label",
+      text: "\uCD5C\uADFC \uB300\uD654"
+    });
+    if (this.turns.length > 0) {
+      this.turns.forEach((turn, idx) => {
+        const row = recentSection.createEl("button", {
+          cls: `vs-dash-recent-item${idx === this.activeTurnIndex ? " is-active" : ""}`,
+          text: `${turn.turnId.toUpperCase()} \xB7 ${turn.question}`,
+          attr: { type: "button" }
+        });
+        row.addEventListener("click", () => {
+          this.activeTurnIndex = idx;
+          this.section = "ai";
+          this.selectedCitationId = null;
+          this.renderAll();
+        });
+      });
+    } else if (this.historyMetas.length > 0) {
+      for (const meta of this.historyMetas.slice(0, 8)) {
+        const row = recentSection.createEl("button", {
+          cls: "vs-dash-recent-item",
+          text: meta.schema === 1 ? `${meta.title} (\uAD6C\uBC84\uC804)` : meta.title,
+          attr: { type: "button" }
+        });
+        row.addEventListener("click", () => {
+          void this.restoreHistoryMeta(meta);
+        });
+      }
+    } else {
+      recentSection.createDiv({
+        cls: "vs-dash-muted",
+        text: "\uC800\uC7A5\uB41C \uB300\uD654\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4."
+      });
+    }
+    const footer = this.leftPaneEl.createDiv({ cls: "vs-dash-left-footer" });
+    const sampleBtn = footer.createEl("button", {
+      cls: "vs-dash-sample-btn",
+      text: this.isSampleMode ? "\uC608\uC81C \uB2E4\uC2DC \uBD88\uB7EC\uC624\uAE30" : "\uC608\uC81C \uBD88\uB7EC\uC624\uAE30 (\uC2DC\uC548)",
+      attr: { type: "button" }
+    });
+    sampleBtn.addEventListener("click", () => this.loadSampleSession("q1"));
+  }
+  activeDisplayTurn() {
+    if (!this.turns.length) return null;
+    return this.turns[this.activeTurnIndex] ?? this.turns[this.turns.length - 1];
+  }
+  currentSampleTurn() {
+    return this.activeDisplayTurn();
+  }
+  renderCenterContent() {
+    if (!this.centerScrollEl) return;
+    const preservedScroll = this.centerScrollTop;
+    this.centerScrollEl.empty();
+    if (this.section === "home") {
+      this.renderHomeContent();
+    } else if (this.section === "ai") {
+      this.renderAiContent();
+    } else {
+      this.renderPlaceholderSection();
+    }
+    this.centerScrollEl.scrollTop = preservedScroll;
+  }
+  renderHomeContent() {
+    const hero = this.centerScrollEl.createDiv({ cls: "vs-dash-home-hero" });
+    hero.createEl("h1", {
+      cls: "vs-dash-title",
+      text: "\uBB34\uC5C7\uC744 \uCC3E\uC544\uBCFC\uAE4C\uC694?"
+    });
+    hero.createDiv({
+      cls: "vs-dash-muted",
+      text: "\uD648\uC744 \uC5F4 \uB54C \uC790\uB3D9 AI \uC694\uCCAD\uC740 \uBC1C\uC0DD\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4. \uC544\uB798\uC5D0\uC11C \uC9C8\uBB38\uC744 \uC785\uB825\uD558\uAC70\uB098 \uC704\uD0A4 \uD604\uD669\uC744 \uBC14\uB85C \uD0D0\uC0C9\uD558\uC138\uC694."
+    });
+    if (this.wikiIndex) {
+      const stats = this.wikiIndex.getStats();
+      const grid = this.centerScrollEl.createDiv({ cls: "vs-dash-stat-grid" });
+      const cards = [
+        {
+          label: "\uC9C4\uD589 \uC911",
+          value: stats.activeIssues,
+          filter: () => {
+            this.section = "active";
+            this.wikiFilterStatus = "\uC9C4\uD589\uC911";
+            this.renderAll();
+          }
+        },
+        {
+          label: "\uBCF4\uB958",
+          value: stats.onHoldIssues,
+          filter: () => {
+            this.section = "wiki";
+            this.wikiFilterCategory = "issues";
+            this.wikiFilterStatus = "\uBCF4\uB958";
+            this.renderAll();
+          }
+        },
+        {
+          label: "\uC885\uACB0",
+          value: stats.closedIssues,
+          filter: () => {
+            this.section = "wiki";
+            this.wikiFilterCategory = "issues";
+            this.wikiFilterStatus = "\uC885\uACB0";
+            this.renderAll();
+          }
+        },
+        {
+          label: "\uC804\uCCB4 \uC704\uD0A4",
+          value: stats.total,
+          filter: () => {
+            this.section = "wiki";
+            this.wikiFilterCategory = "all";
+            this.wikiFilterStatus = "all";
+            this.renderAll();
+          }
+        }
+      ];
+      for (const c of cards) {
+        const btn = grid.createEl("button", {
+          cls: "vs-dash-stat-card",
+          attr: { type: "button" }
+        });
+        btn.createSpan({ cls: "vs-dash-stat-value", text: String(c.value) });
+        btn.createSpan({ cls: "vs-dash-stat-label", text: c.label });
+        if (c.filter) btn.addEventListener("click", c.filter);
+      }
+      const recentWikis = this.wikiIndex.getAll().slice(0, 5);
+      if (recentWikis.length > 0) {
+        const sec = this.centerScrollEl.createDiv({ cls: "vs-dash-progress" });
+        sec.createEl("h3", { text: "\uCD5C\uADFC \uC218\uC815 \uC704\uD0A4" });
+        for (const entry of recentWikis) {
+          this.renderWikiListRow(sec, entry);
+        }
+      }
+    }
+    const quickRow = this.centerScrollEl.createDiv({ cls: "vs-dash-quick-row" });
+    const sampleOpen = quickRow.createEl("button", {
+      cls: "vs-dash-chip-btn",
+      text: "\uC608\uC81C: \uC9C0\uD558\uC8FC\uCC28\uC7A5 \uB3C4\uC0C9 \uACF5\uC0AC \uBCF4\uAE30",
+      attr: { type: "button" }
+    });
+    sampleOpen.addEventListener("click", () => this.loadSampleSession("q1"));
+  }
+  renderPlaceholderSection() {
+    if (this.section === "bookmarks") {
+      const header2 = this.centerScrollEl.createDiv({ cls: "vs-dash-question-head" });
+      header2.createEl("h1", { cls: "vs-dash-title", text: "\uBD81\uB9C8\uD06C" });
+      if (this.bookmarks.length === 0) {
+        const box = this.centerScrollEl.createDiv({ cls: "vs-dash-empty-box" });
+        box.createDiv({
+          cls: "vs-dash-muted",
+          text: "\uBD81\uB9C8\uD06C\uD55C \uC704\uD0A4\uB098 \uB300\uD654\uAC00 \uC544\uC9C1 \uC5C6\uC2B5\uB2C8\uB2E4. \uC704\uD0A4 \uC0C1\uC138 \uB610\uB294 AI \uB2F5\uBCC0 \uC0C1\uB2E8\uC5D0\uC11C \uBD81\uB9C8\uD06C\uB97C \uCD94\uAC00\uD558\uC138\uC694."
+        });
+        return;
+      }
+      const list = this.centerScrollEl.createDiv({ cls: "vs-dash-note-list" });
+      for (const bm of this.bookmarks) {
+        const card = list.createDiv({ cls: "vs-dash-bookmark-card" });
+        const openBtn = card.createEl("button", {
+          cls: "vs-dash-note-card",
+          attr: { type: "button" }
+        });
+        const top = openBtn.createDiv({ cls: "vs-dash-note-head" });
+        top.createSpan({ cls: "vs-dash-note-title", text: bm.title });
+        top.createSpan({
+          cls: "vs-dash-badge",
+          text: bm.kind === "wiki" ? "\uC704\uD0A4" : "\uB300\uD654"
+        });
+        if (bm.subtitle) {
+          openBtn.createDiv({ cls: "vs-dash-muted", text: bm.subtitle });
+        }
+        openBtn.addEventListener("click", () => {
+          if (bm.kind === "wiki" && bm.path && this.wikiIndex) {
+            const entry = this.wikiIndex.getAll().find((e) => e.path === bm.path);
+            if (entry) {
+              this.section = "wiki";
+              this.selectedWikiPath = entry.path;
+              this.selectedWikiBody = "";
+              void this.loadSelectedWikiBody(entry);
+              this.renderAll();
+              return;
+            }
+          }
+          if (bm.kind === "turn" && bm.turnId) {
+            const idx = this.turns.findIndex(
+              (t) => t.turnId === bm.turnId && (!bm.conversationId || t.conversationId === bm.conversationId)
+            );
+            if (idx >= 0) {
+              this.activeTurnIndex = idx;
+              this.section = "ai";
+              this.renderAll();
+              return;
+            }
+            new import_obsidian21.Notice("\uD574\uB2F9 \uB300\uD654\uAC00 \uD604\uC7AC \uC138\uC158\uC5D0 \uC5C6\uC2B5\uB2C8\uB2E4.");
+          }
+        });
+        const rmBtn = card.createEl("button", {
+          cls: "vs-dash-nav-mini",
+          text: "\uC0AD\uC81C",
+          attr: { type: "button", "aria-label": `${bm.title} \uBD81\uB9C8\uD06C \uC0AD\uC81C` }
+        });
+        rmBtn.addEventListener("click", () => {
+          this.bookmarks = this.bookmarks.filter((item) => item.id !== bm.id);
+          saveDashboardBookmarks(this.bookmarks);
+          this.renderCenterContent();
+        });
+      }
+      return;
+    }
+    if (!this.wikiIndex) {
+      const box = this.centerScrollEl.createDiv({ cls: "vs-dash-empty-box" });
+      box.createEl("h2", {
+        cls: "vs-dash-title",
+        text: this.section === "active" ? "\uC9C4\uD589 \uC911 \uC5C5\uBB34" : "\uC704\uD0A4 \uD0D0\uC0C9"
+      });
+      box.createDiv({
+        cls: "vs-dash-muted",
+        text: "\uBCFC\uD2B8 \uBA54\uD0C0\uB370\uC774\uD130 \uC778\uB371\uC2A4\uB97C \uC0AC\uC6A9\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4."
+      });
+      return;
+    }
+    if (this.selectedWikiPath) {
+      const entry = this.wikiIndex.getAll().find((e) => e.path === this.selectedWikiPath);
+      if (entry) {
+        this.renderWikiDetail(entry);
+        return;
+      }
+      this.selectedWikiPath = null;
+    }
+    const header = this.centerScrollEl.createDiv({ cls: "vs-dash-question-head" });
+    header.createEl("h1", {
+      cls: "vs-dash-title",
+      text: this.section === "active" ? "\uC9C4\uD589 \uC911 \uC5C5\uBB34" : "\uC704\uD0A4 \uD0D0\uC0C9"
+    });
+    const filterRow = this.centerScrollEl.createDiv({ cls: "vs-dash-filter-row" });
+    const listContainer = this.centerScrollEl.createDiv({
+      cls: "vs-dash-wiki-results"
+    });
+    const renderWikiResults = () => {
+      listContainer.empty();
+      const items = this.wikiIndex.filter({
+        category: this.section === "active" ? "issues" : this.wikiFilterCategory,
+        status: this.section === "active" ? "\uC9C4\uD589\uC911" : this.wikiFilterStatus,
+        verificationStatus: this.wikiFilterVerification,
+        dateFrom: this.scopeState.dateFrom,
+        dateTo: this.scopeState.dateTo,
+        query: this.wikiSearchQuery
+      });
+      if (items.length === 0) {
+        listContainer.createDiv({
+          cls: "vs-dash-muted",
+          text: "\uC870\uAC74\uC5D0 \uB9DE\uB294 \uC704\uD0A4 \uBB38\uC11C\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4."
+        });
+        return;
+      }
+      const list = listContainer.createDiv({ cls: "vs-dash-note-list" });
+      for (const entry of items) {
+        this.renderWikiListRow(list, entry);
+      }
+    };
+    const searchInput = filterRow.createEl("input", {
+      cls: "vs-dash-filter-input",
+      attr: {
+        type: "search",
+        placeholder: "\uC81C\uBAA9\xB7\uBCC4\uCE6D\xB7\uC694\uC57D \uAC80\uC0C9\u2026",
+        "aria-label": "\uC704\uD0A4 \uAC80\uC0C9"
+      }
+    });
+    searchInput.value = this.wikiSearchQuery;
+    searchInput.addEventListener("input", (event) => {
+      if (event.isComposing) return;
+      this.wikiSearchQuery = searchInput.value;
+      renderWikiResults();
+    });
+    searchInput.addEventListener("compositionend", () => {
+      this.wikiSearchQuery = searchInput.value;
+      renderWikiResults();
+    });
+    const catSelect = filterRow.createEl("select", {
+      cls: "vs-dash-select",
+      attr: { "aria-label": "\uC704\uD0A4 \uC720\uD615 \uD544\uD130" }
+    });
+    const categories = [
+      { value: "all", label: "\uC804\uCCB4 \uC720\uD615" },
+      { value: "issues", label: "\uC0AC\uC548 (issues)" },
+      { value: "entities", label: "\uC778\uBB3C\xB7\uC5C5\uCCB4 (entities)" },
+      { value: "decisions", label: "\uACB0\uC815 (decisions)" },
+      { value: "law", label: "\uBC95\uB839 (law)" },
+      { value: "facilities", label: "\uC2DC\uC124 (facilities)" }
+    ];
+    for (const opt of categories) {
+      catSelect.createEl("option", { text: opt.label, value: opt.value });
+    }
+    catSelect.value = this.section === "active" ? "issues" : this.wikiFilterCategory;
+    catSelect.disabled = this.section === "active";
+    catSelect.addEventListener("change", () => {
+      this.wikiFilterCategory = catSelect.value;
+      renderWikiResults();
+    });
+    const verSelect = filterRow.createEl("select", {
+      cls: "vs-dash-select",
+      attr: { "aria-label": "\uAC80\uC99D \uC0C1\uD0DC \uD544\uD130" }
+    });
+    const verOpts = [
+      { value: "all", label: "\uC804\uCCB4 \uAC80\uC99D" },
+      { value: "draft", label: "\uCD08\uC548 (draft)" },
+      { value: "reviewed", label: "\uAC80\uD1A0 (reviewed)" },
+      { value: "verified", label: "\uD655\uC778 (verified)" }
+    ];
+    for (const opt of verOpts) {
+      verSelect.createEl("option", { text: opt.label, value: opt.value });
+    }
+    verSelect.value = this.wikiFilterVerification;
+    verSelect.addEventListener("change", () => {
+      this.wikiFilterVerification = verSelect.value;
+      renderWikiResults();
+    });
+    const dateFromInput = filterRow.createEl("input", {
+      cls: "vs-dash-date-input",
+      attr: { type: "date", "aria-label": "\uC2DC\uC791 \uB0A0\uC9DC" }
+    });
+    dateFromInput.value = this.scopeState.dateFrom ?? "";
+    dateFromInput.addEventListener("change", () => {
+      this.scopeState = {
+        ...this.scopeState,
+        dateFrom: dateFromInput.value || null
+      };
+      this.renderScopeBar();
+      renderWikiResults();
+    });
+    const dateToInput = filterRow.createEl("input", {
+      cls: "vs-dash-date-input",
+      attr: { type: "date", "aria-label": "\uC885\uB8CC \uB0A0\uC9DC" }
+    });
+    dateToInput.value = this.scopeState.dateTo ?? "";
+    dateToInput.addEventListener("change", () => {
+      this.scopeState = {
+        ...this.scopeState,
+        dateTo: dateToInput.value || null
+      };
+      this.renderScopeBar();
+      renderWikiResults();
+    });
+    if (this.scopeState.dateFrom || this.scopeState.dateTo) {
+      const clearPeriodBtn = filterRow.createEl("button", {
+        cls: "vs-dash-nav-mini",
+        text: "\uAE30\uAC04 \uCD08\uAE30\uD654",
+        attr: { type: "button" }
+      });
+      clearPeriodBtn.addEventListener("click", () => {
+        this.scopeState = { ...this.scopeState, dateFrom: null, dateTo: null };
+        dateFromInput.value = "";
+        dateToInput.value = "";
+        this.renderScopeBar();
+        renderWikiResults();
+      });
+    }
+    renderWikiResults();
+  }
+  renderWikiListRow(container, entry) {
+    const row = container.createEl("button", {
+      cls: "vs-dash-note-card",
+      attr: { type: "button" }
+    });
+    const top = row.createDiv({ cls: "vs-dash-note-head" });
+    top.createSpan({ cls: "vs-dash-note-title", text: entry.name });
+    if (entry.verificationStatus === "draft") {
+      top.createSpan({ cls: "vs-dash-badge", text: "\uCD08\uC548" });
+    }
+    if (entry.hasNewerJournal) {
+      top.createSpan({ cls: "vs-dash-badge is-warn", text: "\uC704\uD0A4 \uAC31\uC2E0 \uC774\uD6C4 \uC790\uB8CC" });
+    }
+    if (entry.summary) {
+      row.createDiv({ cls: "vs-dash-evidence-excerpt", text: entry.summary });
+    }
+    const metaParts = [];
+    if (entry.status !== "\uBBF8\uC0C1") metaParts.push(entry.status);
+    if (entry.coverageUntil) metaParts.push(`\uAE30\uC900\uC77C ${entry.coverageUntil}`);
+    if (entry.lastUpdated) metaParts.push(`\uC218\uC815\uC77C ${entry.lastUpdated}`);
+    row.createDiv({
+      cls: "vs-dash-muted",
+      text: metaParts.join(" \xB7 ") || entry.path
+    });
+    row.addEventListener("click", () => {
+      this.selectedWikiPath = entry.path;
+      this.selectedWikiBody = "";
+      void this.loadSelectedWikiBody(entry);
+      this.renderCenterContent();
+    });
+  }
+  async loadSelectedWikiBody(entry) {
+    const file = this.app?.vault?.getAbstractFileByPath?.(entry.path);
+    if (!file || typeof this.app?.vault?.read !== "function") return;
+    try {
+      const content = await this.app.vault.read(file);
+      if (this.selectedWikiPath !== entry.path) return;
+      this.selectedWikiBody = content.replace(/^---[\s\S]*?---\s*/, "").trim();
+      this.renderCenterContent();
+    } catch {
+    }
+  }
+  renderWikiDetail(entry) {
+    const backBtn = this.centerScrollEl.createEl("button", {
+      cls: "vs-dash-nav-mini",
+      text: "\u2190 \uBAA9\uB85D\uC73C\uB85C",
+      attr: { type: "button" }
+    });
+    backBtn.addEventListener("click", () => {
+      this.selectedWikiPath = null;
+      this.renderCenterContent();
+    });
+    const head = this.centerScrollEl.createDiv({ cls: "vs-dash-question-head" });
+    head.createEl("h1", { cls: "vs-dash-title", text: entry.name });
+    const badges = head.createDiv({ cls: "vs-dash-badge-row" });
+    const bmId = `wiki:${entry.path}`;
+    const bmActive = this.isBookmarked(bmId);
+    const bmBtn = badges.createEl("button", {
+      cls: `vs-dash-nav-mini${bmActive ? " is-active" : ""}`,
+      text: bmActive ? "\u2605 \uBD81\uB9C8\uD06C\uB428" : "\u2606 \uBD81\uB9C8\uD06C",
+      attr: { type: "button", "aria-pressed": bmActive ? "true" : "false" }
+    });
+    bmBtn.addEventListener("click", () => {
+      this.toggleBookmark({
+        id: bmId,
+        kind: "wiki",
+        title: entry.name,
+        subtitle: entry.summary || entry.path,
+        path: entry.path
+      });
+    });
+    if (entry.status !== "\uBBF8\uC0C1") {
+      badges.createSpan({ cls: "vs-dash-badge is-mint", text: entry.status });
+    }
+    if (entry.verificationStatus !== "unknown") {
+      badges.createSpan({
+        cls: "vs-dash-badge",
+        text: entry.verificationStatus === "draft" ? "\uCD08\uC548 (draft)" : entry.verificationStatus
+      });
+    }
+    if (entry.coverageUntil) {
+      badges.createSpan({
+        cls: "vs-dash-muted",
+        text: `\uC790\uB8CC \uAE30\uC900\uC77C: ${entry.coverageUntil}`
+      });
+    }
+    if (entry.lastUpdated) {
+      badges.createSpan({
+        cls: "vs-dash-muted",
+        text: `\uC218\uC815\uC77C: ${entry.lastUpdated}`
+      });
+    }
+    if (entry.hasNewerJournal) {
+      badges.createSpan({
+        cls: "vs-dash-badge is-warn",
+        text: "\uC704\uD0A4 \uAC31\uC2E0 \uC774\uD6C4 \uC790\uB8CC"
+      });
+    }
+    if (entry.frontmatterWarning) {
+      badges.createSpan({
+        cls: "vs-dash-badge is-warn",
+        text: entry.frontmatterWarning
+      });
+    }
+    if (entry.summary) {
+      const card = this.centerScrollEl.createDiv({ cls: "vs-dash-summary-card" });
+      card.createDiv({ cls: "vs-dash-conclusion", text: entry.summary });
+    }
+    if (this.selectedWikiBody) {
+      const body = this.centerScrollEl.createDiv({ cls: "vs-dash-answer-body" });
+      body.setText(this.selectedWikiBody);
+    }
+    if (entry.sources.length > 0) {
+      const sec = this.centerScrollEl.createDiv({ cls: "vs-dash-progress" });
+      sec.createEl("h3", { text: `\uCD9C\uCC98 (${entry.sources.length})` });
+      for (const src of entry.sources) {
+        if (src.status === "excluded") {
+          sec.createDiv({
+            cls: "vs-dash-muted",
+            text: "\uC81C\uC678\uB41C \uBB38\uC11C (\uBE44\uB178\uCD9C)"
+          });
+          continue;
+        }
+        const row = sec.createDiv({ cls: "vs-dash-progress-row" });
+        row.createSpan({ cls: "vs-dash-progress-text", text: src.raw });
+        if (src.status === "missing") {
+          row.createSpan({ cls: "vs-dash-badge is-warn", text: "\uB204\uB77D" });
+        } else {
+          const openBtn = row.createEl("button", {
+            cls: "vs-dash-nav-mini",
+            text: "\uC5F4\uAE30",
+            attr: { type: "button" }
+          });
+          openBtn.addEventListener("click", () => {
+            void this.owner.openSearchResult(
+              { path: src.resolvedPath, line: 1 },
+              true
+            );
+          });
+        }
+      }
+    }
+  }
+  renderAiContent() {
+    const turn = this.currentSampleTurn();
+    if (!turn) {
+      const box = this.centerScrollEl.createDiv({ cls: "vs-dash-empty-box" });
+      box.createEl("h2", { cls: "vs-dash-title", text: "AI \uAC80\uC0C9" });
+      box.createDiv({
+        cls: "vs-dash-muted",
+        text: "\uC544\uB798\uC5D0 \uC9C8\uBB38\uC744 \uC785\uB825\uD558\uAC70\uB098 '\uC608\uC81C \uBD88\uB7EC\uC624\uAE30 (\uC2DC\uC548)'\uB97C \uD074\uB9AD\uD558\uC138\uC694."
+      });
+      return;
+    }
+    const head = this.centerScrollEl.createDiv({ cls: "vs-dash-question-head" });
+    const headTop = head.createDiv({ cls: "vs-dash-badge-row" });
+    headTop.createSpan({
+      cls: "vs-dash-kicker",
+      text: this.isSampleMode ? `AI \uAC80\uC0C9 \xB7 \uC608\uC81C (${turn.turnId})` : `AI \uAC80\uC0C9 (${turn.turnId})`
+    });
+    const turnBmId = `turn:${turn.conversationId}:${turn.turnId}`;
+    const turnBmActive = this.isBookmarked(turnBmId);
+    const turnBmBtn = headTop.createEl("button", {
+      cls: `vs-dash-nav-mini${turnBmActive ? " is-active" : ""}`,
+      text: turnBmActive ? "\u2605 \uBD81\uB9C8\uD06C\uB428" : "\u2606 \uBD81\uB9C8\uD06C",
+      attr: { type: "button", "aria-pressed": turnBmActive ? "true" : "false" }
+    });
+    turnBmBtn.addEventListener("click", () => {
+      this.toggleBookmark({
+        id: turnBmId,
+        kind: "turn",
+        title: turn.question,
+        subtitle: turn.asOf ? `${turn.asOf} \uAE30\uC900` : turn.conversationId,
+        conversationId: turn.conversationId,
+        turnId: turn.turnId
+      });
+    });
+    head.createEl("h1", { cls: "vs-dash-question-title", text: turn.question });
+    const tabs = this.centerScrollEl.createDiv({ cls: "vs-dash-tabs" });
+    const tabDefs = [
+      { id: "answer", label: "AI \uB2F5\uBCC0" },
+      { id: "timeline", label: "\uD0C0\uC784\uB77C\uC778" },
+      ...turn.comparison.length > 0 ? [{ id: "comparison", label: "\uBE44\uAD50\uD45C" }] : [],
+      {
+        id: "notes",
+        label: `\uAD00\uB828 \uB178\uD2B8 ${turn.citations.length}`
+      },
+      { id: "relations", label: "\uC5F0\uACB0 \uAD00\uACC4" }
+    ];
+    for (const def of tabDefs) {
+      const btn = tabs.createEl("button", {
+        cls: `vs-dash-tab${this.activeTab === def.id ? " is-active" : ""}`,
+        text: def.label,
+        attr: { type: "button" }
+      });
+      btn.addEventListener("click", () => {
+        this.activeTab = def.id;
+        this.renderCenterContent();
+      });
+    }
+    const callbacks = {
+      selectedCitationId: this.selectedCitationId,
+      selectedEvidenceKeys: new Set(
+        this.scopeState.selectedKeys.map((k) => makeEvidenceKey(k))
+      ),
+      candidateEvidencePaths: this.turnCandidates.get(
+        `${turn.conversationId}:${turn.turnId}`
+      ),
+      onOpenCitation: (cid, invoker) => this.openCitationPreview(cid, invoker),
+      onToggleSelectEvidence: (key) => {
+        this.scopeState = toggleSelectedEvidence(this.scopeState, key);
+        this.renderScopeBar();
+        this.renderCenterContent();
+      }
+    };
+    if (this.activeTab === "comparison" && turn.comparison.length === 0) {
+      this.activeTab = "answer";
+    }
+    if (this.activeTab === "answer") {
+      renderAnswerTabView(this.centerScrollEl, turn, callbacks);
+    } else if (this.activeTab === "timeline") {
+      renderTimelineTabView(this.centerScrollEl, turn, callbacks);
+    } else if (this.activeTab === "comparison") {
+      renderComparisonTabView(this.centerScrollEl, turn, callbacks);
+    } else if (this.activeTab === "notes") {
+      renderNotesTabView(this.centerScrollEl, turn, callbacks);
+    } else {
+      renderRelationsTabView(this.centerScrollEl, turn, callbacks);
+    }
+  }
+  renderSampleAnswerBody(turn) {
+    const card = this.centerScrollEl.createDiv({ cls: "vs-dash-summary-card" });
+    const cardTop = card.createDiv({ cls: "vs-dash-summary-top" });
+    const badgeLabel = turn.grounding === "supported" ? "\uADFC\uAC70 \uD655\uC778" : turn.grounding === "partial" ? "\uBD80\uBD84 \uD655\uC778" : "\uADFC\uAC70 \uBD80\uC871";
+    cardTop.createSpan({
+      cls: `vs-dash-status-badge is-${turn.grounding}`,
+      text: `\u25CF ${badgeLabel}`
+    });
+    if (turn.asOf) {
+      cardTop.createSpan({
+        cls: "vs-dash-asof",
+        text: `${turn.asOf.replace(/-/g, ".")} \uAE30\uC900`
+      });
+    }
+    const conclusionText = turn.summary[0]?.text ?? turn.markdown ?? "\uB2F5\uBCC0 \uB0B4\uC6A9 \uC5C6\uC74C";
+    card.createDiv({ cls: "vs-dash-conclusion", text: conclusionText });
+    const body = this.centerScrollEl.createDiv({ cls: "vs-dash-answer-body" });
+    this.renderTextWithCitations(body, turn.markdown, turn.citations);
+    if (turn.timeline.length > 0) {
+      const section = this.centerScrollEl.createDiv({
+        cls: "vs-dash-progress"
+      });
+      const sHead = section.createDiv({ cls: "vs-dash-progress-head" });
+      sHead.createEl("h3", { text: "\uC9C4\uD589 \uACBD\uACFC" });
+      sHead.createSpan({ cls: "vs-dash-muted", text: "\uCD5C\uADFC \uAE30\uB85D\uC21C" });
+      for (const item of turn.timeline) {
+        const row = section.createDiv({ cls: "vs-dash-progress-row" });
+        row.createSpan({
+          cls: "vs-dash-progress-date",
+          text: item.date ? item.date.slice(5).replace("-", ".") : "\uB0A0\uC9DC \uBBF8\uC0C1"
+        });
+        row.createSpan({ cls: "vs-dash-progress-text", text: item.text });
+        const refsWrap = row.createSpan({ cls: "vs-dash-ref-group" });
+        for (const ref of item.refs) {
+          this.createCitationButton(refsWrap, ref, turn.citations);
+        }
+      }
+    }
+    if (turn.warnings.length > 0) {
+      const warnBox = this.centerScrollEl.createDiv({ cls: "vs-dash-warnings" });
+      for (const w of turn.warnings) {
+        warnBox.createDiv({ cls: "vs-dash-warning-item", text: `\uC8FC\uC758: ${w}` });
+      }
+    }
+  }
+  renderTextWithCitations(container, text, citations) {
+    const pattern = /\[(S[1-9][0-9]*)\]/g;
+    let cursor = 0;
+    for (const match of text.matchAll(pattern)) {
+      const idx = match.index ?? 0;
+      if (idx > cursor) {
+        container.createSpan({ text: text.slice(cursor, idx) });
+      }
+      this.createCitationButton(container, match[1], citations);
+      cursor = idx + match[0].length;
+    }
+    if (cursor < text.length) {
+      container.createSpan({ text: text.slice(cursor) });
+    }
+  }
+  createCitationButton(container, citationId, citations) {
+    const found = citations.find((c) => c.id === citationId);
+    if (!found) {
+      container.createSpan({ text: `[${citationId}]` });
+      return null;
+    }
+    const num = citationIndex(citationId);
+    const btn = container.createEl("button", {
+      cls: `vs-dash-cite-btn${this.selectedCitationId === citationId ? " is-active" : ""}`,
+      text: String(num || citationId),
+      attr: {
+        type: "button",
+        "data-citation-id": citationId,
+        "aria-label": `\uADFC\uAC70 ${num || citationId}: ${found.path} ${found.line}\uD589`
+      }
+    });
+    btn.addEventListener("click", () => {
+      this.openCitationPreview(citationId, btn);
+    });
+    return btn;
+  }
+  renderSampleTimeline(turn) {
+    if (!turn.timeline.length) {
+      this.centerScrollEl.createDiv({
+        cls: "vs-dash-muted",
+        text: "\uD45C\uC2DC\uD560 \uD0C0\uC784\uB77C\uC778 \uD56D\uBAA9\uC774 \uC5C6\uC2B5\uB2C8\uB2E4."
+      });
+      return;
+    }
+    const list = this.centerScrollEl.createDiv({ cls: "vs-dash-progress" });
+    for (const item of turn.timeline) {
+      const row = list.createDiv({ cls: "vs-dash-progress-row" });
+      row.createSpan({
+        cls: "vs-dash-progress-date",
+        text: item.date ? item.date.replace(/-/g, ".") : "\uB0A0\uC9DC \uBBF8\uC0C1"
+      });
+      row.createSpan({ cls: "vs-dash-progress-text", text: item.text });
+      for (const ref of item.refs) {
+        this.createCitationButton(row, ref, turn.citations);
+      }
+    }
+  }
+  renderSampleComparison(turn) {
+    if (!turn.comparison.length) {
+      this.centerScrollEl.createDiv({
+        cls: "vs-dash-muted",
+        text: "\uBE44\uAD50\uD560 \uD56D\uBAA9\uC774 \uC5C6\uC2B5\uB2C8\uB2E4."
+      });
+      return;
+    }
+    const wrap = this.centerScrollEl.createDiv({ cls: "vs-dash-table-scroll" });
+    const table = wrap.createEl("table", { cls: "vs-dash-table" });
+    const thead = table.createEl("thead").createEl("tr");
+    thead.createEl("th", { text: "\uB300\uC0C1" });
+    thead.createEl("th", { text: "\uD56D\uBAA9" });
+    thead.createEl("th", { text: "\uB0B4\uC6A9" });
+    thead.createEl("th", { text: "\uADFC\uAC70" });
+    const tbody = table.createEl("tbody");
+    for (const rowData of turn.comparison) {
+      const tr = tbody.createEl("tr");
+      tr.createEl("td", { text: rowData.subject });
+      tr.createEl("td", { text: rowData.field });
+      tr.createEl("td", { text: rowData.text });
+      const refCell = tr.createEl("td");
+      for (const ref of rowData.refs) {
+        this.createCitationButton(refCell, ref, turn.citations);
+      }
+    }
+  }
+  renderSampleNotes(turn) {
+    if (!turn.citations.length) {
+      this.centerScrollEl.createDiv({
+        cls: "vs-dash-muted",
+        text: "\uAD00\uB828 \uBB38\uC11C\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4."
+      });
+      return;
+    }
+    const list = this.centerScrollEl.createDiv({ cls: "vs-dash-note-list" });
+    for (const citation of turn.citations) {
+      const row = list.createEl("button", {
+        cls: "vs-dash-note-card",
+        attr: { type: "button" }
+      });
+      row.createDiv({
+        cls: "vs-dash-note-title",
+        text: fileDisplayName(citation.path)
+      });
+      row.createDiv({ cls: "vs-dash-muted", text: citation.path });
+      row.addEventListener("click", () => {
+        this.openCitationPreview(citation.id, row);
+      });
+    }
+  }
+  renderSampleRelations(turn) {
+    if (!turn.relations.length) {
+      this.centerScrollEl.createDiv({
+        cls: "vs-dash-muted",
+        text: "\uD655\uC778\uB41C \uC5F0\uACB0 \uAD00\uACC4\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4."
+      });
+      return;
+    }
+    const list = this.centerScrollEl.createDiv({ cls: "vs-dash-rel-list" });
+    for (const edge of turn.relations) {
+      const fromDoc = turn.citations.find((c) => c.id === edge.from);
+      const toDoc = turn.citations.find((c) => c.id === edge.to);
+      const row = list.createDiv({ cls: "vs-dash-rel-row" });
+      row.createSpan({
+        text: `${fromDoc ? fileDisplayName(fromDoc.path) : edge.from} \u2192 ${toDoc ? fileDisplayName(toDoc.path) : edge.to}`
+      });
+      row.createSpan({
+        cls: "vs-dash-rel-kind",
+        text: edge.kind === "source" ? "\uCD9C\uCC98" : "\uC704\uD0A4\uB9C1\uD06C"
+      });
+    }
+  }
+  /** Open a citation in the right evidence pane WITHOUT moving center scroll. */
+  openCitationPreview(citationId, invoker) {
+    if (this.centerScrollEl) {
+      this.centerScrollTop = this.centerScrollEl.scrollTop || 0;
+    }
+    if (invoker) this.lastCitationInvoker = invoker;
+    this.selectedCitationId = citationId;
+    this.evidenceDrawerOpen = true;
+    this.rootEl?.setAttribute("data-evidence-open", "true");
+    this.renderRightPane();
+    if (this.centerScrollEl) {
+      this.centerScrollEl.scrollTop = this.centerScrollTop;
+    }
+  }
+  /** Close the evidence preview/drawer and optionally restore focus. */
+  closeEvidencePreview(restoreFocus = false) {
+    if (this.selectedCitationId) {
+      this.selectedCitationId = null;
+      if (this.layoutMode === "single-column") {
+        this.evidenceDrawerOpen = false;
+      }
+    } else {
+      this.evidenceDrawerOpen = false;
+    }
+    this.rootEl?.setAttribute(
+      "data-evidence-open",
+      this.isEvidenceOpen() ? "true" : "false"
+    );
+    this.renderRightPane();
+    if (restoreFocus && this.lastCitationInvoker) {
+      this.lastCitationInvoker.focus?.();
+    }
+  }
+  renderRightPane() {
+    if (!this.rightPaneEl) return;
+    this.rightPaneEl.empty();
+    const turn = this.currentSampleTurn();
+    const citations = turn?.citations ?? [];
+    const head = this.rightPaneEl.createDiv({ cls: "vs-dash-right-head" });
+    head.createEl("h3", { cls: "vs-dash-right-title", text: "\uADFC\uAC70 \uBB38\uC11C" });
+    const selectedIdx = this.selectedCitationId ? citations.findIndex((c) => c.id === this.selectedCitationId) : -1;
+    if (selectedIdx >= 0) {
+      head.createSpan({
+        cls: "vs-dash-cite-counter",
+        text: `${selectedIdx + 1}/${citations.length}`
+      });
+    } else if (citations.length > 0) {
+      head.createSpan({
+        cls: "vs-dash-cite-counter",
+        text: `\uCD1D ${citations.length}`
+      });
+    }
+    const closeBtn = head.createEl("button", {
+      cls: "vs-dash-icon-btn",
+      text: "\xD7",
+      attr: { type: "button", "aria-label": "\uADFC\uAC70 \uBBF8\uB9AC\uBCF4\uAE30 \uB2EB\uAE30" }
+    });
+    closeBtn.addEventListener("click", () => this.closeEvidencePreview(true));
+    if (!citations.length) {
+      this.rightPaneEl.createDiv({
+        cls: "vs-dash-muted",
+        text: "\uD45C\uC2DC\uD560 \uC778\uC6A9 \uADFC\uAC70\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4."
+      });
+      return;
+    }
+    if (selectedIdx < 0) {
+      const list = this.rightPaneEl.createDiv({
+        cls: "vs-dash-evidence-list"
+      });
+      citations.forEach((citation2, idx) => {
+        const card = list.createEl("button", {
+          cls: "vs-dash-evidence-item",
+          attr: { type: "button", "data-citation-id": citation2.id }
+        });
+        card.createDiv({
+          cls: "vs-dash-evidence-meta",
+          text: `${idx + 1} \xB7 ${folderLabel(citation2.path)}`
+        });
+        card.createDiv({
+          cls: "vs-dash-evidence-title",
+          text: citation2.headings[0] || fileDisplayName(citation2.path)
+        });
+        card.createDiv({
+          cls: "vs-dash-evidence-excerpt",
+          text: citation2.excerpt
+        });
+        card.addEventListener("click", () => {
+          this.openCitationPreview(citation2.id, card);
+        });
+      });
+      return;
+    }
+    const citation = citations[selectedIdx];
+    const navBar = this.rightPaneEl.createDiv({ cls: "vs-dash-evidence-nav" });
+    const backBtn = navBar.createEl("button", {
+      cls: "vs-dash-nav-mini",
+      text: "\u2190 \uBAA9\uB85D\uC73C\uB85C",
+      attr: { type: "button" }
+    });
+    backBtn.addEventListener("click", () => {
+      this.selectedCitationId = null;
+      this.renderRightPane();
+    });
+    const prevBtn = navBar.createEl("button", {
+      cls: "vs-dash-nav-mini",
+      text: "\uC774\uC804",
+      attr: { type: "button", "aria-label": "\uC774\uC804 \uADFC\uAC70" }
+    });
+    prevBtn.disabled = selectedIdx <= 0;
+    prevBtn.addEventListener("click", () => {
+      if (selectedIdx > 0) {
+        this.openCitationPreview(citations[selectedIdx - 1].id);
+      }
+    });
+    const nextBtn = navBar.createEl("button", {
+      cls: "vs-dash-nav-mini",
+      text: "\uB2E4\uC74C",
+      attr: { type: "button", "aria-label": "\uB2E4\uC74C \uADFC\uAC70" }
+    });
+    nextBtn.disabled = selectedIdx >= citations.length - 1;
+    nextBtn.addEventListener("click", () => {
+      if (selectedIdx < citations.length - 1) {
+        this.openCitationPreview(citations[selectedIdx + 1].id);
+      }
+    });
+    const docContent = this.isSampleMode ? SAMPLE_VAULT_DOCS[citation.path] : void 0;
+    const dateLabel = docDateLabel(citation.path, docContent);
+    const cacheKey = `${this.conversationId}:${turn?.turnId ?? ""}:${citation.id}`;
+    const cachedPreview = this.previewCache.get(cacheKey);
+    if (!this.isSampleMode && !cachedPreview && this.app?.vault) {
+      const reqSeq = ++this.previewRequestSeq;
+      void readVerifiedEvidence(
+        this.app,
+        citation,
+        this.owner.settings.excludeGlobs || []
+      ).then((verified) => {
+        if (this.previewRequestSeq !== reqSeq) return;
+        this.previewCache.set(cacheKey, verified);
+        if (this.selectedCitationId === citation.id) {
+          this.renderRightPane();
+        }
+      });
+      this.rightPaneEl.createDiv({
+        cls: "vs-dash-muted",
+        text: "\uADFC\uAC70 \uBB38\uC11C\uB97C \uD655\uC778\uD558\uB294 \uC911\u2026"
+      });
+      return;
+    }
+    if (cachedPreview?.status === "excluded") {
+      this.rightPaneEl.createDiv({
+        cls: "vs-dash-warning-item",
+        text: cachedPreview.warning || "\uC81C\uC678\uB41C \uBB38\uC11C\uC774\uBBC0\uB85C \uBBF8\uB9AC\uBCF4\uAE30\uB97C \uD45C\uC2DC\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4."
+      });
+      return;
+    }
+    const meta = this.rightPaneEl.createDiv({ cls: "vs-dash-preview-meta" });
+    meta.setText(
+      dateLabel ? `${folderLabel(citation.path)} / ${dateLabel}` : folderLabel(citation.path)
+    );
+    this.rightPaneEl.createEl("h4", {
+      cls: "vs-dash-preview-title",
+      text: citation.headings[0] || fileDisplayName(citation.path)
+    });
+    const previewBody = this.rightPaneEl.createDiv({
+      cls: "vs-dash-preview-body"
+    });
+    if (cachedPreview) {
+      if (cachedPreview.warning) {
+        previewBody.createDiv({
+          cls: "vs-dash-warning-item",
+          text: cachedPreview.warning
+        });
+      }
+      for (const ctxLine of cachedPreview.contextLines) {
+        previewBody.createDiv({
+          cls: ctxLine.highlighted ? "vs-dash-preview-line vs-dash-highlight" : "vs-dash-preview-line",
+          text: ctxLine.text
+        });
+      }
+    } else if (docContent) {
+      const lines = docContent.replace(/\r\n/g, "\n").split("\n");
+      const targetIdx = Math.max(0, citation.line - 1);
+      const start = Math.max(0, targetIdx - 2);
+      const end = Math.min(lines.length, targetIdx + 3);
+      for (let i = start; i < end; i++) {
+        const lineText = lines[i];
+        const isHighlighted = i === targetIdx;
+        if (!lineText.trim() && !isHighlighted) continue;
+        previewBody.createDiv({
+          cls: isHighlighted ? "vs-dash-preview-line vs-dash-highlight" : "vs-dash-preview-line",
+          text: lineText
+        });
+      }
+    }
+    const resolvedLine = cachedPreview && cachedPreview.status === "changed" ? 1 : cachedPreview?.resolvedLine ?? Math.max(1, citation.line);
+    if (cachedPreview?.status !== "missing") {
+      const openBtn = this.rightPaneEl.createEl("button", {
+        cls: "vs-dash-open-note-btn",
+        text: "\uC635\uC2DC\uB514\uC5B8 \uC6D0\uBB38 \uC5F4\uAE30",
+        attr: { type: "button" }
+      });
+      openBtn.addEventListener("click", () => {
+        void this.owner.openSearchResult(
+          { path: citation.path, line: resolvedLine },
+          true
+        );
+      });
+    }
+  }
+};
+
+// src/knotes-export/seek-diagnostics.ts
+var SEEK_EXPECTED_DIM = 384;
+var SEEK_DEFAULT_SAMPLE_SIZE = 100;
+function getSeekHandle(app) {
+  const manager = app.plugins;
+  if (!manager) return null;
+  if (manager.enabledPlugins instanceof Set && !manager.enabledPlugins.has("seek")) {
+    return null;
+  }
+  const plugin = typeof manager.getPlugin === "function" ? manager.getPlugin("seek") : manager.plugins?.["seek"];
+  return plugin && typeof plugin === "object" ? plugin : null;
+}
+function toRecordMap(value) {
+  if (!value) return /* @__PURE__ */ new Map();
+  if (value instanceof Map) return value;
+  return new Map(Object.entries(value));
+}
+function digestStrings(values) {
+  const sorted = [...values].sort();
+  let hash = 2166136261;
+  for (const s of sorted) {
+    for (let i = 0; i < s.length; i++) {
+      hash ^= s.charCodeAt(i);
+      hash = Math.imul(hash, 16777619) >>> 0;
+    }
+    hash ^= 124;
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return `${sorted.length}:${hash.toString(16)}`;
+}
+function captureSeekSnapshot(stats, storeMeta, filePaths) {
+  const gen = storeMeta?.generation ?? storeMeta?.indexGeneration ?? null;
+  return {
+    fileCount: stats?.files ?? filePaths.length,
+    chunkCount: stats?.chunks ?? 0,
+    lastUpdatedAt: stats?.lastUpdatedAt ?? null,
+    generation: typeof gen === "string" || typeof gen === "number" ? gen : null,
+    filePathsDigest: digestStrings(filePaths)
+  };
+}
+function isSeekSnapshotConsistent(before, after) {
+  return before.fileCount === after.fileCount && before.chunkCount === after.chunkCount && before.lastUpdatedAt === after.lastUpdatedAt && before.generation === after.generation && before.filePathsDigest === after.filePathsDigest;
+}
+function getExistingMarkdownSet(app, override) {
+  if (override) {
+    return new Set([...override].map((p) => p.replace(/\\/g, "/")));
+  }
+  const files = app?.vault?.getMarkdownFiles?.() ?? [];
+  return new Set(files.map((f) => f.path.replace(/\\/g, "/")));
+}
+function isValidPathForDiagnostic(relPath, includeGlobs, excludeGlobs) {
+  const norm = relPath.replace(/\\/g, "/").trim();
+  if (!isSafeVaultRelativePath(norm)) return false;
+  if (isObsidianConfigPath(norm)) return false;
+  const first = norm.split("/")[0]?.toLowerCase() ?? "";
+  if (first === "9_system" || first.startsWith(".")) return false;
+  return isPathInScope(norm, includeGlobs, excludeGlobs);
+}
+async function diagnoseSeekStore(app, options = {}) {
+  const expectedDim = options.expectedDim ?? SEEK_EXPECTED_DIM;
+  const sampleSize = Math.max(1, options.sampleSize ?? SEEK_DEFAULT_SAMPLE_SIZE);
+  const includeGlobs = options.includeGlobs ?? [];
+  const excludeGlobs = options.excludeGlobs ?? [".obsidian/**", "**/node_modules/**"];
+  const handle = options.seekHandle !== void 0 ? options.seekHandle : getSeekHandle(app);
+  const emptyMethods = {
+    getMeta: false,
+    listFileRecords: false,
+    listAllMeta: false,
+    getTiersByIds: false,
+    getBodiesMap: false,
+    listAllEmbeddings: false
+  };
+  if (!handle) {
+    return {
+      available: false,
+      seekVersion: null,
+      stats: null,
+      storeMeta: null,
+      methods: emptyMethods,
+      schemaValid: false,
+      schemaError: null,
+      totalMeta: 0,
+      excludedOrMissingCount: 0,
+      eligibleCount: 0,
+      sampledCount: 0,
+      validVectorCount: 0,
+      lexicalOnlyCount: 0,
+      unexplainedNullCount: 0,
+      invalidRecordCount: 0,
+      duplicateIdCount: 0,
+      issues: [],
+      snapshotConsistent: false,
+      fallbackEmbeddingsAvailable: false,
+      publishSafe: false,
+      reason: "SEEK_PLUGIN_UNAVAILABLE"
+    };
+  }
+  const seekVersion = typeof handle.manifest?.version === "string" ? handle.manifest.version : null;
+  const store = handle.store;
+  const methods = {
+    getMeta: typeof store?.getMeta === "function",
+    listFileRecords: typeof store?.listFileRecords === "function",
+    listAllMeta: typeof store?.listAllMeta === "function",
+    getTiersByIds: typeof store?.getTiersByIds === "function",
+    getBodiesMap: typeof store?.getBodiesMap === "function",
+    listAllEmbeddings: typeof store?.listAllEmbeddings === "function"
+  };
+  let stats = null;
+  if (typeof handle.getIndexStats === "function") {
+    try {
+      const s = await handle.getIndexStats();
+      if (s && typeof s === "object") {
+        stats = {
+          files: Number.isFinite(s.files) ? s.files : 0,
+          chunks: Number.isFinite(s.chunks) ? s.chunks : 0,
+          lastUpdatedAt: typeof s.lastUpdatedAt === "string" ? s.lastUpdatedAt : null
+        };
+      }
+    } catch {
+      stats = null;
+    }
+  }
+  let storeMeta = null;
+  if (methods.getMeta) {
+    try {
+      const m = await store.getMeta();
+      storeMeta = m && typeof m === "object" ? m : null;
+    } catch {
+      storeMeta = null;
+    }
+  }
+  if (!methods.listAllMeta || !methods.listFileRecords || !methods.getTiersByIds) {
+    return {
+      available: true,
+      seekVersion,
+      stats,
+      storeMeta,
+      methods,
+      schemaValid: false,
+      schemaError: "REQUIRED_STORE_METHODS_MISSING",
+      totalMeta: 0,
+      excludedOrMissingCount: 0,
+      eligibleCount: 0,
+      sampledCount: 0,
+      validVectorCount: 0,
+      lexicalOnlyCount: 0,
+      unexplainedNullCount: 0,
+      invalidRecordCount: 0,
+      duplicateIdCount: 0,
+      issues: [],
+      snapshotConsistent: false,
+      fallbackEmbeddingsAvailable: methods.listAllEmbeddings,
+      publishSafe: false,
+      reason: "REQUIRED_STORE_METHODS_MISSING"
+    };
+  }
+  const existingMd = getExistingMarkdownSet(app, options.existingMarkdownPaths);
+  const fileRecordsBefore = await store.listFileRecords() || [];
+  const allMetaBefore = await store.listAllMeta() || [];
+  const filePathsBefore = fileRecordsBefore.map((r) => String(r?.note_path ?? r?.path ?? "").replace(/\\/g, "/")).filter(Boolean);
+  const beforeSnap = captureSeekSnapshot(stats, storeMeta, filePathsBefore);
+  for (const row of allMetaBefore) {
+    if (!row || typeof row !== "object" || typeof row.chunk_id !== "string" || !row.chunk_id.trim() || typeof row.note_path !== "string" || !row.note_path.trim()) {
+      return {
+        available: true,
+        seekVersion,
+        stats,
+        storeMeta,
+        methods,
+        schemaValid: false,
+        schemaError: "META_SCHEMA_MISMATCH_EXPECTED_CHUNK_ID_AND_NOTE_PATH",
+        totalMeta: allMetaBefore.length,
+        excludedOrMissingCount: 0,
+        eligibleCount: 0,
+        sampledCount: 0,
+        validVectorCount: 0,
+        lexicalOnlyCount: 0,
+        unexplainedNullCount: 0,
+        invalidRecordCount: 0,
+        duplicateIdCount: 0,
+        issues: [],
+        snapshotConsistent: false,
+        fallbackEmbeddingsAvailable: methods.listAllEmbeddings,
+        publishSafe: false,
+        reason: "META_SCHEMA_MISMATCH"
+      };
+    }
+  }
+  const seenIds = /* @__PURE__ */ new Set();
+  let duplicateIdCount = 0;
+  let excludedOrMissingCount = 0;
+  const eligible = [];
+  for (const row of allMetaBefore) {
+    const id = String(row.chunk_id).trim();
+    const notePath = String(row.note_path).replace(/\\/g, "/").trim();
+    if (seenIds.has(id)) {
+      duplicateIdCount++;
+      continue;
+    }
+    seenIds.add(id);
+    if (!existingMd.has(notePath) || !isValidPathForDiagnostic(notePath, includeGlobs, excludeGlobs)) {
+      excludedOrMissingCount++;
+      continue;
+    }
+    eligible.push({ id, notePath, meta: row });
+  }
+  const sample = eligible.slice(0, sampleSize);
+  const sampleIds = sample.map((item) => item.id);
+  const tiersMap = toRecordMap(await store.getTiersByIds(sampleIds));
+  const bodiesMap = methods.getBodiesMap ? toRecordMap(await store.getBodiesMap(sampleIds)) : /* @__PURE__ */ new Map();
+  let validVectorCount = 0;
+  let lexicalOnlyCount = 0;
+  let unexplainedNullCount = 0;
+  let invalidRecordCount = 0;
+  const issues = [];
+  for (const item of sample) {
+    const tier = tiersMap.get(item.id);
+    const startLine = Number(item.meta.start_line ?? 1);
+    const endLine = Number(item.meta.end_line ?? startLine);
+    const lineRangeOk = Number.isInteger(startLine) && startLine >= 1 && Number.isInteger(endLine) && endLine >= startLine;
+    if (!lineRangeOk) {
+      invalidRecordCount++;
+      issues.push({ chunkId: item.id, reason: "INVALID_LINE_RANGE" });
+      continue;
+    }
+    if (item.meta.lexicalOnly === true || tier?.lexicalOnly === true) {
+      const hasBody = typeof bodiesMap.get(item.id) === "string";
+      if (hasBody || typeof tier?.chunk === "string") {
+        lexicalOnlyCount++;
+      } else {
+        unexplainedNullCount++;
+        issues.push({ chunkId: item.id, reason: "LEXICAL_ONLY_BODY_MISSING" });
+      }
+      continue;
+    }
+    if (tier === null || tier === void 0) {
+      unexplainedNullCount++;
+      issues.push({ chunkId: item.id, reason: "UNEXPLAINED_NULL_TIER" });
+      continue;
+    }
+    const q = tier.q?.q;
+    const s = tier.q?.s;
+    const qOk = q instanceof Int8Array && q.length === expectedDim;
+    const sOk = typeof s === "number" && Number.isFinite(s) && s > 0;
+    if (!qOk) {
+      invalidRecordCount++;
+      issues.push({ chunkId: item.id, reason: `INVALID_VECTOR_DIM_OR_TYPE` });
+      continue;
+    }
+    if (!sOk) {
+      invalidRecordCount++;
+      issues.push({ chunkId: item.id, reason: "INVALID_SCALE_FACTOR" });
+      continue;
+    }
+    validVectorCount++;
+  }
+  const statsAfter = typeof handle.getIndexStats === "function" ? await handle.getIndexStats().catch(() => null) : null;
+  const metaAfter = methods.getMeta ? await Promise.resolve(store.getMeta()).catch(() => null) : null;
+  const fileRecordsAfter = await Promise.resolve(store.listFileRecords()).catch(() => []) || [];
+  const filePathsAfter = fileRecordsAfter.map(
+    (r) => String(r?.note_path ?? r?.path ?? "").replace(/\\/g, "/")
+  ).filter(Boolean);
+  const afterSnap = captureSeekSnapshot(
+    statsAfter && typeof statsAfter === "object" ? statsAfter : null,
+    metaAfter && typeof metaAfter === "object" ? metaAfter : null,
+    filePathsAfter
+  );
+  const snapshotConsistent = isSeekSnapshotConsistent(beforeSnap, afterSnap);
+  const publishSafe = snapshotConsistent && duplicateIdCount === 0 && unexplainedNullCount === 0 && invalidRecordCount === 0 && sample.length > 0;
+  let reason = null;
+  if (!snapshotConsistent) reason = "INDEX_CHANGED_DURING_DIAGNOSTIC";
+  else if (sample.length === 0) reason = "NO_ELIGIBLE_CHUNKS";
+  else if (duplicateIdCount > 0) reason = "DUPLICATE_CHUNK_IDS";
+  else if (unexplainedNullCount > 0) reason = "UNEXPLAINED_NULL_TIERS";
+  else if (invalidRecordCount > 0) reason = "INVALID_VECTOR_OR_LINE_RECORDS";
+  return {
+    available: true,
+    seekVersion,
+    stats,
+    storeMeta,
+    methods,
+    schemaValid: true,
+    schemaError: null,
+    totalMeta: allMetaBefore.length,
+    excludedOrMissingCount,
+    eligibleCount: eligible.length,
+    sampledCount: sample.length,
+    validVectorCount,
+    lexicalOnlyCount,
+    unexplainedNullCount,
+    invalidRecordCount,
+    duplicateIdCount,
+    issues,
+    snapshotConsistent,
+    fallbackEmbeddingsAvailable: methods.listAllEmbeddings,
+    publishSafe,
+    reason
+  };
+}
+
+// src/knotes-export/reader.ts
+var KNOTES_MOBILE_SCHEMA = "knotes-mobile/1";
+var KNOTES_PINNED_MODEL_REPO = "tooape/granite-embedding-97m-multilingual-r2-GBQ4-ONNX";
+var KNOTES_PINNED_MODEL_REVISION = "54db88c5667bd79b4aea24ea6027a7ef45a7bbb5";
+var KNOTES_PINNED_MODEL_FILE = "onnx/model_q4.onnx";
+var KNOTES_VECTOR_DIM = 384;
+var KNOTES_VECTOR_LAYOUT = "i8-row-major+f64le-scale";
+var ALLOWED_PACKAGE_FILES = /* @__PURE__ */ new Set([
+  "wiki.json.gz",
+  "docs.json.gz",
+  "chunks.json.gz",
+  "vectors.i8",
+  "scales.f64le",
+  "terms.json.gz",
+  "links.json.gz"
+]);
+var RELEASE_ID_RE = /^[A-Za-z0-9_-]+$/;
+var SHA256_RE = /^[0-9a-f]{64}$/;
+var ALL_ZERO_SHA256 = "0".repeat(64);
+var FORBIDDEN_DOC_FIELDS = /* @__PURE__ */ new Set(["body", "content", "fulltext", "rawtext", "markdown"]);
+var FORBIDDEN_CHUNK_FIELDS = /* @__PURE__ */ new Set(["body", "content", "fulltext", "rawtext", "markdown", "text", "title"]);
+var DEFAULT_MAX_COMPRESSED_BYTES = 64 * 1024 * 1024;
+var DEFAULT_MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024;
+function isSafeRelativePackagePath(path) {
+  return isSafeVaultRelativePath(path) && !isObsidianConfigPath(path) && !path.split("/").some((p) => p.startsWith(".")) && (path.split("/")[0]?.toLowerCase() ?? "") !== "9_system";
+}
+function parseJsonBytes(bytes, label) {
+  try {
+    return JSON.parse(strFromU8(bytes));
+  } catch (err2) {
+    throw new Error(
+      `INVALID_JSON:${label}:${err2 instanceof Error ? err2.message : String(err2)}`
+    );
+  }
+}
+function gunzipJsonChecked(bytes, label, maxUncompressed) {
+  const chunks = [];
+  let total = 0;
+  const gunzip = new Gunzip((chunk) => {
+    total += chunk.byteLength;
+    if (total > maxUncompressed) {
+      throw new Error(`UNCOMPRESSED_SIZE_LIMIT_EXCEEDED:${label}`);
+    }
+    chunks.push(chunk);
+  });
+  gunzip.push(bytes, true);
+  const inflated = new Uint8Array(total);
+  let offset = 0;
+  for (const ch of chunks) {
+    inflated.set(ch, offset);
+    offset += ch.byteLength;
+  }
+  return parseJsonBytes(inflated, label);
+}
+function verifyDigest(bytes, expected, label) {
+  if (typeof expected !== "string" || !SHA256_RE.test(expected)) {
+    throw new Error(`INVALID_SHA256_FORMAT:${label}`);
+  }
+  if (expected === ALL_ZERO_SHA256) {
+    throw new Error(`REJECTED_MOCK_ZERO_SHA256:${label}`);
+  }
+  const actual = sha256BytesHex(bytes);
+  if (actual !== expected) {
+    throw new Error(`SHA256_MISMATCH:${label}`);
+  }
+}
+function verifyAndReadKnotesPackage(currentJsonBytes, manifestBytes, fileMap, options = {}) {
+  const maxCompressed = options.maxCompressedBytes ?? DEFAULT_MAX_COMPRESSED_BYTES;
+  const maxUncompressed = options.maxUncompressedBytes ?? DEFAULT_MAX_UNCOMPRESSED_BYTES;
+  const excludePrefixes = (options.excludePrefixes ?? ["private/", ".obsidian/", "9_system/"]).map(
+    (p) => p.toLowerCase()
+  );
+  const pointer = parseJsonBytes(currentJsonBytes, "current.json");
+  if (!pointer || pointer.schema !== KNOTES_MOBILE_SCHEMA) {
+    throw new Error("INVALID_POINTER_SCHEMA");
+  }
+  if (typeof pointer.releaseId !== "string" || !RELEASE_ID_RE.test(pointer.releaseId)) {
+    throw new Error("INVALID_RELEASE_ID");
+  }
+  const expectedManifestPath = `releases/${pointer.releaseId}/manifest.json`;
+  if (pointer.manifestPath !== expectedManifestPath) {
+    throw new Error("MANIFEST_PATH_MISMATCH");
+  }
+  if (pointer.previousReleaseId !== null && (typeof pointer.previousReleaseId !== "string" || !RELEASE_ID_RE.test(pointer.previousReleaseId))) {
+    throw new Error("INVALID_PREVIOUS_RELEASE_ID");
+  }
+  verifyDigest(manifestBytes, pointer.manifestSha256, "manifest.json");
+  const manifest = parseJsonBytes(manifestBytes, "manifest.json");
+  if (!manifest || manifest.schema !== KNOTES_MOBILE_SCHEMA) {
+    throw new Error("INVALID_MANIFEST_SCHEMA");
+  }
+  if (manifest.releaseId !== pointer.releaseId) {
+    throw new Error("MANIFEST_RELEASE_ID_MISMATCH");
+  }
+  if (manifest.model?.repo !== KNOTES_PINNED_MODEL_REPO || manifest.model?.revision !== KNOTES_PINNED_MODEL_REVISION || manifest.model?.file !== KNOTES_PINNED_MODEL_FILE || manifest.model?.dim !== KNOTES_VECTOR_DIM || manifest.model?.pooling !== "cls" || manifest.model?.normalize !== true || manifest.vectorLayout !== KNOTES_VECTOR_LAYOUT) {
+    throw new Error("UNSUPPORTED_MODEL_OR_LAYOUT");
+  }
+  const seenNames = /* @__PURE__ */ new Set();
+  const fileEntries = /* @__PURE__ */ new Map();
+  for (const entry of manifest.files || []) {
+    if (!entry || typeof entry.name !== "string" || !ALLOWED_PACKAGE_FILES.has(entry.name)) {
+      throw new Error(`UNKNOWN_PACKAGE_FILE:${String(entry?.name)}`);
+    }
+    if (seenNames.has(entry.name)) {
+      throw new Error(`DUPLICATE_PACKAGE_FILE:${entry.name}`);
+    }
+    seenNames.add(entry.name);
+    if (!Number.isInteger(entry.bytes) || entry.bytes < 0 || entry.bytes > maxCompressed) {
+      throw new Error(`INVALID_FILE_BYTES:${entry.name}`);
+    }
+    const raw = fileMap[entry.name];
+    if (!(raw instanceof Uint8Array)) {
+      throw new Error(`MISSING_PACKAGE_FILE:${entry.name}`);
+    }
+    if (raw.byteLength !== entry.bytes) {
+      throw new Error(`FILE_SIZE_MISMATCH:${entry.name}`);
+    }
+    verifyDigest(raw, entry.sha256, entry.name);
+    fileEntries.set(entry.name, entry);
+  }
+  for (const required of ALLOWED_PACKAGE_FILES) {
+    if (!fileEntries.has(required)) {
+      throw new Error(`MISSING_REQUIRED_MANIFEST_ENTRY:${required}`);
+    }
+  }
+  for (const extraName of Object.keys(fileMap)) {
+    if (!ALLOWED_PACKAGE_FILES.has(extraName)) {
+      throw new Error(`UNEXPECTED_EXTRA_FILE:${extraName}`);
+    }
+  }
+  const wiki = gunzipJsonChecked(
+    fileMap["wiki.json.gz"],
+    "wiki.json.gz",
+    maxUncompressed
+  );
+  const docs = gunzipJsonChecked(
+    fileMap["docs.json.gz"],
+    "docs.json.gz",
+    maxUncompressed
+  );
+  const chunks = gunzipJsonChecked(
+    fileMap["chunks.json.gz"],
+    "chunks.json.gz",
+    maxUncompressed
+  );
+  const terms = gunzipJsonChecked(
+    fileMap["terms.json.gz"],
+    "terms.json.gz",
+    maxUncompressed
+  );
+  const links = gunzipJsonChecked(
+    fileMap["links.json.gz"],
+    "links.json.gz",
+    maxUncompressed
+  );
+  if (!Array.isArray(wiki) || !Array.isArray(docs) || !Array.isArray(chunks) || !Array.isArray(links)) {
+    throw new Error("INVALID_ARRAY_PAYLOAD");
+  }
+  const vecBytes = fileMap["vectors.i8"];
+  const scaleBytes = fileMap["scales.f64le"];
+  const vecCount = manifest.counts.vectors;
+  if (vecBytes.byteLength !== KNOTES_VECTOR_DIM * vecCount) {
+    throw new Error("VECTOR_BYTE_LENGTH_MISMATCH");
+  }
+  if (scaleBytes.byteLength !== 8 * vecCount) {
+    throw new Error("SCALE_BYTE_LENGTH_MISMATCH");
+  }
+  const vectors = new Int8Array(
+    vecBytes.buffer.slice(vecBytes.byteOffset, vecBytes.byteOffset + vecBytes.byteLength)
+  );
+  const scales = new Float64Array(vecCount);
+  const scaleView = new DataView(
+    scaleBytes.buffer,
+    scaleBytes.byteOffset,
+    scaleBytes.byteLength
+  );
+  for (let i = 0; i < vecCount; i++) {
+    const val = scaleView.getFloat64(i * 8, true);
+    if (!Number.isFinite(val) || val <= 0) {
+      throw new Error(`INVALID_SCALE_AT_ROW:${i}`);
+    }
+    scales[i] = val;
+  }
+  const docIds = /* @__PURE__ */ new Set();
+  for (const doc of docs) {
+    if (!doc || typeof doc.docId !== "string" || !doc.docId) {
+      throw new Error("INVALID_DOC_ID");
+    }
+    if (docIds.has(doc.docId)) throw new Error(`DUPLICATE_DOC_ID:${doc.docId}`);
+    if (!isSafeRelativePackagePath(doc.path)) {
+      throw new Error(`UNSAFE_DOC_PATH:${doc.path}`);
+    }
+    const lower = doc.path.toLowerCase();
+    if (excludePrefixes.some((p) => lower.startsWith(p))) {
+      throw new Error(`EXCLUDED_DOC_PATH_LEAK:${doc.path}`);
+    }
+    for (const key of Object.keys(doc)) {
+      if (FORBIDDEN_DOC_FIELDS.has(key.toLowerCase())) {
+        throw new Error(`FORBIDDEN_FULLTEXT_FIELD:${key}`);
+      }
+    }
+    docIds.add(doc.docId);
+  }
+  for (const w of wiki) {
+    if (!docIds.has(w.docId)) {
+      throw new Error(`DANGLING_WIKI_DOC_REF:${w.wikiId}`);
+    }
+    for (const srcPath of w.sourcePaths || []) {
+      if (!isSafeRelativePackagePath(srcPath)) {
+        throw new Error(`UNSAFE_WIKI_SOURCE_PATH:${srcPath}`);
+      }
+      const lowerSrc = srcPath.toLowerCase();
+      if (excludePrefixes.some((p) => lowerSrc.startsWith(p))) {
+        throw new Error(`EXCLUDED_WIKI_SOURCE_LEAK:${srcPath}`);
+      }
+    }
+  }
+  for (const ch of chunks) {
+    if (!docIds.has(ch.docId)) {
+      throw new Error(`DANGLING_CHUNK_DOC_REF:${ch.chunkId}`);
+    }
+    for (const key of Object.keys(ch)) {
+      if (FORBIDDEN_CHUNK_FIELDS.has(key.toLowerCase())) {
+        throw new Error(`FORBIDDEN_CHUNK_FIELD:${key}`);
+      }
+    }
+    if (ch.vectorRow !== null && (!Number.isInteger(ch.vectorRow) || ch.vectorRow < 0 || ch.vectorRow >= vecCount)) {
+      throw new Error(`INVALID_VECTOR_ROW:${ch.chunkId}`);
+    }
+  }
+  if (terms?.tokenizerVersion !== manifest.tokenizerVersion) {
+    throw new Error("TOKENIZER_VERSION_MISMATCH");
+  }
+  if (wiki.length !== manifest.counts.wiki || docs.length !== manifest.counts.docs || chunks.length !== manifest.counts.chunks) {
+    throw new Error("MANIFEST_COUNT_MISMATCH");
+  }
+  for (const link of links) {
+    if (!docIds.has(link.fromDocId)) {
+      throw new Error(`DANGLING_LINK_FROM:${link.fromDocId}`);
+    }
+    if (link.status === "excluded" && link.targetDocId !== null) {
+      throw new Error("EXCLUDED_LINK_TARGET_LEAK");
+    }
+    if (link.status === "resolved" && link.targetDocId !== null && !docIds.has(link.targetDocId)) {
+      throw new Error(`DANGLING_LINK_TARGET:${link.targetDocId}`);
+    }
+  }
+  return {
+    pointer,
+    manifest,
+    wiki,
+    docs,
+    chunks,
+    vectors,
+    scales,
+    terms,
+    links
+  };
+}
+
+// src/knotes-export/exporter.ts
+var KNOTES_MOBILE_PACKAGE_ROOT = "9_System/knotes-mobile";
+var KNOTES_ALLOWED_WIKI_PREFIXES = [
+  "8_Wiki/issues/apt/",
+  "8_Wiki/entities/",
+  "8_Wiki/decisions/",
+  "8_Wiki/law/",
+  "8_Wiki/facilities/"
+];
+var KNOTES_ALLOWED_SOURCE_PREFIXES = [
+  "1_Journal/daily/",
+  "2_Notes/",
+  "3_External/apt_news/"
+];
+var MAX_EXCERPTS_PER_DOC = 2;
+var MAX_EXCERPT_CHARS = 120;
+var MAX_EXCERPT_RATIO = 0.3;
+var MANAGED_BASENAMES2 = /* @__PURE__ */ new Set(["_index.md", "_log.md", "_schema.md", "status.md"]);
+function normPath(raw) {
+  return raw.replace(/\\/g, "/").trim().replace(/^\/+/, "");
+}
+function isManagedFile(path) {
+  const lower = path.toLowerCase();
+  if (lower.endsWith(".base")) return true;
+  const base = lower.split("/").pop() ?? lower;
+  return MANAGED_BASENAMES2.has(base) || base.startsWith("_");
+}
+function isAlwaysForbidden(path) {
+  const parts = path.split("/");
+  if (parts.some((p) => p.startsWith("."))) return true;
+  const first = parts[0]?.toLowerCase() ?? "";
+  if (first === "9_system" || first === ".obsidian") return true;
+  if (parts.some((p) => /^(?:backup|tmp|temp|cache)$/i.test(p))) return true;
+  return false;
+}
+function classifyExportPath(rawPath, excludeGlobs) {
+  const path = normPath(rawPath);
+  if (!isSafeVaultRelativePath(path) || isObsidianConfigPath(path) || isAlwaysForbidden(path) || isManagedFile(path) || !path.toLowerCase().endsWith(".md")) {
+    return "excluded";
+  }
+  if (!isPathInScope(path, [], excludeGlobs)) return "excluded";
+  if (KNOTES_ALLOWED_WIKI_PREFIXES.some((p) => path.startsWith(p))) return "wiki";
+  if (KNOTES_ALLOWED_SOURCE_PREFIXES.some((p) => path.startsWith(p))) return "source";
+  return "excluded";
+}
+function parseFrontmatter(content) {
+  const normalized = content.replace(/\r\n/g, "\n");
+  const match = /^---\n([\s\S]*?)\n---\n?/.exec(normalized);
+  if (!match) return { fm: {}, body: normalized.trim() };
+  const fm = {};
+  const lines = match[1].split("\n");
+  let listKey = null;
+  for (const line of lines) {
+    const item = /^\s+-\s+(.+)$/.exec(line);
+    if (item && listKey) {
+      const current = Array.isArray(fm[listKey]) ? fm[listKey] : [];
+      current.push(item[1].trim().replace(/^['"]|['"]$/g, ""));
+      fm[listKey] = current;
+      continue;
+    }
+    const kv = /^([a-zA-Z0-9_-]+):\s*(.*)$/.exec(line);
+    if (kv) {
+      const key = kv[1];
+      const val = kv[2].trim();
+      if (!val) {
+        listKey = key;
+        fm[key] = [];
+      } else if (val.startsWith("[") && val.endsWith("]")) {
+        listKey = null;
+        const inner = val.slice(1, -1).trim();
+        fm[key] = inner ? inner.split(",").map((part) => part.trim().replace(/^['"]|['"]$/g, "")).filter(Boolean) : [];
+      } else {
+        listKey = null;
+        fm[key] = val.replace(/^['"]|['"]$/g, "");
+      }
+    }
+  }
+  return { fm, body: normalized.slice(match[0].length).trim() };
+}
+function wikiCategoryOf(path) {
+  if (path.startsWith("8_Wiki/issues/apt/")) return "issues";
+  if (path.startsWith("8_Wiki/entities/")) return "entities";
+  if (path.startsWith("8_Wiki/decisions/")) return "decisions";
+  if (path.startsWith("8_Wiki/law/")) return "law";
+  if (path.startsWith("8_Wiki/facilities/")) return "facilities";
+  return "wiki";
+}
+function fileStem2(path) {
+  const base = path.split("/").pop() ?? path;
+  return base.replace(/\.md$/i, "");
+}
+function buildMinimizedExcerpts(body) {
+  const cleaned = body.replace(/^#+\s+.+$/gm, "").replace(/\s+/g, " ").trim();
+  if (!cleaned) return [];
+  const budget = Math.floor(cleaned.length * MAX_EXCERPT_RATIO);
+  if (budget < 12) return [];
+  const firstLen = Math.min(MAX_EXCERPT_CHARS, budget);
+  const first = cleaned.slice(0, firstLen).trim();
+  const out = first ? [first] : [];
+  const remaining = budget - first.length;
+  if (out.length < MAX_EXCERPTS_PER_DOC && remaining >= 20 && cleaned.length > firstLen + 40) {
+    const mid = Math.floor(cleaned.length / 2);
+    const secondLen = Math.min(MAX_EXCERPT_CHARS, remaining);
+    const second = cleaned.slice(mid, mid + secondLen).trim();
+    if (second && second !== first) out.push(second);
+  }
+  return out;
+}
+function addTermPostings(fieldStore, chunkIdx, text) {
+  const { terms, bigrams } = tokenizeMobileQuery(text);
+  const all = [...terms, ...bigrams];
+  const counts = /* @__PURE__ */ new Map();
+  for (const t of all) counts.set(t, (counts.get(t) ?? 0) + 1);
+  fieldStore.lengths[chunkIdx] = all.length;
+  for (const [tok, tf] of counts.entries()) {
+    fieldStore.df[tok] = (fieldStore.df[tok] ?? 0) + 1;
+    (fieldStore.postings[tok] ||= []).push([chunkIdx, tf]);
+  }
+}
+function previewKnotesExport(docs, options = {}) {
+  const excludes = [...options.excludeGlobs ?? [], ...options.mobileExcludeGlobs ?? []];
+  const eligiblePaths = new Set(
+    docs.map((d) => normPath(d.path)).filter((p) => classifyExportPath(p, excludes) !== "excluded")
+  );
+  let wikiDocs = 0;
+  let sourceDocs = 0;
+  let excludedDocs = 0;
+  let vectorChunks = 0;
+  let lexicalOnlyChunks = 0;
+  let missingSourceLinks = 0;
+  let estimatedBytes = 0;
+  const warnings = [];
+  for (const doc of docs) {
+    const p = normPath(doc.path);
+    const kind = classifyExportPath(p, excludes);
+    if (kind === "excluded") {
+      excludedDocs++;
+      continue;
+    }
+    if (kind === "wiki") wikiDocs++;
+    else sourceDocs++;
+    const { fm, body } = parseFrontmatter(doc.content);
+    if (kind === "wiki") {
+      estimatedBytes += Math.ceil(body.length * 0.4);
+      const srcs = Array.isArray(fm.sources) ? fm.sources : [];
+      for (const s of srcs) {
+        const clean = normPath(s.replace(/^\[\[|\]\]$/g, "").split("|")[0]);
+        if (classifyExportPath(clean, excludes) === "excluded") continue;
+        if (!eligiblePaths.has(clean)) missingSourceLinks++;
+      }
+    } else {
+      estimatedBytes += Math.min(240, Math.ceil(body.length * 0.3));
+    }
+    const chunks = doc.chunks?.length ? doc.chunks : [{ heading: fileStem2(p), startLine: 1, endLine: 1 }];
+    for (const c of chunks) {
+      if (c.vector instanceof Int8Array && c.vector.length === KNOTES_VECTOR_DIM && typeof c.scale === "number" && Number.isFinite(c.scale) && c.scale > 0) {
+        vectorChunks++;
+        estimatedBytes += KNOTES_VECTOR_DIM + 8;
+      } else {
+        lexicalOnlyChunks++;
+      }
+    }
+  }
+  const eligibleDocs = wikiDocs + sourceDocs;
+  let blocked = false;
+  if (typeof options.previousDocCount === "number" && options.previousDocCount >= 10 && eligibleDocs < options.previousDocCount * 0.5) {
+    warnings.push("ELIGIBLE_DOC_COUNT_DROPPED_OVER_50_PERCENT");
+    blocked = true;
+  }
+  return {
+    eligibleDocs,
+    wikiDocs,
+    sourceDocs,
+    excludedDocs,
+    lexicalOnlyChunks,
+    vectorChunks,
+    missingSourceLinks,
+    estimatedBytes,
+    warnings,
+    blocked
+  };
+}
+function buildKnotesMobilePackage(inputDocs, options) {
+  const excludes = [...options.excludeGlobs ?? [], ...options.mobileExcludeGlobs ?? []];
+  const preview = previewKnotesExport(inputDocs, options);
+  const wikiRecords = [];
+  const docRecords = [];
+  const chunkRecords = [];
+  const linkRecords = [];
+  const vectorRows = [];
+  const scaleValues = [];
+  const docIdByPath = /* @__PURE__ */ new Map();
+  const eligibleDocs = [];
+  const sorted = [...inputDocs].sort((a, b) => normPath(a.path).localeCompare(normPath(b.path)));
+  for (const doc of sorted) {
+    const p = normPath(doc.path);
+    const kind = classifyExportPath(p, excludes);
+    if (kind === "excluded") continue;
+    const docId = `d-${sha256Hex(p).slice(0, 12)}`;
+    docIdByPath.set(p, docId);
+    eligibleDocs.push({ doc, path: p, kind, docId });
+  }
+  const titleField = { df: {}, postings: {}, lengths: [] };
+  const bodyField = { df: {}, postings: {}, lengths: [] };
+  const pathField = { df: {}, postings: {}, lengths: [] };
+  for (const item of eligibleDocs) {
+    const { fm, body } = parseFrontmatter(item.doc.content);
+    const title = typeof fm.title === "string" && fm.title || typeof fm.name === "string" && fm.name || fileStem2(item.path);
+    const aliases = Array.isArray(fm.aliases) ? fm.aliases : [];
+    const excerpts = item.kind === "wiki" ? [] : buildMinimizedExcerpts(body);
+    docRecords.push({
+      docId: item.docId,
+      path: item.path,
+      title,
+      type: item.kind === "wiki" ? wikiCategoryOf(item.path) : "source",
+      mtime: item.doc.mtime,
+      size: item.doc.size,
+      contentHash: sha256Hex(item.doc.content),
+      excerpts
+    });
+    const rawSources = Array.isArray(fm.sources) ? fm.sources : [];
+    const safeSources = [];
+    if (item.kind === "wiki") {
+      for (const s of rawSources) {
+        const clean = normPath(s.replace(/^\[\[|\]\]$/g, "").split("|")[0]);
+        const targetKind = classifyExportPath(clean, excludes);
+        if (targetKind === "excluded") {
+          linkRecords.push({
+            fromDocId: item.docId,
+            kind: "source",
+            targetDocId: null,
+            anchor: null,
+            status: "excluded"
+          });
+          continue;
+        }
+        const targetId = docIdByPath.get(clean) ?? null;
+        if (targetId) {
+          safeSources.push(clean);
+          linkRecords.push({
+            fromDocId: item.docId,
+            kind: "source",
+            targetDocId: targetId,
+            anchor: null,
+            status: "resolved"
+          });
+        } else {
+          linkRecords.push({
+            fromDocId: item.docId,
+            kind: "source",
+            targetDocId: null,
+            anchor: null,
+            status: "missing"
+          });
+        }
+      }
+      wikiRecords.push({
+        wikiId: `w-${sha256Hex(item.path).slice(0, 12)}`,
+        docId: item.docId,
+        category: wikiCategoryOf(item.path),
+        title,
+        aliases,
+        summary: typeof fm.summary === "string" ? fm.summary : "",
+        status: typeof fm.status === "string" ? fm.status : "\uBBF8\uC0C1",
+        verificationStatus: typeof fm.verification_status === "string" ? fm.verification_status : "unknown",
+        coverageUntil: typeof fm.coverage_until === "string" ? fm.coverage_until : null,
+        lastUpdated: typeof fm.last_updated === "string" ? fm.last_updated : null,
+        body,
+        sourcePaths: safeSources,
+        relatedWikiIds: []
+      });
+    }
+    const inputChunks = item.doc.chunks?.length ? item.doc.chunks : [
+      {
+        chunkId: `${item.docId}:0`,
+        heading: title,
+        startLine: 1,
+        endLine: Math.max(1, item.doc.content.split(/\r?\n/).length),
+        vector: null,
+        scale: null
+      }
+    ];
+    for (let i = 0; i < inputChunks.length; i++) {
+      const c = inputChunks[i];
+      let vectorRow = null;
+      if (c.vector instanceof Int8Array && c.vector.length === KNOTES_VECTOR_DIM && typeof c.scale === "number" && Number.isFinite(c.scale) && c.scale > 0) {
+        vectorRow = vectorRows.length;
+        vectorRows.push(c.vector);
+        scaleValues.push(c.scale);
+      }
+      const chunkIdx = chunkRecords.length;
+      chunkRecords.push({
+        chunkId: c.chunkId || `${item.docId}:${i}`,
+        docId: item.docId,
+        heading: c.heading || title,
+        startLine: Math.max(1, c.startLine),
+        endLine: Math.max(Math.max(1, c.startLine), c.endLine),
+        vectorRow
+      });
+      addTermPostings(titleField, chunkIdx, `${title} ${aliases.join(" ")}`);
+      addTermPostings(pathField, chunkIdx, item.path);
+      addTermPostings(bodyField, chunkIdx, body);
+    }
+  }
+  const avgLen = (arr) => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
+  const terms = {
+    tokenizerVersion: 1,
+    totalChunks: chunkRecords.length,
+    avgFieldLengths: {
+      title: avgLen(titleField.lengths),
+      path: avgLen(pathField.lengths),
+      body: avgLen(bodyField.lengths)
+    },
+    fields: {
+      title: titleField,
+      path: pathField,
+      body: bodyField
+    }
+  };
+  const vecFlat = new Uint8Array(vectorRows.length * KNOTES_VECTOR_DIM);
+  for (let i = 0; i < vectorRows.length; i++) {
+    vecFlat.set(new Uint8Array(vectorRows[i].buffer, vectorRows[i].byteOffset, KNOTES_VECTOR_DIM), i * KNOTES_VECTOR_DIM);
+  }
+  const scaleFlat = new Uint8Array(scaleValues.length * 8);
+  const scaleView = new DataView(scaleFlat.buffer);
+  for (let i = 0; i < scaleValues.length; i++) {
+    scaleView.setFloat64(i * 8, scaleValues[i], true);
+  }
+  const files = {
+    "wiki.json.gz": gzipSync(strToU8(JSON.stringify(wikiRecords))),
+    "docs.json.gz": gzipSync(strToU8(JSON.stringify(docRecords))),
+    "chunks.json.gz": gzipSync(strToU8(JSON.stringify(chunkRecords))),
+    "vectors.i8": vecFlat,
+    "scales.f64le": scaleFlat,
+    "terms.json.gz": gzipSync(strToU8(JSON.stringify(terms))),
+    "links.json.gz": gzipSync(strToU8(JSON.stringify(linkRecords)))
+  };
+  const fileEntries = Object.entries(files).map(([name, bytes]) => ({
+    name,
+    bytes: bytes.byteLength,
+    sha256: sha256BytesHex(bytes)
+  }));
+  const manifest = {
+    schema: KNOTES_MOBILE_SCHEMA,
+    readerMinVersion: "0.1.0",
+    model: {
+      repo: KNOTES_PINNED_MODEL_REPO,
+      revision: KNOTES_PINNED_MODEL_REVISION,
+      file: KNOTES_PINNED_MODEL_FILE,
+      dim: KNOTES_VECTOR_DIM,
+      pooling: "cls",
+      normalize: true
+    },
+    source: {
+      seek: options.seekVersion ?? "1.3.4",
+      chunkerVersion: options.chunkerVersion ?? 12
+    },
+    vectorLayout: KNOTES_VECTOR_LAYOUT,
+    tokenizerVersion: 1,
+    releaseId: options.releaseId,
+    createdAt: options.createdAt ?? (/* @__PURE__ */ new Date()).toISOString(),
+    scopeVersion: 1,
+    counts: {
+      wiki: wikiRecords.length,
+      docs: docRecords.length,
+      chunks: chunkRecords.length,
+      vectors: vectorRows.length
+    },
+    files: fileEntries
+  };
+  const manifestBytes = strToU8(JSON.stringify(manifest, null, 2));
+  const pointer = {
+    schema: KNOTES_MOBILE_SCHEMA,
+    releaseId: options.releaseId,
+    manifestPath: `releases/${options.releaseId}/manifest.json`,
+    manifestSha256: sha256BytesHex(manifestBytes),
+    previousReleaseId: options.previousReleaseId ?? null
+  };
+  const currentJsonBytes = strToU8(JSON.stringify(pointer, null, 2));
+  verifyAndReadKnotesPackage(currentJsonBytes, manifestBytes, files);
+  return {
+    releaseId: options.releaseId,
+    currentJsonBytes,
+    manifestBytes,
+    files,
+    preview
+  };
+}
+async function stageAndCommitRelease(writer, pkg, options = {}) {
+  const releasePrefix = `${KNOTES_MOBILE_PACKAGE_ROOT}/releases/${pkg.releaseId}`;
+  for (const [name, data] of Object.entries(pkg.files)) {
+    await writer.writeFile(`${releasePrefix}/${name}`, data);
+  }
+  await writer.writeFile(`${releasePrefix}/manifest.json`, pkg.manifestBytes);
+  const verifyMap = {};
+  for (const name of Object.keys(pkg.files)) {
+    const readBack = await writer.readFile(`${releasePrefix}/${name}`);
+    if (!readBack) throw new Error(`STAGED_FILE_MISSING:${name}`);
+    verifyMap[name] = readBack;
+  }
+  const readManifest = await writer.readFile(`${releasePrefix}/manifest.json`);
+  if (!readManifest) throw new Error("STAGED_MANIFEST_MISSING");
+  verifyAndReadKnotesPackage(pkg.currentJsonBytes, readManifest, verifyMap);
+  const targetPointer = `${KNOTES_MOBILE_PACKAGE_ROOT}/current.json`;
+  if (typeof writer.rename === "function") {
+    const tmpPointer = `${KNOTES_MOBILE_PACKAGE_ROOT}/current.json.tmp`;
+    await writer.writeFile(tmpPointer, pkg.currentJsonBytes);
+    await writer.rename(tmpPointer, targetPointer);
+  } else {
+    await writer.writeFile(targetPointer, pkg.currentJsonBytes);
+  }
+  if (options.purgePrevious && options.previousReleaseId && writer.deleteDir) {
+    await writer.deleteDir(
+      `${KNOTES_MOBILE_PACKAGE_ROOT}/releases/${options.previousReleaseId}`
+    );
+  }
+}
+
+// src/knotes-export/publisher.ts
+var MIN_BATCH_SIZE = 128;
+var MAX_BATCH_SIZE = 256;
+var DEFAULT_BATCH_SIZE = 192;
+var DEFAULT_KEEP_RELEASES = 2;
+function normRelPath(raw) {
+  return raw.replace(/\\/g, "/").trim().replace(/^\/+/, "");
+}
+function assertAllowedPackagePath(relPath) {
+  const norm = normRelPath(relPath);
+  if (!norm || norm.includes("..")) {
+    throw new Error(`INVALID_PACKAGE_PATH:${relPath}`);
+  }
+  const lower = norm.toLowerCase();
+  if (lower.startsWith("9_system/ai vault search")) {
+    throw new Error(`FORBIDDEN_LEGACY_PATH:${relPath}`);
+  }
+  if (!norm.startsWith(`${KNOTES_MOBILE_PACKAGE_ROOT}/`)) {
+    throw new Error(`OUT_OF_PACKAGE_ROOT:${relPath}`);
+  }
+  return norm;
+}
+function toArrayBuffer(bytes) {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+var VaultPackageWriter = class {
+  constructor(adapter) {
+    this.adapter = adapter;
+  }
+  async ensureParentDirs(relPath) {
+    const parts = relPath.split("/");
+    parts.pop();
+    let current = "";
+    for (const part of parts) {
+      current = current ? `${current}/${part}` : part;
+      if (!await this.adapter.exists(current)) {
+        await this.adapter.mkdir(current);
+      }
+    }
+  }
+  async writeFile(relPath, data) {
+    const safe = assertAllowedPackagePath(relPath);
+    await this.ensureParentDirs(safe);
+    await this.adapter.writeBinary(safe, toArrayBuffer(data));
+  }
+  async readFile(relPath) {
+    const safe = assertAllowedPackagePath(relPath);
+    if (!await this.adapter.exists(safe)) return null;
+    const buf = await this.adapter.readBinary(safe);
+    return new Uint8Array(buf);
+  }
+  async rename(fromRelPath, toRelPath) {
+    const safeFrom = assertAllowedPackagePath(fromRelPath);
+    const safeTo = assertAllowedPackagePath(toRelPath);
+    if (typeof this.adapter.rename === "function") {
+      await this.adapter.rename(safeFrom, safeTo);
+      return;
+    }
+    const bytes = await this.readFile(safeFrom);
+    if (!bytes) throw new Error(`RENAME_SOURCE_MISSING:${safeFrom}`);
+    await this.writeFile(safeTo, bytes);
+    if (typeof this.adapter.remove === "function") {
+      await this.adapter.remove(safeFrom).catch(() => void 0);
+    }
+  }
+  async deleteDir(relPath) {
+    const safe = assertAllowedPackagePath(relPath);
+    const releasesPrefix = `${KNOTES_MOBILE_PACKAGE_ROOT}/releases/`;
+    if (!safe.startsWith(releasesPrefix) || safe.length <= releasesPrefix.length) {
+      throw new Error(`REFUSED_DELETE_OUTSIDE_RELEASES:${safe}`);
+    }
+    if (!await this.adapter.exists(safe)) return;
+    if (typeof this.adapter.rmdir === "function") {
+      await this.adapter.rmdir(safe, true);
+      return;
+    }
+    if (typeof this.adapter.list === "function" && typeof this.adapter.remove === "function") {
+      const listing = await this.adapter.list(safe);
+      for (const file of listing.files || []) {
+        await this.adapter.remove(file);
+      }
+      for (const folder of listing.folders || []) {
+        await this.deleteDir(folder);
+      }
+    }
+  }
+  async listReleases() {
+    const dir = `${KNOTES_MOBILE_PACKAGE_ROOT}/releases`;
+    if (!await this.adapter.exists(dir) || typeof this.adapter.list !== "function") {
+      return [];
+    }
+    const listing = await this.adapter.list(dir);
+    return (listing.folders || []).map((f) => normRelPath(f).split("/").pop() || "").filter(Boolean).sort();
+  }
+};
+function getSeekPluginHandle(app) {
+  const manager = app.plugins;
+  if (!manager) return null;
+  if (manager.enabledPlugins instanceof Set && !manager.enabledPlugins.has("seek")) {
+    return null;
+  }
+  const plugin = typeof manager.getPlugin === "function" ? manager.getPlugin("seek") : manager.plugins?.["seek"];
+  return plugin && typeof plugin === "object" ? plugin : null;
+}
+function clampBatchSize(raw) {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return DEFAULT_BATCH_SIZE;
+  return Math.max(MIN_BATCH_SIZE, Math.min(MAX_BATCH_SIZE, Math.round(raw)));
+}
+function toTierMap(value) {
+  if (!value) return /* @__PURE__ */ new Map();
+  if (value instanceof Map) return value;
+  return new Map(Object.entries(value));
+}
+function isValidVectorPair(q, s) {
+  return q instanceof Int8Array && q.length === KNOTES_VECTOR_DIM && typeof s === "number" && Number.isFinite(s) && s > 0;
+}
+async function extractSeekChunksInBatches(app, options = {}) {
+  const batchSize = clampBatchSize(options.batchSize);
+  const report = await diagnoseSeekStore(app, {
+    includeGlobs: options.includeGlobs,
+    excludeGlobs: options.excludeGlobs,
+    seekHandle: options.seekHandle,
+    existingMarkdownPaths: options.existingMarkdownPaths
+  });
+  if (!report.available || !report.publishSafe) {
+    if (options.allowLexicalFallback) {
+      return {
+        mode: "lexical-only",
+        chunksByPath: /* @__PURE__ */ new Map(),
+        report,
+        reason: report.reason
+      };
+    }
+    return {
+      mode: "blocked",
+      chunksByPath: /* @__PURE__ */ new Map(),
+      report,
+      reason: report.reason || "SEEK_DIAGNOSTIC_FAILED"
+    };
+  }
+  const handle = options.seekHandle !== void 0 ? options.seekHandle : getSeekPluginHandle(app);
+  const store = handle?.store;
+  if (!handle || !store?.listAllMeta || !store.listFileRecords || !store.getTiersByIds) {
+    return options.allowLexicalFallback ? { mode: "lexical-only", chunksByPath: /* @__PURE__ */ new Map(), report, reason: "SEEK_PLUGIN_UNAVAILABLE" } : { mode: "blocked", chunksByPath: /* @__PURE__ */ new Map(), report, reason: "SEEK_PLUGIN_UNAVAILABLE" };
+  }
+  const existingMd = options.existingMarkdownPaths ? new Set([...options.existingMarkdownPaths].map(normRelPath)) : new Set((app.vault?.getMarkdownFiles?.() ?? []).map((f) => normRelPath(f.path)));
+  const statsBefore = typeof handle.getIndexStats === "function" ? await handle.getIndexStats().catch(() => null) : null;
+  const metaBefore = store.getMeta ? await Promise.resolve(store.getMeta()).catch(() => null) : null;
+  const filesBefore = await Promise.resolve(store.listFileRecords()).catch(() => []) || [];
+  const filePathsBefore = filesBefore.map((r) => normRelPath(String(r?.note_path ?? r?.path ?? ""))).filter(Boolean);
+  const snapBefore = captureSeekSnapshot(
+    statsBefore && typeof statsBefore === "object" ? statsBefore : null,
+    metaBefore && typeof metaBefore === "object" ? metaBefore : null,
+    filePathsBefore
+  );
+  const allMeta = await Promise.resolve(store.listAllMeta()) || [];
+  const excludes = options.excludeGlobs ?? [];
+  const seenIds = /* @__PURE__ */ new Set();
+  const eligible = [];
+  for (const row of allMeta) {
+    const id = typeof row?.chunk_id === "string" ? row.chunk_id.trim() : "";
+    const notePath = typeof row?.note_path === "string" ? normRelPath(row.note_path) : "";
+    if (!id || !notePath || seenIds.has(id)) continue;
+    seenIds.add(id);
+    if (!existingMd.has(notePath)) continue;
+    if (classifyExportPath(notePath, excludes) === "excluded") continue;
+    eligible.push({ id, notePath, meta: row });
+  }
+  const chunksByPath = /* @__PURE__ */ new Map();
+  const missingVectorIds = [];
+  for (let i = 0; i < eligible.length; i += batchSize) {
+    const batch = eligible.slice(i, i + batchSize);
+    const batchIds = batch.map((item) => item.id);
+    const tierMap = toTierMap(await store.getTiersByIds(batchIds));
+    for (const item of batch) {
+      const tier = tierMap.get(item.id);
+      const headingRaw = item.meta.heading ?? item.meta.heading_path;
+      const heading = Array.isArray(headingRaw) ? String(headingRaw[0] ?? "") : typeof headingRaw === "string" ? headingRaw : item.notePath.split("/").pop()?.replace(/\.md$/i, "") ?? "";
+      const startLine = Math.max(1, Math.floor(Number(item.meta.start_line ?? 1) || 1));
+      const endLine = Math.max(startLine, Math.floor(Number(item.meta.end_line ?? startLine) || startLine));
+      const isLexicalOnly = item.meta.lexicalOnly === true || tier?.lexicalOnly === true;
+      let vector = null;
+      let scale = null;
+      if (!isLexicalOnly && tier && isValidVectorPair(tier.q?.q, tier.q?.s)) {
+        vector = tier.q.q;
+        scale = tier.q.s;
+      }
+      const chunkEntry = {
+        chunkId: item.id,
+        heading,
+        startLine,
+        endLine,
+        vector,
+        scale
+      };
+      if (!isLexicalOnly && vector === null) {
+        missingVectorIds.push({ item, target: chunkEntry });
+      }
+      const arr = chunksByPath.get(item.notePath) ?? [];
+      arr.push(chunkEntry);
+      chunksByPath.set(item.notePath, arr);
+    }
+  }
+  if (missingVectorIds.length > 0 && typeof store.listAllEmbeddings === "function") {
+    const fallbackRows = await store.listAllEmbeddings().catch(() => []) || [];
+    const fallbackMap = /* @__PURE__ */ new Map();
+    for (const row of fallbackRows) {
+      const key = String(row?.chunk_id ?? row?.id ?? "").trim();
+      if (key && row?.q) fallbackMap.set(key, row.q);
+    }
+    for (const entry of missingVectorIds) {
+      const fb = fallbackMap.get(entry.item.id);
+      if (fb && isValidVectorPair(fb.q, fb.s)) {
+        entry.target.vector = fb.q;
+        entry.target.scale = fb.s;
+      }
+    }
+  }
+  const statsAfter = typeof handle.getIndexStats === "function" ? await handle.getIndexStats().catch(() => null) : null;
+  const metaAfter = store.getMeta ? await Promise.resolve(store.getMeta()).catch(() => null) : null;
+  const filesAfter = await Promise.resolve(store.listFileRecords()).catch(() => []) || [];
+  const filePathsAfter = filesAfter.map((r) => normRelPath(String(r?.note_path ?? r?.path ?? ""))).filter(Boolean);
+  const snapAfter = captureSeekSnapshot(
+    statsAfter && typeof statsAfter === "object" ? statsAfter : null,
+    metaAfter && typeof metaAfter === "object" ? metaAfter : null,
+    filePathsAfter
+  );
+  if (!isSeekSnapshotConsistent(snapBefore, snapAfter)) {
+    return {
+      mode: "blocked",
+      chunksByPath: /* @__PURE__ */ new Map(),
+      report: { ...report, snapshotConsistent: false, publishSafe: false, reason: "INDEX_CHANGED_DURING_EXPORT" },
+      reason: "INDEX_CHANGED_DURING_EXPORT"
+    };
+  }
+  return {
+    mode: "seek-vectors",
+    chunksByPath,
+    report,
+    reason: null
+  };
+}
+function makeReleaseId(now = /* @__PURE__ */ new Date()) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}-${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
+}
+function decodeUtf8Bytes(bytes) {
+  return new TextDecoder().decode(bytes);
+}
+async function publishVaultToKnotesMobile(app, options = {}) {
+  const writer = options.writer ?? new VaultPackageWriter(app.vault.adapter);
+  const effectiveExcludes = [
+    ...getEffectiveExcludeGlobs(app, options.excludeGlobs ?? []),
+    ...options.mobileExcludeGlobs ?? []
+  ];
+  let previousReleaseId = null;
+  let previousDocCount;
+  try {
+    const prevPtrBytes = await writer.readFile(`${KNOTES_MOBILE_PACKAGE_ROOT}/current.json`);
+    if (prevPtrBytes) {
+      const ptr = JSON.parse(decodeUtf8Bytes(prevPtrBytes));
+      if (typeof ptr.releaseId === "string" && /^[A-Za-z0-9_-]+$/.test(ptr.releaseId) && ptr.manifestPath === `releases/${ptr.releaseId}/manifest.json`) {
+        previousReleaseId = ptr.releaseId;
+        const prevManifestBytes = await writer.readFile(
+          `${KNOTES_MOBILE_PACKAGE_ROOT}/${ptr.manifestPath}`
+        );
+        if (prevManifestBytes) {
+          const prevManifest = JSON.parse(decodeUtf8Bytes(prevManifestBytes));
+          if (typeof prevManifest.counts?.docs === "number") {
+            previousDocCount = prevManifest.counts.docs;
+          }
+        }
+      }
+    }
+  } catch {
+    previousReleaseId = null;
+    previousDocCount = void 0;
+  }
+  const allMdFiles = app.vault?.getMarkdownFiles?.() ?? [];
+  const eligibleFiles = allMdFiles.filter(
+    (file) => classifyExportPath(file.path, effectiveExcludes) !== "excluded"
+  );
+  const eligiblePathSet = new Set(eligibleFiles.map((f) => normRelPath(f.path)));
+  const seekResult = await extractSeekChunksInBatches(app, {
+    batchSize: options.batchSize,
+    excludeGlobs: effectiveExcludes,
+    allowLexicalFallback: options.allowLexicalFallback ?? true,
+    seekHandle: options.seekHandle,
+    existingMarkdownPaths: eligiblePathSet
+  });
+  if (seekResult.mode === "blocked") {
+    return {
+      ok: false,
+      releaseId: null,
+      vectorMode: "blocked",
+      preview: null,
+      reason: seekResult.reason ?? "SEEK_EXTRACTION_BLOCKED"
+    };
+  }
+  const inputDocs = [];
+  for (const file of eligibleFiles) {
+    const content = await app.vault.read(file);
+    const norm = normRelPath(file.path);
+    const extracted = seekResult.chunksByPath.get(norm);
+    inputDocs.push({
+      path: norm,
+      content,
+      mtime: file.stat?.mtime ?? 0,
+      size: file.stat?.size ?? content.length,
+      chunks: extracted && extracted.length > 0 ? extracted : void 0
+    });
+  }
+  const preview = previewKnotesExport(inputDocs, {
+    excludeGlobs: effectiveExcludes,
+    previousDocCount
+  });
+  if (preview.blocked && !options.forceDropOverride) {
+    return {
+      ok: false,
+      releaseId: null,
+      vectorMode: seekResult.mode,
+      preview,
+      reason: preview.warnings[0] ?? "EXPORT_BLOCKED_BY_GUARD"
+    };
+  }
+  const releaseId = options.releaseId ?? makeReleaseId();
+  const pkg = buildKnotesMobilePackage(inputDocs, {
+    releaseId,
+    previousReleaseId,
+    seekVersion: seekResult.report.seekVersion ?? "unavailable",
+    excludeGlobs: effectiveExcludes,
+    previousDocCount
+  });
+  await stageAndCommitRelease(writer, pkg, {
+    purgePrevious: false,
+    previousReleaseId
+  });
+  const keepCount = Math.max(2, options.keepReleases ?? DEFAULT_KEEP_RELEASES);
+  if (writer instanceof VaultPackageWriter && writer.deleteDir) {
+    const releases = await writer.listReleases().catch(() => []);
+    const toDelete = releases.filter((id) => id !== releaseId && id !== previousReleaseId).slice(0, Math.max(0, releases.length - keepCount));
+    for (const oldId of toDelete) {
+      await writer.deleteDir(`${KNOTES_MOBILE_PACKAGE_ROOT}/releases/${oldId}`).catch(() => void 0);
+    }
+  }
+  return {
+    ok: true,
+    releaseId,
+    vectorMode: seekResult.mode,
+    preview,
+    reason: null
+  };
+}
+
 // src/main.ts
 var PROVIDER_IDS = Object.keys(LLM_PROVIDER_DEFAULTS);
 function normalizeFavoriteModels(raw, fallbackProvider) {
@@ -12659,12 +18292,12 @@ function normalizeFavoriteModels(raw, fallbackProvider) {
 }
 function isObsidianMobilePlatform() {
   try {
-    return Boolean(import_obsidian19.Platform?.isMobile);
+    return Boolean(import_obsidian22.Platform?.isMobile);
   } catch {
     return false;
   }
 }
-var VaultSearchPlugin = class extends import_obsidian19.Plugin {
+var VaultSearchPlugin = class extends import_obsidian22.Plugin {
   draftSettings;
   backend;
   desktopBackend = null;
@@ -12677,6 +18310,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
   startupConfigSanitized = false;
   searchModal = null;
   aiSearchViews = /* @__PURE__ */ new Set();
+  dashboardViews = /* @__PURE__ */ new Set();
   /** Unified FIFO serialization boundary for debounced settings applies, manual applies, and transactions. */
   settingsQueue = Promise.resolve();
   /** Debounce handle for auto-applying settings-tab edits. */
@@ -12701,13 +18335,14 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
   agentIntegration = null;
   lastMobileExportStatus = null;
   manualMobileExportInFlight = false;
+  knotesMobilePublishInFlight = false;
   _unloaded = false;
   _agentIntegrationTask = null;
   async onload() {
     registerLightningIcon();
     await this.loadSettings();
     const adapter = this.app.vault.adapter;
-    this.isMobileMode = isObsidianMobilePlatform() || !(adapter instanceof import_obsidian19.FileSystemAdapter);
+    this.isMobileMode = isObsidianMobilePlatform() || !(adapter instanceof import_obsidian22.FileSystemAdapter);
     if (this.isMobileMode) {
       this.mobileBackend = new MobileBackendManager(
         this.app,
@@ -12765,7 +18400,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
       console.warn(
         "[vault-search] Failed to write sanitized service-config during startup (SERVICE_CONFIG_WRITE_FAILED)"
       );
-      new import_obsidian19.Notice(
+      new import_obsidian22.Notice(
         "Vault Search \uCD08\uAE30\uD654 \uC2E4\uD328: SERVICE_CONFIG_WRITE_FAILED",
         1e4
       );
@@ -12786,28 +18421,28 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
     );
     this.registerEvent(
       this.app.vault.on("create", (file) => {
-        if (file instanceof import_obsidian19.TFile && !this.isMobileSnapshotPath(file.path)) {
+        if (file instanceof import_obsidian22.TFile && !this.isMobileSnapshotPath(file.path)) {
           this.queue.markChanged(file.path);
         }
       })
     );
     this.registerEvent(
       this.app.vault.on("modify", (file) => {
-        if (file instanceof import_obsidian19.TFile && !this.isMobileSnapshotPath(file.path)) {
+        if (file instanceof import_obsidian22.TFile && !this.isMobileSnapshotPath(file.path)) {
           this.queue.markChanged(file.path);
         }
       })
     );
     this.registerEvent(
       this.app.vault.on("delete", (file) => {
-        if (file instanceof import_obsidian19.TFile && !this.isMobileSnapshotPath(file.path)) {
+        if (file instanceof import_obsidian22.TFile && !this.isMobileSnapshotPath(file.path)) {
           this.queue.markDeleted(file.path);
         }
       })
     );
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => {
-        if (file instanceof import_obsidian19.TFile) {
+        if (file instanceof import_obsidian22.TFile) {
           if (!this.isMobileSnapshotPath(oldPath)) {
             this.queue.markDeleted(oldPath);
           }
@@ -12822,6 +18457,10 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
     this.registerView(
       VIEW_TYPE_VAULT_AI_SEARCH,
       (leaf) => new VaultSearchItemView(leaf, this)
+    );
+    this.registerView(
+      VIEW_TYPE_WIKI_DASHBOARD,
+      (leaf) => new WikiDashboardView(leaf, this)
     );
     const ribbonIcon = this.addRibbonIcon(
       ICON_LIGHTNING,
@@ -12841,14 +18480,14 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
       }
       if (this.settings.loadPolicy === "vault-open") {
         void this.startBackend().catch(
-          (error) => new import_obsidian19.Notice(
+          (error) => new import_obsidian22.Notice(
             `Vault Search \uC2DC\uC791 \uC2E4\uD328: ${this.errorMessage(error)}`,
             1e4
           )
         );
       } else if (this.settings.loadPolicy === "first-search") {
         void this.startLazyBackend().catch(
-          (error) => new import_obsidian19.Notice(
+          (error) => new import_obsidian22.Notice(
             `Vault Search \uB300\uAE30 \uC11C\uBE44\uC2A4 \uC2DC\uC791 \uC2E4\uD328: ${this.errorMessage(error)}`,
             1e4
           )
@@ -12940,13 +18579,13 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
     const mcpMigration = migrateMcpHttpUrls(this.app, this.settings);
     const failedIds = new Set(mcpMigration.failedServers.map((s) => s.id));
     if (mcpMigration.failedServers.length > 0) {
-      new import_obsidian19.Notice(
+      new import_obsidian22.Notice(
         `\uC77C\uBD80 \uC6D0\uACA9 MCP \uC11C\uBC84(${mcpMigration.failedServers.length}\uAC1C)\uC758 URL \uBCF4\uC548 \uC800\uC7A5\uC18C \uC774\uC804\uC5D0 \uC2E4\uD328\uD558\uC5EC \uD574\uB2F9 \uC11C\uBC84\uAC00 \uBE44\uD65C\uC131\uD654\uB418\uC5C8\uC2B5\uB2C8\uB2E4. \uC124\uC815\uC744 \uD655\uC778\uD574 \uC8FC\uC138\uC694.`,
         8e3
       );
     }
     if (mcpMigration.migratedCount > 0) {
-      new import_obsidian19.Notice(
+      new import_obsidian22.Notice(
         "\uC6D0\uACA9 MCP \uC11C\uBC84 URL\uC774 \uBCF4\uC548 \uC800\uC7A5\uC18C\uB85C \uC548\uC804\uD558\uAC8C \uC774\uC804\uB418\uC5C8\uC2B5\uB2C8\uB2E4. \uBCF4\uC548\uC744 \uC704\uD574 \uC6D0\uACA9 \uC11C\uBE44\uC2A4\uC758 \uD1A0\uD070\uC744 \uC7AC\uBC1C\uAE09(\uD68C\uC804)\uD558\uB294 \uAC83\uC744 \uAD8C\uC7A5\uD569\uB2C8\uB2E4.",
         8e3
       );
@@ -13054,12 +18693,12 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
     if (!this.manualMobileExportInFlight && prevState === "exporting") {
       if (status.state === "ready") {
         const sizeText = status.total_bytes && status.total_bytes > 0 ? ` \xB7 ${(status.total_bytes / (1024 * 1024)).toFixed(1)} MB` : "";
-        new import_obsidian19.Notice(
+        new import_obsidian22.Notice(
           `\uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 \uB0B4\uBCF4\uB0B4\uAE30 \uC644\uB8CC: \uD30C\uC77C ${Number(status.file_count ?? 0).toLocaleString()}\uAC1C \xB7 \uCCAD\uD06C ${Number(status.chunk_count ?? 0).toLocaleString()}\uAC1C${sizeText}`,
           8e3
         );
       } else if (status.state === "error" && status.last_error) {
-        new import_obsidian19.Notice(`\uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 \uB0B4\uBCF4\uB0B4\uAE30 \uC2E4\uD328: ${status.last_error}`, 1e4);
+        new import_obsidian22.Notice(`\uBAA8\uBC14\uC77C \uC2A4\uB0C5\uC0F7 \uB0B4\uBCF4\uB0B4\uAE30 \uC2E4\uD328: ${status.last_error}`, 1e4);
       }
     }
   }
@@ -13180,7 +18819,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
     if (provider === "command-code") {
       headers["CommandCode-Session-Id"] = createSessionId();
     }
-    const response = await (0, import_obsidian19.requestUrl)({
+    const response = await (0, import_obsidian22.requestUrl)({
       url: LLM_MODEL_ENDPOINTS[provider],
       method: "GET",
       headers
@@ -13226,6 +18865,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
       throw err2;
     }
     for (const view of this.aiSearchViews) view.refreshModelSelector();
+    this.dashboardViews?.forEach((view) => view.refreshModelSelector());
   }
   /** Models the AI search footer offers: the chosen model (if any) plus
    *  favorites from ALL providers that have an API key configured — models of
@@ -13306,8 +18946,9 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
       await desktop.call("apply_search_config", hotConfig(this.settings), 3e4).catch(() => void 0);
     }
     for (const view of this.aiSearchViews) view.refreshModelSelector();
+    this.dashboardViews?.forEach((view) => view.refreshModelSelector());
     if (options?.notify ?? true) {
-      new import_obsidian19.Notice(
+      new import_obsidian22.Notice(
         provider === previousProvider ? `\uB2F5\uBCC0 \uBAA8\uB378\uC744 ${value}(\uC73C)\uB85C \uBCC0\uACBD\uD588\uC2B5\uB2C8\uB2E4.` : `\uB2F5\uBCC0 provider\uB97C ${provider}\uB85C \uC804\uD658\uD558\uACE0 \uBAA8\uB378\uC744 ${value}(\uC73C)\uB85C \uBCC0\uACBD\uD588\uC2B5\uB2C8\uB2E4.`
       );
     }
@@ -13356,6 +18997,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
       await desktop.call("apply_search_config", hotConfig(this.settings), 3e4).catch(() => void 0);
     }
     for (const view of this.aiSearchViews) view.refreshModelSelector();
+    this.dashboardViews?.forEach((view) => view.refreshModelSelector());
   }
   /** Star/unstar a model from the settings list. Persists immediately (hot)
    *  so favorites survive plugin updates; cross-provider favorites are all
@@ -13414,6 +19056,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
       await desktop.call("apply_search_config", hotConfig(this.settings), 3e4).catch(() => void 0);
     }
     for (const view of this.aiSearchViews) view.refreshModelSelector();
+    this.dashboardViews?.forEach((view) => view.refreshModelSelector());
   }
   /** Create the single stable draft proxy the settings tab edits. Any later
    *  change schedules a debounced auto-apply — the settings tab has no save
@@ -13492,7 +19135,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
     this.draftApplyTimer = window.setTimeout(() => {
       this.draftApplyTimer = null;
       void this.applyDraftSettings().catch((error) => {
-        new import_obsidian19.Notice(`\uC124\uC815 \uC801\uC6A9 \uC2E4\uD328: ${this.errorMessage(error)}`, 8e3);
+        new import_obsidian22.Notice(`\uC124\uC815 \uC801\uC6A9 \uC2E4\uD328: ${this.errorMessage(error)}`, 8e3);
       });
     }, 700);
   }
@@ -13528,6 +19171,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
         await this.mobileBackend?.reloadSnapshot().catch(() => void 0);
       }
       for (const view of this.aiSearchViews) view.refreshModelSelector();
+      this.dashboardViews?.forEach((view) => view.refreshModelSelector());
       return;
     }
     if (previous.device !== next.device || previous.engine !== next.engine || previous.pythonExecutable !== next.pythonExecutable) {
@@ -13560,7 +19204,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
         this.syncDraftTo(this.settings);
       }
       if (impact === "all" || impact === "vectors" || impact === "restart") {
-        new import_obsidian19.Notice(
+        new import_obsidian22.Notice(
           impact === "all" ? "\uC124\uC815\uC744 \uC801\uC6A9\uD558\uACE0 \uC804\uCCB4 \uC778\uB371\uC2A4\uB97C \uC7AC\uAD6C\uCD95\uD588\uC2B5\uB2C8\uB2E4." : impact === "vectors" ? "\uC124\uC815\uC744 \uC801\uC6A9\uD558\uACE0 \uBCA1\uD130 \uC778\uB371\uC2A4\uB97C \uC7AC\uAD6C\uCD95\uD588\uC2B5\uB2C8\uB2E4." : "\uC124\uC815\uC744 \uC801\uC6A9\uD558\uACE0 \uC11C\uBE44\uC2A4\uB97C \uC7AC\uC2DC\uC791\uD588\uC2B5\uB2C8\uB2E4."
         );
       }
@@ -13579,6 +19223,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
       throw error;
     } finally {
       for (const view of this.aiSearchViews) view.refreshModelSelector();
+      this.dashboardViews?.forEach((view) => view.refreshModelSelector());
     }
   }
   async ensureSanitizedConfig() {
@@ -13589,7 +19234,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
         await desktop.persistServiceConfig();
         this.startupConfigSanitized = true;
       } catch {
-        new import_obsidian19.Notice(
+        new import_obsidian22.Notice(
           "Vault Search \uC2DC\uC791 \uC2E4\uD328: SERVICE_CONFIG_WRITE_FAILED",
           1e4
         );
@@ -13608,7 +19253,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
     }
     this.settingTab?.display();
     void desktop.ensureStarted().then(() => this.completeStartup()).catch(
-      (error) => new import_obsidian19.Notice(
+      (error) => new import_obsidian22.Notice(
         `Vault Search \uC2DC\uC791 \uC2E4\uD328: ${this.errorMessage(error)}`,
         1e4
       )
@@ -13630,7 +19275,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
     );
     const cuda = await desktop.managedRuntime("cuda");
     if (current?.cudaAvailable || cuda?.cudaAvailable) {
-      new import_obsidian19.Notice(
+      new import_obsidian22.Notice(
         current?.cudaAvailable ? "\uD604\uC7AC \uB7F0\uD0C0\uC784\uC774 \uC774\uBBF8 CUDA\uB97C \uC0AC\uC6A9 \uC911\uC785\uB2C8\uB2E4." : "\uC124\uCE58\uB41C CUDA \uB7F0\uD0C0\uC784\uC774 \uC774\uBBF8 \uC0AC\uC6A9 \uAC00\uB2A5\uD569\uB2C8\uB2E4.",
         8e3
       );
@@ -13643,7 +19288,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
     if (!await confirmRuntimeInstall(this.app, true)) return;
     const cpu = await desktop.managedRuntime("cpu");
     const basePython = current?.baseExecutable || cpu?.baseExecutable || "python";
-    new import_obsidian19.Notice(
+    new import_obsidian22.Notice(
       "CUDA \uB7F0\uD0C0\uC784\uC744 \uC124\uCE58\uD558\uACE0 \uC788\uC2B5\uB2C8\uB2E4. \uC218 \uBD84 \uC774\uC0C1 \uAC78\uB9B4 \uC218 \uC788\uC2B5\uB2C8\uB2E4.",
       1e4
     );
@@ -13660,7 +19305,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
     if (this.settings.device === "cpu") {
       const active = current || cpu;
       this.runtimeSummary = active ? `\uB7F0\uD0C0\uC784: CPU / PyTorch ${active.torchVersion} (CUDA \uB7F0\uD0C0\uC784 \uC124\uCE58\uB428)` : "\uB7F0\uD0C0\uC784: CPU (CUDA \uB7F0\uD0C0\uC784 \uC124\uCE58\uB428)";
-      new import_obsidian19.Notice(
+      new import_obsidian22.Notice(
         "CUDA \uB7F0\uD0C0\uC784\uC744 \uC124\uCE58\uD588\uC2B5\uB2C8\uB2E4. \uD604\uC7AC CPU \uBA85\uC2DC \uC124\uC815\uC740 \uC720\uC9C0\uB429\uB2C8\uB2E4.",
         1e4
       );
@@ -13690,7 +19335,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
       }
       throw error;
     }
-    new import_obsidian19.Notice("CUDA \uB7F0\uD0C0\uC784 \uC124\uCE58\uC640 \uC801\uC6A9\uC744 \uC644\uB8CC\uD588\uC2B5\uB2C8\uB2E4.", 1e4);
+    new import_obsidian22.Notice("CUDA \uB7F0\uD0C0\uC784 \uC124\uCE58\uC640 \uC801\uC6A9\uC744 \uC644\uB8CC\uD588\uC2B5\uB2C8\uB2E4.", 1e4);
     this.settingTab?.display();
   }
   async startLazyBackend() {
@@ -13726,7 +19371,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
     }
     const result = await desktop.call("provision_onnx", {}, 6e5);
     if (!result.provisioned) throw new Error("ONNX \uD30C\uC0DD \uBAA8\uB378 \uC0DD\uC131 \uC2E4\uD328");
-    new import_obsidian19.Notice("ONNX \uD30C\uC0DD \uBAA8\uB378\uC744 \uC0DD\uC131\uD588\uC2B5\uB2C8\uB2E4. \uC11C\uBE44\uC2A4\uB97C \uC7AC\uC2DC\uC791\uD569\uB2C8\uB2E4.", 8e3);
+    new import_obsidian22.Notice("ONNX \uD30C\uC0DD \uBAA8\uB378\uC744 \uC0DD\uC131\uD588\uC2B5\uB2C8\uB2E4. \uC11C\uBE44\uC2A4\uB97C \uC7AC\uC2DC\uC791\uD569\uB2C8\uB2E4.", 8e3);
     await this.restartBackend();
   }
   async provisionBackend() {
@@ -13735,7 +19380,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
     await desktop.stop();
     await desktop.ensureBackendProvisioned({ force: true });
     await this.refreshBackendInstall();
-    new import_obsidian19.Notice("Python \uBC31\uC5D4\uB4DC\uB97C \uC124\uCE58\uD588\uC2B5\uB2C8\uB2E4. \uC11C\uBE44\uC2A4\uB97C \uC7AC\uC2DC\uC791\uD569\uB2C8\uB2E4.", 8e3);
+    new import_obsidian22.Notice("Python \uBC31\uC5D4\uB4DC\uB97C \uC124\uCE58\uD588\uC2B5\uB2C8\uB2E4. \uC11C\uBE44\uC2A4\uB97C \uC7AC\uC2DC\uC791\uD569\uB2C8\uB2E4.", 8e3);
     await this.restartBackend();
   }
   async stopBackend() {
@@ -13751,7 +19396,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
     await desktop.restart();
     await this.completeStartup();
     this.settingTab?.display();
-    new import_obsidian19.Notice("Vault Search Service\uB97C \uC7AC\uC2DC\uC791\uD588\uC2B5\uB2C8\uB2E4.");
+    new import_obsidian22.Notice("Vault Search Service\uB97C \uC7AC\uC2DC\uC791\uD588\uC2B5\uB2C8\uB2E4.");
   }
   async previewScope() {
     await this.ensureSearchStarted();
@@ -13764,7 +19409,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
       { mode },
       6e5
     );
-    new import_obsidian19.Notice(
+    new import_obsidian22.Notice(
       result.rebuild_required ? `\uC7AC\uAD6C\uCD95 \uD544\uC694: ${result.reason}` : "\uC778\uB371\uC2A4 \uC99D\uBD84 \uB300\uC870\uB97C \uC644\uB8CC\uD588\uC2B5\uB2C8\uB2E4.",
       8e3
     );
@@ -13772,15 +19417,15 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
   }
   async rebuildAll() {
     await this.ensureSearchStarted();
-    new import_obsidian19.Notice("\uC804\uCCB4 \uC778\uB371\uC2A4 \uC7AC\uAD6C\uCD95\uC744 \uC2DC\uC791\uD569\uB2C8\uB2E4. \uBC31\uADF8\uB77C\uC6B4\uB4DC\uC5D0\uC11C \uC9C4\uD589\uB429\uB2C8\uB2E4.");
+    new import_obsidian22.Notice("\uC804\uCCB4 \uC778\uB371\uC2A4 \uC7AC\uAD6C\uCD95\uC744 \uC2DC\uC791\uD569\uB2C8\uB2E4. \uBC31\uADF8\uB77C\uC6B4\uB4DC\uC5D0\uC11C \uC9C4\uD589\uB429\uB2C8\uB2E4.");
     void this.backend.call("rebuild_all", {}, 36e5).then((result) => {
-      new import_obsidian19.Notice(
+      new import_obsidian22.Notice(
         `\uC804\uCCB4 \uC7AC\uAD6C\uCD95 \uC644\uB8CC: \uD30C\uC77C ${result.files}\uAC1C, \uCCAD\uD06C ${result.chunks}\uAC1C`,
         1e4
       );
       this.settingTab?.display();
     }).catch(
-      (error) => new import_obsidian19.Notice(
+      (error) => new import_obsidian22.Notice(
         `Vault Search \uC7AC\uAD6C\uCD95 \uC2E4\uD328: ${this.errorMessage(error)}`,
         1e4
       )
@@ -13788,13 +19433,13 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
   }
   async rebuildVectors() {
     await this.ensureSearchStarted();
-    new import_obsidian19.Notice("\uBCA1\uD130 \uC778\uB371\uC2A4 \uC7AC\uAD6C\uCD95\uC744 \uC2DC\uC791\uD569\uB2C8\uB2E4.");
+    new import_obsidian22.Notice("\uBCA1\uD130 \uC778\uB371\uC2A4 \uC7AC\uAD6C\uCD95\uC744 \uC2DC\uC791\uD569\uB2C8\uB2E4.");
     const result = await this.backend.call(
       "rebuild_vectors",
       {},
       36e5
     );
-    new import_obsidian19.Notice(`\uBCA1\uD130 \uC7AC\uAD6C\uCD95 \uC644\uB8CC: \uCCAD\uD06C ${result.chunks}\uAC1C`, 1e4);
+    new import_obsidian22.Notice(`\uBCA1\uD130 \uC7AC\uAD6C\uCD95 \uC644\uB8CC: \uCCAD\uD06C ${result.chunks}\uAC1C`, 1e4);
     this.settingTab?.display();
   }
   /** Clamp the agent-extension settings to their protocol bounds so a
@@ -13855,7 +19500,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
    *  Deliberately a snapshot: later file edits never auto-apply (plan §7.1). */
   async importAgentsMd() {
     const file = this.app.vault.getAbstractFileByPath("AGENTS.md");
-    if (!(file instanceof import_obsidian19.TFile)) {
+    if (!(file instanceof import_obsidian22.TFile)) {
       throw new Error("\uBCFC\uD2B8 \uB8E8\uD2B8\uC5D0 AGENTS.md \uD30C\uC77C\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
     }
     const content = await this.app.vault.read(file);
@@ -13867,7 +19512,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
     this.draftSettings.answerProjectRulesSource = "agents-md";
     this.draftSettings.answerProjectRulesImportedAt = (/* @__PURE__ */ new Date()).toISOString();
     this.draftSettings.answerProjectRulesHash = hash.slice(0, 12);
-    new import_obsidian19.Notice("AGENTS.md \uB0B4\uC6A9\uC744 \uAC00\uC838\uC654\uC2B5\uB2C8\uB2E4. \uC124\uC815 \uC801\uC6A9 \uD6C4 \uC800\uC7A5\uB429\uB2C8\uB2E4.", 6e3);
+    new import_obsidian22.Notice("AGENTS.md \uB0B4\uC6A9\uC744 \uAC00\uC838\uC654\uC2B5\uB2C8\uB2E4. \uC124\uC815 \uC801\uC6A9 \uD6C4 \uC800\uC7A5\uB429\uB2C8\uB2E4.", 6e3);
   }
   clearProjectRules() {
     this.draftSettings.answerProjectRules = "";
@@ -14009,8 +19654,8 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
       id: "reload-mobile-index",
       name: "Reload mobile search index",
       callback: () => {
-        void this.reloadMobileSnapshot().then(() => new import_obsidian19.Notice("\uBAA8\uBC14\uC77C \uAC80\uC0C9 \uC778\uB371\uC2A4\uB97C \uB2E4\uC2DC \uBD88\uB7EC\uC654\uC2B5\uB2C8\uB2E4.")).catch(
-          (error) => new import_obsidian19.Notice(`\uC778\uB371\uC2A4 \uC0C8\uB85C\uACE0\uCE68 \uC2E4\uD328: ${this.errorMessage(error)}`, 8e3)
+        void this.reloadMobileSnapshot().then(() => new import_obsidian22.Notice("\uBAA8\uBC14\uC77C \uAC80\uC0C9 \uC778\uB371\uC2A4\uB97C \uB2E4\uC2DC \uBD88\uB7EC\uC654\uC2B5\uB2C8\uB2E4.")).catch(
+          (error) => new import_obsidian22.Notice(`\uC778\uB371\uC2A4 \uC0C8\uB85C\uACE0\uCE68 \uC2E4\uD328: ${this.errorMessage(error)}`, 8e3)
         );
       }
     });
@@ -14025,6 +19670,98 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
       id: "open-ai-search",
       name: "Open AI Vault Search",
       callback: () => void this.openAiSearchPanel()
+    });
+    this.addCommand({
+      id: "open-wiki-dashboard",
+      name: "Wiki Dashboard \uC5F4\uAE30",
+      callback: () => void this.openWikiDashboard()
+    });
+    this.addCommand({
+      id: "knotes-diagnose-seek",
+      name: "K_Notes Mobile: Seek \uC778\uB371\uC2A4 \uC9C4\uB2E8 (100\uAC1C \uC0D8\uD50C)",
+      callback: () => {
+        if (this.isMobileMode) {
+          new import_obsidian22.Notice("\uC774 \uBA85\uB839\uC740 PC \uB370\uC2A4\uD06C\uD1B1\uC5D0\uC11C\uB9CC \uC2E4\uD589\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4.");
+          return;
+        }
+        void diagnoseSeekStore(this.app, {
+          includeGlobs: this.settings.includeGlobs,
+          excludeGlobs: getEffectiveExcludeGlobs(
+            this.app,
+            this.settings.excludeGlobs || []
+          )
+        }).then((report) => {
+          console.info("[knotes-seek-diagnostic]", report);
+          const msg = report.available ? `Seek \uC9C4\uB2E8: \uC0D8\uD50C ${report.sampledCount} \xB7 \uC815\uC0C1 \uBCA1\uD130 ${report.validVectorCount} \xB7 \uD0A4\uC6CC\uB4DC\uB9CC ${report.lexicalOnlyCount} \xB7 \uB204\uB77D/null ${report.unexplainedNullCount} \xB7 \uC624\uB958 ${report.invalidRecordCount} \xB7 \uBC1C\uD589 \uAC00\uB2A5: ${report.publishSafe ? "\uC608" : `\uC544\uB2C8\uC624(${report.reason})`}` : "Seek \uD50C\uB7EC\uADF8\uC778\uC744 \uC0AC\uC6A9\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.";
+          new import_obsidian22.Notice(msg, 1e4);
+        });
+      }
+    });
+    this.addCommand({
+      id: "knotes-export-mobile-preview",
+      name: "K_Notes Mobile: \uD328\uD0A4\uC9C0 \uB0B4\uBCF4\uB0B4\uAE30 \uBBF8\uB9AC\uBCF4\uAE30",
+      callback: () => {
+        if (this.isMobileMode) {
+          new import_obsidian22.Notice("\uC774 \uBA85\uB839\uC740 PC \uB370\uC2A4\uD06C\uD1B1\uC5D0\uC11C\uB9CC \uC2E4\uD589\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4.");
+          return;
+        }
+        void (async () => {
+          const files = this.app.vault.getMarkdownFiles();
+          const docs = files.map((f) => ({
+            path: f.path,
+            content: "",
+            mtime: f.stat?.mtime ?? 0,
+            size: f.stat?.size ?? 0
+          }));
+          const preview = previewKnotesExport(docs, {
+            excludeGlobs: getEffectiveExcludeGlobs(
+              this.app,
+              this.settings.excludeGlobs || []
+            )
+          });
+          console.info("[knotes-mobile-export-preview]", preview);
+          new import_obsidian22.Notice(
+            `\uBAA8\uBC14\uC77C \uBC1C\uD589 \uBBF8\uB9AC\uBCF4\uAE30: \uB300\uC0C1 ${preview.eligibleDocs} (\uC704\uD0A4 ${preview.wikiDocs} \xB7 \uC6D0\uBCF8 ${preview.sourceDocs}) \xB7 \uC81C\uC678 ${preview.excludedDocs} \xB7 \uC608\uC0C1 ${Math.ceil(preview.estimatedBytes / 1024)} KiB`,
+            1e4
+          );
+        })();
+      }
+    });
+    this.addCommand({
+      id: "knotes-export-mobile-publish",
+      name: "K_Notes Mobile: \uD328\uD0A4\uC9C0 \uBC1C\uD589 (9_System/knotes-mobile)",
+      callback: () => {
+        if (this.isMobileMode) {
+          new import_obsidian22.Notice("\uC774 \uBA85\uB839\uC740 PC \uB370\uC2A4\uD06C\uD1B1\uC5D0\uC11C\uB9CC \uC2E4\uD589\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4.");
+          return;
+        }
+        if (this.knotesMobilePublishInFlight) {
+          new import_obsidian22.Notice("K_Notes Mobile \uD328\uD0A4\uC9C0 \uBC1C\uD589\uC774 \uC774\uBBF8 \uC9C4\uD589 \uC911\uC785\uB2C8\uB2E4.");
+          return;
+        }
+        this.knotesMobilePublishInFlight = true;
+        new import_obsidian22.Notice("K_Notes Mobile \uD328\uD0A4\uC9C0\uB97C \uBC1C\uD589\uD558\uB294 \uC911\u2026");
+        void publishVaultToKnotesMobile(this.app, {
+          excludeGlobs: this.settings.excludeGlobs,
+          allowLexicalFallback: true
+        }).then((result) => {
+          console.info("[knotes-mobile-publish]", result);
+          if (!result.ok) {
+            new import_obsidian22.Notice(`\uBAA8\uBC14\uC77C \uD328\uD0A4\uC9C0 \uBC1C\uD589 \uC911\uB2E8: ${result.reason ?? "\uC54C \uC218 \uC5C6\uB294 \uC624\uB958"}`, 1e4);
+            return;
+          }
+          const p = result.preview;
+          const modeLabel = result.vectorMode === "seek-vectors" ? "\uD558\uC774\uBE0C\uB9AC\uB4DC \uBCA1\uD130 \uD3EC\uD568" : "\uD0A4\uC6CC\uB4DC \uC804\uC6A9 \uD3F4\uBC31";
+          new import_obsidian22.Notice(
+            `\uBC1C\uD589 \uC644\uB8CC (${result.releaseId}) \xB7 ${modeLabel} \xB7 \uB300\uC0C1 ${p.eligibleDocs} (\uC704\uD0A4 ${p.wikiDocs} \xB7 \uC6D0\uBCF8 ${p.sourceDocs}) \xB7 \uBCA1\uD130 \uCCAD\uD06C ${p.vectorChunks}`,
+            1e4
+          );
+        }).catch((error) => {
+          new import_obsidian22.Notice(`\uBAA8\uBC14\uC77C \uD328\uD0A4\uC9C0 \uBC1C\uD589 \uC2E4\uD328: ${this.errorMessage(error)}`, 1e4);
+        }).finally(() => {
+          this.knotesMobilePublishInFlight = false;
+        });
+      }
     });
     this.addCommand({
       id: "ai-vault-search-sample-render",
@@ -14071,9 +19808,9 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
       name: "Install/update agent search wrapper (search.ps1)",
       callback: () => {
         void this.runSearchWrapperInstall().then((result) => {
-          new import_obsidian19.Notice(wrapperInstallNotice(result), 8e3);
+          new import_obsidian22.Notice(wrapperInstallNotice(result), 8e3);
         }).catch(
-          (error) => new import_obsidian19.Notice(
+          (error) => new import_obsidian22.Notice(
             `Vault Search \uC624\uB958: ${this.errorMessage(error)}`,
             8e3
           )
@@ -14092,9 +19829,9 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
       name: "Install agent integration (AGENTS.md + wrapper + skill)",
       callback: () => {
         void this.runAgentIntegrationInstall().then((result) => {
-          new import_obsidian19.Notice(agentIntegrationNotice(result), 8e3);
+          new import_obsidian22.Notice(agentIntegrationNotice(result), 8e3);
         }).catch(
-          (error) => new import_obsidian19.Notice(
+          (error) => new import_obsidian22.Notice(
             `Vault Search \uC624\uB958: ${this.errorMessage(error)}`,
             8e3
           )
@@ -14119,7 +19856,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
   }
   async copyAgentIntegrationRules() {
     return copyMarkdownToClipboard(buildAgentsRuleMarkdown(), (ok) => {
-      new import_obsidian19.Notice(
+      new import_obsidian22.Notice(
         ok ? "\uC5D0\uC774\uC804\uD2B8 \uADDC\uCE59 \uB0B4\uC6A9\uC744 \uD074\uB9BD\uBCF4\uB4DC\uC5D0 \uBCF5\uC0AC\uD588\uC2B5\uB2C8\uB2E4." : "\uC5D0\uC774\uC804\uD2B8 \uADDC\uCE59 \uBCF5\uC0AC\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4.",
         6e3
       );
@@ -14190,7 +19927,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
     }
     const basePython = current?.baseExecutable || cpu?.baseExecutable || "python";
     try {
-      new import_obsidian19.Notice(
+      new import_obsidian22.Notice(
         "CUDA \uB7F0\uD0C0\uC784\uC744 \uC124\uCE58\uD558\uACE0 \uC788\uC2B5\uB2C8\uB2E4. \uC218 \uBD84 \uC774\uC0C1 \uAC78\uB9B4 \uC218 \uC788\uC2B5\uB2C8\uB2E4.",
         1e4
       );
@@ -14220,6 +19957,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
     this.settingTab?.updateBackendStatus(status);
     this.searchModal?.updateBackendStatus(status);
     for (const view of this.aiSearchViews) view.updateBackendStatus(status);
+    this.dashboardViews?.forEach((view) => view.updateBackendStatus(status));
     if (!this.isMobileMode && (status.state === "ready" || status.state === "ready_no_index")) {
       if (this.startupPrepared) void this.queue?.flush();
       else void this.completeStartup();
@@ -14240,7 +19978,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
         if (result.rebuild_required) {
           const status = this.backend.status;
           const action = status.recommended_action === "rebuild_vectors" ? "\uBCA1\uD130 \uC7AC\uAD6C\uCD95" : "\uC804\uCCB4 \uC7AC\uAD6C\uCD95";
-          new import_obsidian19.Notice(
+          new import_obsidian22.Notice(
             `Vault Search \uC778\uB371\uC2A4\uC5D0 \uD638\uD658\uC131 \uBB38\uC81C\uAC00 \uC788\uC2B5\uB2C8\uB2E4. \uC124\uC815\uC5D0\uC11C ${action}\uC744 \uC2E4\uD589\uD558\uC138\uC694.`,
             8e3
           );
@@ -14266,8 +20004,8 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
   }
   async openSearchResult(location, keepPanel = false) {
     const file = this.app.vault.getAbstractFileByPath(location.path);
-    if (!(file instanceof import_obsidian19.TFile)) {
-      new import_obsidian19.Notice(`\uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${location.path}`);
+    if (!(file instanceof import_obsidian22.TFile)) {
+      new import_obsidian22.Notice(`\uD30C\uC77C\uC744 \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4: ${location.path}`);
       return;
     }
     await this.app.workspace.getLeaf(keepPanel ? "tab" : false).openFile(file, {
@@ -14279,7 +20017,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
   async openAiSearchPanel(initialQuery = "") {
     const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE_VAULT_AI_SEARCH)[0] ?? this.app.workspace.getRightLeaf(false);
     if (!leaf) {
-      new import_obsidian19.Notice("AI Vault Search \uD328\uB110\uC744 \uC5F4 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      new import_obsidian22.Notice("AI Vault Search \uD328\uB110\uC744 \uC5F4 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
       return;
     }
     const currentState = leaf.getViewState();
@@ -14293,8 +20031,33 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
     });
     await this.app.workspace.revealLeaf(leaf);
   }
+  async openWikiDashboard() {
+    const existing = this.app.workspace.getLeavesOfType(
+      VIEW_TYPE_WIKI_DASHBOARD
+    )[0];
+    if (existing) {
+      await this.app.workspace.revealLeaf(existing);
+      return;
+    }
+    const leaf = this.app.workspace.getLeaf("tab");
+    if (!leaf) {
+      new import_obsidian22.Notice("Wiki Dashboard \uD0ED\uC744 \uC5F4 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      return;
+    }
+    await leaf.setViewState({
+      type: VIEW_TYPE_WIKI_DASHBOARD,
+      active: true
+    });
+    await this.app.workspace.revealLeaf(leaf);
+  }
   registerAiView(view) {
     this.aiSearchViews.add(view);
+  }
+  registerDashboardView(view) {
+    this.dashboardViews.add(view);
+  }
+  unregisterDashboardView(view) {
+    this.dashboardViews.delete(view);
   }
   /** Command handler for "목록 렌더링 샘플 미리보기": open the panel and
    *  render the fixed sample so list rendering can be checked without the
@@ -14304,7 +20067,7 @@ var VaultSearchPlugin = class extends import_obsidian19.Plugin {
     await this.openAiSearchPanel();
     const view = [...this.aiSearchViews][0];
     if (!view) {
-      new import_obsidian19.Notice("AI Vault Search \uD328\uB110\uC744 \uBA3C\uC800 \uC5F4\uC5B4 \uC8FC\uC138\uC694.");
+      new import_obsidian22.Notice("AI Vault Search \uD328\uB110\uC744 \uBA3C\uC800 \uC5F4\uC5B4 \uC8FC\uC138\uC694.");
       return;
     }
     view.renderSample();

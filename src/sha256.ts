@@ -29,7 +29,10 @@ function rotr(value: number, bits: number): number {
 }
 
 export function sha256Hex(input: string): string {
-  const bytes = textEncoder.encode(input);
+  return sha256BytesHex(textEncoder.encode(input));
+}
+
+export function sha256BytesHex(bytes: Uint8Array): string {
   const bitLen = bytes.length * 8;
   const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
   const buf = new Uint8Array(paddedLen);

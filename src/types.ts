@@ -213,12 +213,14 @@ export interface BackendStatus {
   index_rebuild_required?: boolean;
   index_problems?: string[];
   recommended_action?: "rebuild_vectors" | "rebuild_all" | null;
+  dashboard_v1?: boolean;
   capabilities?: {
     onnx_available?: boolean;
     cuda_available?: boolean;
     tensorrt_available?: boolean;
     model_available?: boolean;
     derived_model_available?: boolean;
+    dashboard_v1?: boolean;
   };
 }
 
@@ -314,6 +316,9 @@ export interface AnswerResult {
   /** What actually grounded the answer: vault citations, external tools,
    *  both, or neither. `grounded` stays for backward compatibility. */
   groundingKind?: "vault" | "tool" | "mixed" | "none";
+  /** Optional structured Wiki Dashboard payload returned when requested with
+   *  `dashboard_version: 1`. */
+  dashboard?: unknown;
 }
 
 export interface ToolActivityEntry {

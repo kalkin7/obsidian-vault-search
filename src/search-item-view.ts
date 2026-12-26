@@ -10,11 +10,9 @@ import { BackendCallError } from "./backend-interface";
 import { AnswerRenderer, toNoteMarkdown } from "./answer-renderer";
 import {
   AnswerSession,
-  type AnswerConversationMessage,
   type AnswerDecision,
-  type AnswerStatusResponse,
-  type AnswerTransport,
 } from "./answer-session";
+import { buildAnswerTransport } from "./answer-transport";
 import {
   isTurnBudgetCall,
   renderToolApprovalCard,
@@ -34,7 +32,6 @@ import {
 import type {
   AnswerEvidence,
   AnswerResult,
-  AnswerStartResponse,
   AnswerState,
   BackendStatus,
   Citation,
@@ -57,7 +54,6 @@ import {
   type HistorySession,
 } from "./history";
 
-const ANSWER_TRANSPORT_MARGIN_MS = 2_000;
 /** Textarea auto-grow cap; past this the box scrolls instead. */
 const INPUT_MAX_HEIGHT = 200;
 
@@ -244,7 +240,7 @@ export class VaultSearchItemView extends ItemView {
     document.addEventListener("mousedown", this.onDocClick, true);
     this.statusEl = this.contentEl.createDiv({ cls: "vault-ai-search-status" });
     this.answerEl = this.contentEl.createDiv({ cls: "vault-ai-search-answer" });
-    this.session = new AnswerSession(this.buildTransport(), (state) =>
+    this.session = new AnswerSession(buildAnswerTransport(this.owner), (state) =>
       this.renderAnswerState(state),
     );
     const footer = this.contentEl.createDiv({ cls: "vault-ai-search-footer" });
@@ -474,54 +470,6 @@ export class VaultSearchItemView extends ItemView {
     const next = Math.min(el.scrollHeight + 2, INPUT_MAX_HEIGHT);
     el.style.height = `${next}px`;
     el.style.overflowY = el.scrollHeight > INPUT_MAX_HEIGHT ? "auto" : "hidden";
-  }
-
-  /** Stateful answer transport over the loopback protocol. `answer_start`
-   *  may hit MODEL_LOADING on a lazy sidecar — retry once after ensuring the
-   *  model actually started (same behavior as the legacy one-shot path). */
-  private buildTransport(): AnswerTransport {
-    const timeoutMs =
-      this.owner.settings.answerTimeoutSeconds * 1000 * 12 +
-      ANSWER_TRANSPORT_MARGIN_MS;
-    const startOnce = async (
-      params: Record<string, unknown>,
-    ): Promise<AnswerStartResponse> =>
-      this.owner.backend.call<AnswerStartResponse>(
-        "answer_start",
-        params,
-        timeoutMs,
-      );
-    return {
-      start: async (params) => {
-        await this.owner.ensureSearchStarted();
-        try {
-          return await startOnce({ ...params });
-        } catch (error) {
-          if (
-            error instanceof BackendCallError &&
-            error.code === "MODEL_LOADING"
-          ) {
-            await this.owner.ensureSearchStarted();
-            return await startOnce({ ...params });
-          }
-          throw error;
-        }
-      },
-      continue: (runId, decisions) =>
-        this.owner.backend.call<AnswerStartResponse>(
-          "answer_continue",
-          { run_id: runId, decisions },
-          timeoutMs,
-        ),
-      cancel: (runId) =>
-        this.owner.backend.call("answer_cancel", { run_id: runId }, 5_000),
-      status: (runId) =>
-        this.owner.backend.call<AnswerStatusResponse>(
-          "answer_status",
-          { run_id: runId },
-          5_000,
-        ),
-    };
   }
 
   private renderAnswerState(state: AnswerState): void {

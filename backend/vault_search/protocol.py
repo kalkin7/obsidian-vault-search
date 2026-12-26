@@ -73,6 +73,8 @@ def _validate_client_run_id(value: Any) -> str | None:
 
 def validate_answer_start_params(params: dict[str, Any]) -> dict[str, Any]:
     """Stateful ``answer_start`` contract (plan §11.1)."""
+    from vault_search.dashboard import is_valid_iso_date, normalize_selected_paths
+
     query = params.get("query")
     if not isinstance(query, str) or not query.strip() or len(query) > 8000:
         raise ProtocolError(
@@ -88,7 +90,9 @@ def validate_answer_start_params(params: dict[str, Any]) -> dict[str, Any]:
     allowed = [str(name)[:256] for name in allowed_raw if isinstance(name, str)]
     client_id = params.get("client_conversation_id")
     run_id = _validate_client_run_id(params.get("run_id"))
-    return {
+
+    # Optional additive Wiki Dashboard v1 fields (omitted by legacy clients).
+    out: dict[str, Any] = {
         "query": query.strip(),
         "max_context_chars": max_context_chars,
         "conversation": conversation,
@@ -98,6 +102,40 @@ def validate_answer_start_params(params: dict[str, Any]) -> dict[str, Any]:
         ),
         "run_id": run_id,
     }
+    if "dashboard_version" in params and params["dashboard_version"] is not None:
+        dv = params["dashboard_version"]
+        if isinstance(dv, bool) or dv != 1:
+            raise ProtocolError("dashboard_version must be 1 when provided")
+        out["dashboard_version"] = 1
+    if "scope" in params and params["scope"] is not None:
+        scope = params["scope"]
+        if scope not in {"vault", "selected"}:
+            raise ProtocolError("scope must be 'vault' or 'selected'")
+        out["scope"] = scope
+    if "selected_paths" in params and params["selected_paths"] is not None:
+        try:
+            out["selected_paths"] = normalize_selected_paths(params["selected_paths"])
+        except ValueError as exc:
+            raise ProtocolError(str(exc)) from exc
+    if out.get("scope") == "selected" and not out.get("selected_paths"):
+        raise ProtocolError("selected_paths must be non-empty when scope is 'selected'")
+    date_from = params.get("date_from")
+    date_to = params.get("date_to")
+    norm_from: str | None = None
+    norm_to: str | None = None
+    if date_from is not None:
+        if not is_valid_iso_date(date_from):
+            raise ProtocolError("date_from must be a valid YYYY-MM-DD date")
+        norm_from = date_from.strip()
+        out["date_from"] = norm_from
+    if date_to is not None:
+        if not is_valid_iso_date(date_to):
+            raise ProtocolError("date_to must be a valid YYYY-MM-DD date")
+        norm_to = date_to.strip()
+        out["date_to"] = norm_to
+    if norm_from and norm_to and norm_from > norm_to:
+        raise ProtocolError("date_from must not be later than date_to")
+    return out
 
 
 def validate_answer_continue_params(params: dict[str, Any]) -> dict[str, Any]:

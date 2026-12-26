@@ -195,6 +195,7 @@ def grep_vault(
     *,
     include_globs: list[str],
     exclude_globs: list[str],
+    allowed_paths: set[str] | None = None,
     max_files: int = 2000,
     max_matches: int = 100,
     per_file: int = 10,
@@ -266,6 +267,8 @@ def grep_vault(
                 glob_match(rel, g) or glob_match(resolved_rel, g)
                 for g in exclude_globs
             ):
+                continue
+            if allowed_paths is not None and rel not in allowed_paths:
                 continue
             if include_globs and not (
                 any(glob_match(rel, g) for g in include_globs)
