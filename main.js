@@ -14117,6 +14117,46 @@ function readObsidianUserIgnoreFilters(app) {
   }
   return [];
 }
+var LLM_WIKI_CONFIG_PATH = "9_System/scripts/llm-wiki/config.json";
+var llmWikiExcludeCache = /* @__PURE__ */ new WeakMap();
+async function loadLlmWikiExcludePatterns(app, forceRefresh = false) {
+  if (!app || typeof app !== "object") return [];
+  if (!forceRefresh && llmWikiExcludeCache.has(app)) {
+    return llmWikiExcludeCache.get(app) ?? [];
+  }
+  let raw = null;
+  try {
+    const adapter = app.vault?.adapter;
+    if (typeof adapter?.exists === "function" && typeof adapter?.read === "function") {
+      if (await adapter.exists(LLM_WIKI_CONFIG_PATH)) {
+        const text = await adapter.read(LLM_WIKI_CONFIG_PATH);
+        if (typeof text === "string") raw = text;
+      }
+    }
+    if (raw === null) {
+      const file = app.vault?.getAbstractFileByPath?.(LLM_WIKI_CONFIG_PATH);
+      if (file && typeof app.vault?.read === "function") {
+        const text = await app.vault.read(file);
+        if (typeof text === "string") raw = text;
+      }
+    }
+  } catch {
+    raw = null;
+  }
+  let patterns = [];
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed?.exclude_patterns)) {
+        patterns = parsed.exclude_patterns.filter((entry) => typeof entry === "string").map((entry) => entry.trim()).filter(Boolean);
+      }
+    } catch {
+      patterns = [];
+    }
+  }
+  llmWikiExcludeCache.set(app, patterns);
+  return patterns;
+}
 function getEffectiveExcludeGlobs(app, excludeGlobs) {
   const expanded = [];
   for (const pattern of readObsidianUserIgnoreFilters(app)) {
@@ -14134,7 +14174,15 @@ function getEffectiveExcludeGlobs(app, excludeGlobs) {
       expanded.push(norm, `${norm}/**`);
     }
   }
-  return [...excludeGlobs, ...expanded];
+  const llmWikiExcludes = app && typeof app === "object" ? llmWikiExcludeCache.get(app) ?? [] : [];
+  const merged = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const entry of [...excludeGlobs, ...expanded, ...llmWikiExcludes]) {
+    if (!entry || seen.has(entry)) continue;
+    seen.add(entry);
+    merged.push(entry);
+  }
+  return merged;
 }
 var WikiIndex = class {
   constructor(app, getExcludeGlobs) {
@@ -14251,9 +14299,20 @@ var WikiIndex = class {
   subscribe() {
     this.unsubscribe();
     this.refresh();
+    void loadLlmWikiExcludePatterns(this.app, true).then((patterns) => {
+      if (patterns.length > 0) this.refresh();
+    });
     const vault = this.app?.vault;
     const cache = this.app?.metadataCache;
-    const onVaultChange = () => this.refresh();
+    const onVaultChange = (file, oldPath) => {
+      const changedPath = file?.path?.replace(/\\/g, "/");
+      const prevPath = typeof oldPath === "string" ? oldPath.replace(/\\/g, "/") : void 0;
+      if (changedPath === LLM_WIKI_CONFIG_PATH || prevPath === LLM_WIKI_CONFIG_PATH) {
+        void loadLlmWikiExcludePatterns(this.app, true).then(() => this.refresh());
+        return;
+      }
+      this.refresh();
+    };
     for (const evt of ["create", "modify", "delete", "rename"]) {
       const ref = vault?.on?.(evt, onVaultChange);
       if (ref) this.eventRefs.push({ ref, source: "vault" });
@@ -14392,6 +14451,7 @@ function buildContextLines(lines, centerIdx, radius = 2) {
 }
 async function readVerifiedEvidence(app, citation, excludeGlobs, fallbackText) {
   const normPath2 = normalizeVaultPath(citation.path);
+  await loadLlmWikiExcludePatterns(app);
   const effectiveExcludes = getEffectiveExcludeGlobs(app, excludeGlobs);
   if (!isSafeDashboardPath(normPath2, effectiveExcludes)) {
     return {
@@ -16964,6 +17024,30 @@ function toRecordMap(value) {
   if (value instanceof Map) return value;
   return new Map(Object.entries(value));
 }
+function resolveTiersByIdsMap(ids, value) {
+  const out = /* @__PURE__ */ new Map();
+  if (!value) return out;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < ids.length; i++) {
+      out.set(ids[i], value[i] ?? null);
+    }
+    return out;
+  }
+  if (value instanceof Map) {
+    return value;
+  }
+  if (typeof value === "object") {
+    return new Map(Object.entries(value));
+  }
+  return out;
+}
+function extractTierChunkBody(tier) {
+  if (typeof tier?.chunk === "string") return tier.chunk;
+  if (tier?.chunk && typeof tier.chunk === "object" && typeof tier.chunk.content === "string") {
+    return tier.chunk.content;
+  }
+  return null;
+}
 function digestStrings(values) {
   const sorted = [...values].sort();
   let hash = 2166136261;
@@ -17012,6 +17096,7 @@ async function diagnoseSeekStore(app, options = {}) {
   const excludeGlobs = options.excludeGlobs ?? [".obsidian/**", "**/node_modules/**"];
   const handle = options.seekHandle !== void 0 ? options.seekHandle : getSeekHandle(app);
   const emptyMethods = {
+    exportIndexForCompanion: false,
     getMeta: false,
     listFileRecords: false,
     listAllMeta: false,
@@ -17047,6 +17132,7 @@ async function diagnoseSeekStore(app, options = {}) {
   const seekVersion = typeof handle.manifest?.version === "string" ? handle.manifest.version : null;
   const store = handle.store;
   const methods = {
+    exportIndexForCompanion: typeof handle.exportIndexForCompanion === "function",
     getMeta: typeof store?.getMeta === "function",
     listFileRecords: typeof store?.listFileRecords === "function",
     listAllMeta: typeof store?.listAllMeta === "function",
@@ -17054,6 +17140,175 @@ async function diagnoseSeekStore(app, options = {}) {
     getBodiesMap: typeof store?.getBodiesMap === "function",
     listAllEmbeddings: typeof store?.listAllEmbeddings === "function"
   };
+  if (methods.exportIndexForCompanion) {
+    const existingMd2 = getExistingMarkdownSet(app, options.existingMarkdownPaths);
+    let snapshot;
+    try {
+      snapshot = await handle.exportIndexForCompanion({
+        includeBodies: true
+      });
+    } catch {
+      return {
+        available: true,
+        seekVersion,
+        stats: null,
+        storeMeta: null,
+        methods,
+        exportApiUsed: true,
+        schemaValid: false,
+        schemaError: "COMPANION_EXPORT_API_FAILED",
+        totalMeta: 0,
+        excludedOrMissingCount: 0,
+        eligibleCount: 0,
+        sampledCount: 0,
+        validVectorCount: 0,
+        lexicalOnlyCount: 0,
+        unexplainedNullCount: 0,
+        invalidRecordCount: 0,
+        duplicateIdCount: 0,
+        issues: [],
+        snapshotConsistent: false,
+        fallbackEmbeddingsAvailable: methods.listAllEmbeddings,
+        publishSafe: false,
+        reason: "COMPANION_EXPORT_API_FAILED"
+      };
+    }
+    if (!snapshot || snapshot.version !== 1 || !snapshot.meta || !Array.isArray(snapshot.chunks)) {
+      return {
+        available: true,
+        seekVersion,
+        stats: null,
+        storeMeta: null,
+        methods,
+        exportApiUsed: true,
+        schemaValid: false,
+        schemaError: "COMPANION_EXPORT_SCHEMA_MISMATCH",
+        totalMeta: 0,
+        excludedOrMissingCount: 0,
+        eligibleCount: 0,
+        sampledCount: 0,
+        validVectorCount: 0,
+        lexicalOnlyCount: 0,
+        unexplainedNullCount: 0,
+        invalidRecordCount: 0,
+        duplicateIdCount: 0,
+        issues: [],
+        snapshotConsistent: false,
+        fallbackEmbeddingsAvailable: methods.listAllEmbeddings,
+        publishSafe: false,
+        reason: "META_SCHEMA_MISMATCH"
+      };
+    }
+    const stats2 = {
+      files: Number.isFinite(snapshot.meta.files) ? snapshot.meta.files : snapshot.filePaths.length,
+      chunks: Number.isFinite(snapshot.meta.chunks) ? snapshot.meta.chunks : snapshot.chunks.length,
+      lastUpdatedAt: snapshot.meta.lastIndexedAt ?? null
+    };
+    const storeMeta2 = {
+      embeddingDim: snapshot.meta.embeddingDim,
+      modelId: snapshot.meta.modelId,
+      revision: snapshot.meta.revision,
+      chunkerVersion: snapshot.meta.chunkerVersion
+    };
+    const seenIds2 = /* @__PURE__ */ new Set();
+    const eligibleRows = [];
+    let duplicateIdCount2 = 0;
+    let excludedOrMissingCount2 = 0;
+    let validVectorCount2 = 0;
+    let lexicalOnlyCount2 = 0;
+    let unexplainedNullCount2 = 0;
+    let invalidRecordCount2 = 0;
+    const issues2 = [];
+    for (const row of snapshot.chunks) {
+      if (!row || typeof row.chunk_id !== "string" || !row.chunk_id.trim() || typeof row.note_path !== "string" || !row.note_path.trim()) {
+        invalidRecordCount2++;
+        issues2.push({ chunkId: String(row?.chunk_id ?? ""), reason: "META_SCHEMA_MISMATCH" });
+        continue;
+      }
+      const id = row.chunk_id.trim();
+      const notePath = row.note_path.replace(/\\/g, "/").trim();
+      if (seenIds2.has(id)) {
+        duplicateIdCount2++;
+        continue;
+      }
+      seenIds2.add(id);
+      if (!existingMd2.has(notePath) || !isValidPathForDiagnostic(notePath, includeGlobs, excludeGlobs)) {
+        excludedOrMissingCount2++;
+        continue;
+      }
+      eligibleRows.push(row);
+    }
+    const eligibleCount = eligibleRows.length;
+    const sampled = eligibleRows.slice(0, sampleSize);
+    for (const row of sampled) {
+      const id = row.chunk_id.trim();
+      const lineRangeOk = Number.isInteger(row.start_line) && row.start_line >= 1 && Number.isInteger(row.end_line) && row.end_line >= row.start_line;
+      if (!lineRangeOk) {
+        invalidRecordCount2++;
+        issues2.push({ chunkId: id, reason: "INVALID_LINE_RANGE" });
+        continue;
+      }
+      if (row.lexicalOnly) {
+        if (typeof row.content === "string") {
+          lexicalOnlyCount2++;
+        } else {
+          unexplainedNullCount2++;
+          issues2.push({ chunkId: id, reason: "LEXICAL_ONLY_BODY_MISSING" });
+        }
+        continue;
+      }
+      if (row.vector === null || row.vector === void 0) {
+        unexplainedNullCount2++;
+        issues2.push({ chunkId: id, reason: "UNEXPLAINED_NULL_TIER" });
+        continue;
+      }
+      const qOk = row.vector instanceof Int8Array && row.vector.length === expectedDim;
+      const sOk = typeof row.scale === "number" && Number.isFinite(row.scale) && row.scale > 0;
+      if (!qOk) {
+        invalidRecordCount2++;
+        issues2.push({ chunkId: id, reason: "INVALID_VECTOR_DIM_OR_TYPE" });
+        continue;
+      }
+      if (!sOk) {
+        invalidRecordCount2++;
+        issues2.push({ chunkId: id, reason: "INVALID_SCALE_FACTOR" });
+        continue;
+      }
+      validVectorCount2++;
+    }
+    const snapshotConsistent2 = Boolean(snapshot.consistent);
+    const publishSafe2 = snapshotConsistent2 && duplicateIdCount2 === 0 && unexplainedNullCount2 === 0 && invalidRecordCount2 === 0 && eligibleCount > 0;
+    let reason2 = null;
+    if (!snapshotConsistent2) reason2 = "INDEX_CHANGED_DURING_DIAGNOSTIC";
+    else if (eligibleCount === 0) reason2 = "NO_ELIGIBLE_CHUNKS";
+    else if (duplicateIdCount2 > 0) reason2 = "DUPLICATE_CHUNK_IDS";
+    else if (unexplainedNullCount2 > 0) reason2 = "UNEXPLAINED_NULL_TIERS";
+    else if (invalidRecordCount2 > 0) reason2 = "INVALID_VECTOR_OR_LINE_RECORDS";
+    return {
+      available: true,
+      seekVersion: snapshot.meta.pluginVersion || seekVersion,
+      stats: stats2,
+      storeMeta: storeMeta2,
+      methods,
+      exportApiUsed: true,
+      schemaValid: true,
+      schemaError: null,
+      totalMeta: snapshot.meta.chunks,
+      excludedOrMissingCount: excludedOrMissingCount2,
+      eligibleCount,
+      sampledCount: sampled.length,
+      validVectorCount: validVectorCount2,
+      lexicalOnlyCount: lexicalOnlyCount2,
+      unexplainedNullCount: unexplainedNullCount2,
+      invalidRecordCount: invalidRecordCount2,
+      duplicateIdCount: duplicateIdCount2,
+      issues: issues2,
+      snapshotConsistent: snapshotConsistent2,
+      fallbackEmbeddingsAvailable: methods.listAllEmbeddings,
+      publishSafe: publishSafe2,
+      reason: reason2
+    };
+  }
   let stats = null;
   if (typeof handle.getIndexStats === "function") {
     try {
@@ -17155,7 +17410,10 @@ async function diagnoseSeekStore(app, options = {}) {
   }
   const sample = eligible.slice(0, sampleSize);
   const sampleIds = sample.map((item) => item.id);
-  const tiersMap = toRecordMap(await store.getTiersByIds(sampleIds));
+  const tiersMap = resolveTiersByIdsMap(
+    sampleIds,
+    await store.getTiersByIds(sampleIds)
+  );
   const bodiesMap = methods.getBodiesMap ? toRecordMap(await store.getBodiesMap(sampleIds)) : /* @__PURE__ */ new Map();
   let validVectorCount = 0;
   let lexicalOnlyCount = 0;
@@ -17173,8 +17431,8 @@ async function diagnoseSeekStore(app, options = {}) {
       continue;
     }
     if (item.meta.lexicalOnly === true || tier?.lexicalOnly === true) {
-      const hasBody = typeof bodiesMap.get(item.id) === "string";
-      if (hasBody || typeof tier?.chunk === "string") {
+      const hasBody = typeof bodiesMap.get(item.id) === "string" || extractTierChunkBody(tier) !== null;
+      if (hasBody) {
         lexicalOnlyCount++;
       } else {
         unexplainedNullCount++;
@@ -17245,6 +17503,105 @@ async function diagnoseSeekStore(app, options = {}) {
     publishSafe,
     reason
   };
+}
+
+// src/knotes-export/tokenizer.ts
+var KNOTES_TOKENIZER_VERSION = 2;
+var WORD_RE2 = /[0-9a-zA-Z가-힣]+/g;
+var PURE_HANGUL_3_PLUS = /^[가-힣]{3,}$/;
+var HANGUL_RUN_RE2 = /[가-힣]{3,}/g;
+var KOREAN_PARTICLES2 = [
+  // 3-char unambiguous compound particles
+  "\uC5D0\uC11C\uB294",
+  "\uC5D0\uC11C\uB3C4",
+  "\uC5D0\uC11C\uB9CC",
+  "\uC73C\uB85C\uB294",
+  "\uC73C\uB85C\uB3C4",
+  "\uC73C\uB85C\uB9CC",
+  "\uC5D0\uAC8C\uB294",
+  "\uC5D0\uAC8C\uB3C4",
+  "\uC5D0\uAC8C\uC11C",
+  "\uB85C\uBD80\uD130",
+  "\uAE4C\uC9C0\uB294",
+  "\uAE4C\uC9C0\uB3C4",
+  "\uBD80\uD130\uB294",
+  "\uBD80\uD130\uB3C4",
+  "\uC774\uB77C\uB294",
+  "\uC774\uB77C\uACE0",
+  // 2-char unambiguous particles
+  "\uC5D0\uC11C",
+  "\uC73C\uB85C",
+  "\uC5D0\uAC8C",
+  "\uD55C\uD14C",
+  "\uBD80\uD130",
+  "\uAE4C\uC9C0",
+  "\uBCF4\uB2E4",
+  "\uCC98\uB7FC",
+  "\uB9CC\uD07C",
+  "\uB9C8\uC800",
+  "\uC870\uCC28",
+  "\uBC16\uC5D0",
+  "\uB4E4\uC758",
+  "\uB4E4\uC740",
+  "\uB4E4\uC744",
+  "\uB4E4\uC774",
+  "\uB4E4\uB3C4",
+  "\uB4E4\uC5D0",
+  // 1-char unambiguous topic/object particles only
+  "\uC740",
+  "\uB294",
+  "\uC744",
+  "\uB97C"
+];
+function normalizeKnotesKoreanParticle(word) {
+  if (!PURE_HANGUL_3_PLUS.test(word)) return null;
+  for (const suffix of KOREAN_PARTICLES2) {
+    if (word.endsWith(suffix) && word.length - suffix.length >= 2) {
+      return word.slice(0, word.length - suffix.length);
+    }
+  }
+  return null;
+}
+function tokenizeKnotesText(text, options = {}) {
+  const includeBigrams = options.includeBigrams !== false;
+  const lowered = text.toLowerCase();
+  const terms = [];
+  const seenTerms = /* @__PURE__ */ new Set();
+  const addTerm = (token) => {
+    if (token.length >= 2 && !seenTerms.has(token)) {
+      seenTerms.add(token);
+      terms.push(token);
+    }
+  };
+  const bigrams = [];
+  const seenBigrams = /* @__PURE__ */ new Set();
+  const addBigrams = (word) => {
+    if (!includeBigrams) return;
+    const runs = word.match(HANGUL_RUN_RE2);
+    if (!runs) return;
+    for (const run of runs) {
+      for (let i = 0; i < run.length - 1; i++) {
+        const bg = `bg:${run.slice(i, i + 2)}`;
+        if (!seenBigrams.has(bg)) {
+          seenBigrams.add(bg);
+          bigrams.push(bg);
+        }
+      }
+    }
+  };
+  const matches = lowered.match(WORD_RE2) || [];
+  for (const word of matches) {
+    if (word.length < 2) continue;
+    addTerm(word);
+    const stem = normalizeKnotesKoreanParticle(word);
+    if (stem) {
+      addTerm(stem);
+      addBigrams(stem);
+    } else {
+      addBigrams(word);
+    }
+  }
+  return { terms, bigrams };
 }
 
 // src/knotes-export/reader.ts
@@ -17635,7 +17992,7 @@ function buildMinimizedExcerpts(body) {
   return out;
 }
 function addTermPostings(fieldStore, chunkIdx, text) {
-  const { terms, bigrams } = tokenizeMobileQuery(text);
+  const { terms, bigrams } = tokenizeKnotesText(text);
   const all = [...terms, ...bigrams];
   const counts = /* @__PURE__ */ new Map();
   for (const t of all) counts.set(t, (counts.get(t) ?? 0) + 1);
@@ -17808,6 +18165,10 @@ function buildKnotesMobilePackage(inputDocs, options) {
         scale: null
       }
     ];
+    const normalizedDoc = item.doc.content.replace(/\r\n/g, "\n");
+    const rawLines = normalizedDoc.split("\n");
+    const fmBlockMatch = /^---\n[\s\S]*?\n---\n?/.exec(normalizedDoc);
+    const fmLineCount = fmBlockMatch ? fmBlockMatch[0].split("\n").length - (fmBlockMatch[0].endsWith("\n") ? 1 : 0) : 0;
     for (let i = 0; i < inputChunks.length; i++) {
       const c = inputChunks[i];
       let vectorRow = null;
@@ -17817,22 +18178,35 @@ function buildKnotesMobilePackage(inputDocs, options) {
         scaleValues.push(c.scale);
       }
       const chunkIdx = chunkRecords.length;
+      const startLine = Math.max(1, c.startLine);
+      const endLine = Math.max(startLine, c.endLine);
       chunkRecords.push({
         chunkId: c.chunkId || `${item.docId}:${i}`,
         docId: item.docId,
         heading: c.heading || title,
-        startLine: Math.max(1, c.startLine),
-        endLine: Math.max(Math.max(1, c.startLine), c.endLine),
+        startLine,
+        endLine,
         vectorRow
       });
+      let chunkBodyText;
+      if (typeof c.body === "string") {
+        chunkBodyText = c.body;
+      } else if (!item.doc.chunks?.length) {
+        chunkBodyText = body;
+      } else {
+        const sliceStart = Math.max(fmLineCount, startLine - 1);
+        const sliceEnd = Math.min(rawLines.length, endLine);
+        const sliced = sliceEnd > sliceStart ? rawLines.slice(sliceStart, sliceEnd).join("\n").trim() : "";
+        chunkBodyText = sliced || (inputChunks.length === 1 ? body : "");
+      }
       addTermPostings(titleField, chunkIdx, `${title} ${aliases.join(" ")}`);
       addTermPostings(pathField, chunkIdx, item.path);
-      addTermPostings(bodyField, chunkIdx, body);
+      addTermPostings(bodyField, chunkIdx, chunkBodyText);
     }
   }
   const avgLen = (arr) => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
   const terms = {
-    tokenizerVersion: 1,
+    tokenizerVersion: KNOTES_TOKENIZER_VERSION,
     totalChunks: chunkRecords.length,
     avgFieldLengths: {
       title: avgLen(titleField.lengths),
@@ -17884,7 +18258,7 @@ function buildKnotesMobilePackage(inputDocs, options) {
       chunkerVersion: options.chunkerVersion ?? 12
     },
     vectorLayout: KNOTES_VECTOR_LAYOUT,
-    tokenizerVersion: 1,
+    tokenizerVersion: KNOTES_TOKENIZER_VERSION,
     releaseId: options.releaseId,
     createdAt: options.createdAt ?? (/* @__PURE__ */ new Date()).toISOString(),
     scopeVersion: 1,
@@ -18054,11 +18428,6 @@ function clampBatchSize(raw) {
   if (typeof raw !== "number" || !Number.isFinite(raw)) return DEFAULT_BATCH_SIZE;
   return Math.max(MIN_BATCH_SIZE, Math.min(MAX_BATCH_SIZE, Math.round(raw)));
 }
-function toTierMap(value) {
-  if (!value) return /* @__PURE__ */ new Map();
-  if (value instanceof Map) return value;
-  return new Map(Object.entries(value));
-}
 function isValidVectorPair(q, s) {
   return q instanceof Int8Array && q.length === KNOTES_VECTOR_DIM && typeof s === "number" && Number.isFinite(s) && s > 0;
 }
@@ -18087,11 +18456,63 @@ async function extractSeekChunksInBatches(app, options = {}) {
     };
   }
   const handle = options.seekHandle !== void 0 ? options.seekHandle : getSeekPluginHandle(app);
+  const existingMd = options.existingMarkdownPaths ? new Set([...options.existingMarkdownPaths].map(normRelPath)) : new Set((app.vault?.getMarkdownFiles?.() ?? []).map((f) => normRelPath(f.path)));
+  const excludes = options.excludeGlobs ?? [];
+  if (handle && typeof handle.exportIndexForCompanion === "function") {
+    const snapshot = await handle.exportIndexForCompanion({ batchSize, includeBodies: true }).catch(() => null);
+    if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.chunks)) {
+      return options.allowLexicalFallback ? { mode: "lexical-only", chunksByPath: /* @__PURE__ */ new Map(), report, reason: "COMPANION_EXPORT_API_FAILED" } : { mode: "blocked", chunksByPath: /* @__PURE__ */ new Map(), report, reason: "COMPANION_EXPORT_API_FAILED" };
+    }
+    if (!snapshot.consistent) {
+      return {
+        mode: "blocked",
+        chunksByPath: /* @__PURE__ */ new Map(),
+        report: {
+          ...report,
+          snapshotConsistent: false,
+          publishSafe: false,
+          reason: "INDEX_CHANGED_DURING_EXPORT"
+        },
+        reason: "INDEX_CHANGED_DURING_EXPORT"
+      };
+    }
+    const chunksByPath2 = /* @__PURE__ */ new Map();
+    const seenIds2 = /* @__PURE__ */ new Set();
+    for (const row of snapshot.chunks) {
+      const id = typeof row?.chunk_id === "string" ? row.chunk_id.trim() : "";
+      const notePath = typeof row?.note_path === "string" ? normRelPath(row.note_path) : "";
+      if (!id || !notePath || seenIds2.has(id)) continue;
+      seenIds2.add(id);
+      if (!existingMd.has(notePath)) continue;
+      if (classifyExportPath(notePath, excludes) === "excluded") continue;
+      const heading = Array.isArray(row.heading_path) && row.heading_path.length > 0 ? String(row.heading_path[0]) : notePath.split("/").pop()?.replace(/\.md$/i, "") ?? "";
+      const startLine = Math.max(1, Math.floor(Number(row.start_line ?? 1) || 1));
+      const endLine = Math.max(startLine, Math.floor(Number(row.end_line ?? startLine) || startLine));
+      const hasValidVec = !row.lexicalOnly && isValidVectorPair(row.vector, row.scale);
+      const entry = {
+        chunkId: id,
+        heading,
+        startLine,
+        endLine,
+        body: typeof row.content === "string" ? row.content : void 0,
+        vector: hasValidVec ? row.vector : null,
+        scale: hasValidVec ? row.scale : null
+      };
+      const arr = chunksByPath2.get(notePath) ?? [];
+      arr.push(entry);
+      chunksByPath2.set(notePath, arr);
+    }
+    return {
+      mode: "seek-vectors",
+      chunksByPath: chunksByPath2,
+      report,
+      reason: null
+    };
+  }
   const store = handle?.store;
   if (!handle || !store?.listAllMeta || !store.listFileRecords || !store.getTiersByIds) {
     return options.allowLexicalFallback ? { mode: "lexical-only", chunksByPath: /* @__PURE__ */ new Map(), report, reason: "SEEK_PLUGIN_UNAVAILABLE" } : { mode: "blocked", chunksByPath: /* @__PURE__ */ new Map(), report, reason: "SEEK_PLUGIN_UNAVAILABLE" };
   }
-  const existingMd = options.existingMarkdownPaths ? new Set([...options.existingMarkdownPaths].map(normRelPath)) : new Set((app.vault?.getMarkdownFiles?.() ?? []).map((f) => normRelPath(f.path)));
   const statsBefore = typeof handle.getIndexStats === "function" ? await handle.getIndexStats().catch(() => null) : null;
   const metaBefore = store.getMeta ? await Promise.resolve(store.getMeta()).catch(() => null) : null;
   const filesBefore = await Promise.resolve(store.listFileRecords()).catch(() => []) || [];
@@ -18102,7 +18523,6 @@ async function extractSeekChunksInBatches(app, options = {}) {
     filePathsBefore
   );
   const allMeta = await Promise.resolve(store.listAllMeta()) || [];
-  const excludes = options.excludeGlobs ?? [];
   const seenIds = /* @__PURE__ */ new Set();
   const eligible = [];
   for (const row of allMeta) {
@@ -18119,7 +18539,10 @@ async function extractSeekChunksInBatches(app, options = {}) {
   for (let i = 0; i < eligible.length; i += batchSize) {
     const batch = eligible.slice(i, i + batchSize);
     const batchIds = batch.map((item) => item.id);
-    const tierMap = toTierMap(await store.getTiersByIds(batchIds));
+    const tierMap = resolveTiersByIdsMap(
+      batchIds,
+      await store.getTiersByIds(batchIds)
+    );
     for (const item of batch) {
       const tier = tierMap.get(item.id);
       const headingRaw = item.meta.heading ?? item.meta.heading_path;
@@ -18138,6 +18561,7 @@ async function extractSeekChunksInBatches(app, options = {}) {
         heading,
         startLine,
         endLine,
+        body: extractTierChunkBody(tier) ?? void 0,
         vector,
         scale
       };
@@ -18150,11 +18574,22 @@ async function extractSeekChunksInBatches(app, options = {}) {
     }
   }
   if (missingVectorIds.length > 0 && typeof store.listAllEmbeddings === "function") {
-    const fallbackRows = await store.listAllEmbeddings().catch(() => []) || [];
+    const fallbackRaw = await store.listAllEmbeddings().catch(() => null);
     const fallbackMap = /* @__PURE__ */ new Map();
-    for (const row of fallbackRows) {
-      const key = String(row?.chunk_id ?? row?.id ?? "").trim();
-      if (key && row?.q) fallbackMap.set(key, row.q);
+    if (Array.isArray(fallbackRaw)) {
+      for (const row of fallbackRaw) {
+        const key = String(row?.chunk_id ?? row?.id ?? "").trim();
+        if (key && row?.q) fallbackMap.set(key, row.q);
+      }
+    } else if (fallbackRaw && typeof fallbackRaw === "object" && Array.isArray(fallbackRaw.ids) && Array.isArray(fallbackRaw.vecs)) {
+      const count = Math.min(fallbackRaw.ids.length, fallbackRaw.vecs.length);
+      for (let i = 0; i < count; i++) {
+        const key = String(fallbackRaw.ids[i] ?? "").trim();
+        const vec = fallbackRaw.vecs[i];
+        if (key && vec && typeof vec === "object") {
+          fallbackMap.set(key, vec);
+        }
+      }
     }
     for (const entry of missingVectorIds) {
       const fb = fallbackMap.get(entry.item.id);
@@ -18197,6 +18632,7 @@ function decodeUtf8Bytes(bytes) {
 }
 async function publishVaultToKnotesMobile(app, options = {}) {
   const writer = options.writer ?? new VaultPackageWriter(app.vault.adapter);
+  await loadLlmWikiExcludePatterns(app, true);
   const effectiveExcludes = [
     ...getEffectiveExcludeGlobs(app, options.excludeGlobs ?? []),
     ...options.mobileExcludeGlobs ?? []
@@ -18749,9 +19185,12 @@ var VaultSearchPlugin = class extends import_obsidian22.Plugin {
     return status;
   }
   isMobileSnapshotPath(filePath) {
+    const norm = filePath.replace(/\\/g, "/").replace(/^\/+/, "");
+    if (norm === KNOTES_MOBILE_PACKAGE_ROOT || norm.startsWith(`${KNOTES_MOBILE_PACKAGE_ROOT}/`)) {
+      return true;
+    }
     const folder = (this.settings?.mobileSnapshotFolder || "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
     if (!folder) return false;
-    const norm = filePath.replace(/\\/g, "/").replace(/^\/+/, "");
     return norm === folder || norm.startsWith(`${folder}/`);
   }
   async exportMobileSnapshot(forceCompact = false) {
@@ -19721,17 +20160,19 @@ var VaultSearchPlugin = class extends import_obsidian22.Plugin {
           new import_obsidian22.Notice("\uC774 \uBA85\uB839\uC740 PC \uB370\uC2A4\uD06C\uD1B1\uC5D0\uC11C\uB9CC \uC2E4\uD589\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4.");
           return;
         }
-        void diagnoseSeekStore(this.app, {
-          includeGlobs: this.settings.includeGlobs,
-          excludeGlobs: getEffectiveExcludeGlobs(
-            this.app,
-            this.settings.excludeGlobs || []
-          )
-        }).then((report) => {
+        void (async () => {
+          await loadLlmWikiExcludePatterns(this.app, true);
+          const report = await diagnoseSeekStore(this.app, {
+            includeGlobs: this.settings.includeGlobs,
+            excludeGlobs: getEffectiveExcludeGlobs(
+              this.app,
+              this.settings.excludeGlobs || []
+            )
+          });
           console.info("[knotes-seek-diagnostic]", report);
           const msg = report.available ? `Seek \uC9C4\uB2E8: \uC0D8\uD50C ${report.sampledCount} \xB7 \uC815\uC0C1 \uBCA1\uD130 ${report.validVectorCount} \xB7 \uD0A4\uC6CC\uB4DC\uB9CC ${report.lexicalOnlyCount} \xB7 \uB204\uB77D/null ${report.unexplainedNullCount} \xB7 \uC624\uB958 ${report.invalidRecordCount} \xB7 \uBC1C\uD589 \uAC00\uB2A5: ${report.publishSafe ? "\uC608" : `\uC544\uB2C8\uC624(${report.reason})`}` : "Seek \uD50C\uB7EC\uADF8\uC778\uC744 \uC0AC\uC6A9\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.";
           new import_obsidian22.Notice(msg, 1e4);
-        });
+        })();
       }
     });
     this.addCommand({
@@ -19743,18 +20184,25 @@ var VaultSearchPlugin = class extends import_obsidian22.Plugin {
           return;
         }
         void (async () => {
+          await loadLlmWikiExcludePatterns(this.app, true);
+          const effectiveExcludes = getEffectiveExcludeGlobs(
+            this.app,
+            this.settings.excludeGlobs || []
+          );
           const files = this.app.vault.getMarkdownFiles();
-          const docs = files.map((f) => ({
-            path: f.path,
-            content: "",
-            mtime: f.stat?.mtime ?? 0,
-            size: f.stat?.size ?? 0
-          }));
+          const docs = [];
+          for (const f of files) {
+            const isExcluded = classifyExportPath(f.path, effectiveExcludes) === "excluded";
+            const content = isExcluded ? "" : await this.app.vault.read(f);
+            docs.push({
+              path: f.path,
+              content,
+              mtime: f.stat?.mtime ?? 0,
+              size: f.stat?.size ?? content.length
+            });
+          }
           const preview = previewKnotesExport(docs, {
-            excludeGlobs: getEffectiveExcludeGlobs(
-              this.app,
-              this.settings.excludeGlobs || []
-            )
+            excludeGlobs: effectiveExcludes
           });
           console.info("[knotes-mobile-export-preview]", preview);
           new import_obsidian22.Notice(

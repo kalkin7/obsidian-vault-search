@@ -272,4 +272,174 @@ describe("K_Notes Mobile publisher (Workstream 1)", () => {
     expect(files.has("9_System/knotes-mobile/releases/rel-100/manifest.json")).toBe(true);
     expect(files.has("9_System/knotes-mobile/releases/rel-101/manifest.json")).toBe(true);
   });
+
+  it("extracts vectors & bodies from real Seek Array and { ids, vecs } fallback", async () => {
+    const docPath = "8_Wiki/issues/apt/주차장.md";
+    const lexPath = "2_Notes/짧은메모.md";
+    const vec1 = makeVec(7);
+    const vec2 = makeVec(11);
+    let tierCalls = 0;
+
+    const seekHandle: SeekPluginDiagnosticHandle = {
+      manifest: { version: "1.3.4" },
+      getIndexStats: async () => ({ files: 2, chunks: 2, lastUpdatedAt: "2026-12-27T00:00:00Z" }),
+      store: {
+        getMeta: async () => ({ embeddingDim: 384, schemaVersion: 2 }),
+        listFileRecords: async () => [{ note_path: docPath }, { note_path: lexPath }],
+        listAllMeta: async () => [
+          { chunk_id: "c-1", note_path: docPath, start_line: 1, end_line: 5 },
+          { chunk_id: "c-2", note_path: lexPath, start_line: 1, end_line: 3 },
+        ],
+        // First call (diagnoseSeekStore): both valid; second call (batch extract): c-2 returns null to exercise fallback
+        getTiersByIds: async (ids) => {
+          tierCalls++;
+          return ids.map((id) => {
+            if (id === "c-1") {
+              return {
+                chunk: { chunk_id: id, note_path: docPath, content: "주차장 첫 청크 본문" },
+                q: { q: vec1, s: 0.02 },
+                sign: new Uint8Array(48),
+              };
+            }
+            if (tierCalls > 1) return null;
+            return {
+              chunk: { chunk_id: id, note_path: lexPath, content: "메모 청크 본문" },
+              q: { q: vec2, s: 0.03 },
+              sign: new Uint8Array(48),
+            };
+          });
+        },
+        listAllEmbeddings: async () => ({
+          ids: ["c-1", "c-2"],
+          vecs: [
+            { q: vec1, s: 0.02 },
+            { q: vec2, s: 0.03 },
+          ],
+        }),
+      },
+    };
+
+    const { adapter } = createMemoryAdapter();
+    const { app } = createMockApp(
+      { [docPath]: "# 주차장\n주차장 첫 청크 본문", [lexPath]: "# 짧은메모\n메모 청크 본문" },
+      adapter,
+      seekHandle,
+    );
+
+    const extracted = await extractSeekChunksInBatches(app, {
+      seekHandle,
+      existingMarkdownPaths: new Set([docPath, lexPath]),
+    });
+    expect(extracted.mode).toBe("seek-vectors");
+    const c1 = extracted.chunksByPath.get(docPath)?.[0];
+    const c2 = extracted.chunksByPath.get(lexPath)?.[0];
+    expect(c1?.body).toBe("주차장 첫 청크 본문");
+    expect(c1?.vector).toBe(vec1);
+    expect(c1?.scale).toBe(0.02);
+    expect(c2?.vector).toBe(vec2);
+    expect(c2?.scale).toBe(0.03);
+  });
+
+  it("enforces exclude_patterns from 9_System/scripts/llm-wiki/config.json during publish", async () => {
+    const { adapter, files } = createMemoryAdapter();
+    const configPath = "9_System/scripts/llm-wiki/config.json";
+    const secretNote = "2_Notes/샘플 아파트 아이디 및 패스워드.md";
+    const normalNote = "2_Notes/일반 메모.md";
+    const docMap: Record<string, string> = {
+      [configPath]: JSON.stringify({
+        exclude_patterns: ["**/샘플 아파트 아이디 및 패스워드*"],
+      }),
+      [secretNote]: "password1234",
+      [normalNote]: "공개 가능한 업무 메모 내용입니다.",
+    };
+    const { app, readSpy } = createMockApp(docMap, adapter, null);
+    (app.vault.adapter as unknown as { read: (p: string) => Promise<string> }).read = async (p) =>
+      docMap[p] ?? "";
+    const origExists = adapter.exists;
+    adapter.exists = async (p) => (p === configPath ? true : origExists(p));
+
+    const res = await publishVaultToKnotesMobile(app, {
+      releaseId: "rel-llm-exclude",
+      allowLexicalFallback: true,
+    });
+    expect(res.ok).toBe(true);
+    const readPaths = readSpy.mock.calls.map((c) => c[0].path);
+    expect(readPaths).not.toContain(secretNote);
+
+    const currentBytes = files.get("9_System/knotes-mobile/current.json")!;
+    const manifestBytes = files.get("9_System/knotes-mobile/releases/rel-llm-exclude/manifest.json")!;
+    const pkgFiles: Record<string, Uint8Array> = {};
+    for (const name of [
+      "wiki.json.gz",
+      "docs.json.gz",
+      "chunks.json.gz",
+      "vectors.i8",
+      "scales.f64le",
+      "terms.json.gz",
+      "links.json.gz",
+    ]) {
+      pkgFiles[name] = files.get(`9_System/knotes-mobile/releases/rel-llm-exclude/${name}`)!;
+    }
+    const verified = verifyAndReadKnotesPackage(currentBytes, manifestBytes, pkgFiles);
+    expect(verified.docs.map((d) => d.path)).toEqual([normalNote]);
+  });
+
+  it("extracts via Seek public exportIndexForCompanion API and blocks on consistent=false", async () => {
+    const docPath = "8_Wiki/issues/apt/공용API.md";
+    const vec = makeVec(13);
+    const { adapter } = createMemoryAdapter();
+
+    let consistent = true;
+    const seekHandle: SeekPluginDiagnosticHandle = {
+      manifest: { version: "1.3.4" },
+      exportIndexForCompanion: async () => ({
+        version: 1,
+        consistent,
+        meta: {
+          version: 1,
+          pluginVersion: "1.3.4",
+          embeddingDim: 384,
+          modelId: "test-model",
+          revision: "rev-1",
+          chunkerVersion: 12,
+          lastIndexedAt: "2026-12-27T00:00:00Z",
+          files: 1,
+          chunks: 1,
+        },
+        filePaths: [docPath],
+        chunks: [
+          {
+            chunk_id: "pub-1",
+            note_path: docPath,
+            title: "공용API",
+            heading_path: ["개요"],
+            start_line: 1,
+            end_line: 5,
+            lexicalOnly: false,
+            content: "공용 API 본문",
+            vector: vec,
+            scale: 0.025,
+          },
+        ],
+      }),
+    };
+
+    const { app } = createMockApp({ [docPath]: "# 개요\n공용 API 본문" }, adapter, seekHandle);
+    const okResult = await extractSeekChunksInBatches(app, {
+      seekHandle,
+      existingMarkdownPaths: new Set([docPath]),
+    });
+    expect(okResult.mode).toBe("seek-vectors");
+    expect(okResult.report.exportApiUsed).toBe(true);
+    expect(okResult.chunksByPath.get(docPath)?.[0]?.body).toBe("공용 API 본문");
+    expect(okResult.chunksByPath.get(docPath)?.[0]?.vector).toBe(vec);
+
+    consistent = false;
+    const driftedResult = await extractSeekChunksInBatches(app, {
+      seekHandle,
+      existingMarkdownPaths: new Set([docPath]),
+      allowLexicalFallback: false,
+    });
+    expect(driftedResult.mode).toBe("blocked");
+  });
 });

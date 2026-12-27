@@ -246,4 +246,55 @@ describe("WikiIndex & EvidenceReader (PC-04)", () => {
     expect(excluded.path).toBe("");
     expect(excluded.contextLines).toEqual([]);
   });
+
+  it("loads and enforces exclude_patterns from 9_System/scripts/llm-wiki/config.json", async () => {
+    const configPath = "9_System/scripts/llm-wiki/config.json";
+    const secretPath = "2_Notes/샘플 아파트 아이디 및 패스워드.md";
+    const wikiPath = "8_Wiki/issues/apt/정상 사안.md";
+    const { app } = createFakeVaultApp([
+      {
+        path: wikiPath,
+        content: "정상 본문",
+        frontmatter: {
+          title: "정상 사안",
+          status: "진행중",
+          sources: [secretPath],
+        },
+      },
+      {
+        path: secretPath,
+        content: "비밀번호1234",
+      },
+      {
+        path: configPath,
+        content: JSON.stringify({
+          exclude_patterns: ["**/샘플 아파트 아이디 및 패스워드*"],
+        }),
+      },
+    ]);
+
+    const evidence = await readVerifiedEvidence(
+      app,
+      {
+        id: "S1",
+        path: secretPath,
+        line: 1,
+        headings: [],
+        excerpt: "비밀번호1234",
+      },
+      [],
+    );
+    expect(evidence.status).toBe("excluded");
+    expect(evidence.path).toBe("");
+    expect(evidence.contextLines).toEqual([]);
+
+    const index = new WikiIndex(app, () => []);
+    index.refresh();
+    const entries = index.getAll();
+    expect(entries).toHaveLength(1);
+    expect(entries[0].sources).toEqual([
+      { raw: "", status: "excluded", resolvedPath: null },
+    ]);
+    index.dispose();
+  });
 });

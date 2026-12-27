@@ -3,7 +3,10 @@
 
 import type { App, TFile } from "obsidian";
 import { isSafeDashboardPath, normalizeVaultPath, type AnswerCitation } from "./contracts";
-import { getEffectiveExcludeGlobs } from "./wiki-index";
+import {
+  getEffectiveExcludeGlobs,
+  loadLlmWikiExcludePatterns,
+} from "./wiki-index";
 
 export type EvidenceVerificationStatus =
   | "matched"
@@ -76,6 +79,7 @@ export async function readVerifiedEvidence(
   fallbackText?: string,
 ): Promise<VerifiedEvidencePreview> {
   const normPath = normalizeVaultPath(citation.path);
+  await loadLlmWikiExcludePatterns(app);
   const effectiveExcludes = getEffectiveExcludeGlobs(app, excludeGlobs);
   if (!isSafeDashboardPath(normPath, effectiveExcludes)) {
     return {

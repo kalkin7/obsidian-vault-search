@@ -152,10 +152,10 @@ list rendering without the model. See
 기존 우측 AI Search 패널과 독립적으로 동작하는 **PC 중앙 탭 Wiki Dashboard**와 별도 읽기 전용 모바일 PWA용 패키지(`9_System/knotes-mobile/`) 발행 명령을 제공합니다.
 
 - **Wiki Dashboard 열기** (`open-wiki-dashboard`): 업무 홈, 위키 탐색·필터(유형·검증 상태·기간 `dateFrom`/`dateTo`), 북마크, 좌우 열 너비 조절(`210-260px` / `320-410px`), AI 답변 탭(`AI 답변` / `타임라인` / `비교표` / `관련 노트` / `연결 관계`), 선택 근거 재질문, 명시적 노트 저장을 제공합니다. 뷰를 열 때 자동 AI 요청은 발생하지 않습니다.
-- **K_Notes Mobile: Seek 인덱스 진단 (100개 샘플)** (`knotes-diagnose-seek`): Seek 저장소를 읽기 전용으로 진단합니다.
-- **K_Notes Mobile: 패키지 내보내기 미리보기** (`knotes-export-mobile-preview`): `userIgnoreFilters`·`excludeGlobs`·기본 제외 규칙을 반영해 발행 대상 건수와 예상 용량을 확인합니다.
-- **K_Notes Mobile: 패키지 발행 (9_System/knotes-mobile)** (`knotes-export-mobile-publish`): 기존 `9_System/AI Vault Search/mobile-index/`를 건드리지 않고, `9_System/knotes-mobile/`에 검증된 `knotes-mobile/1` 릴리즈를 발행합니다(`current.json`은 임시 파일 기록 후 교체하며 직전 릴리즈 1개를 보존).
-- **보안 경계**: 제외 경로(`excludeGlobs`, Obsidian `userIgnoreFilters` 파일·폴더·`/regex/`), `.obsidian`, `9_System`, 숨김/관리 문서는 위키 인덱스, AI 후보, 우측 미리보기, 모바일 패키지에서 차단됩니다.
+- **K_Notes Mobile: Seek 인덱스 진단 (100개 샘플)** (`knotes-diagnose-seek`): Seek의 읽기 전용 `exportIndexForCompanion()` v1 API를 우선 사용해 진단하며, 구버전 Seek에서는 `plugin.store` 반환 형식(`Array` / `{ ids, vecs }`)으로 폴백합니다.
+- **K_Notes Mobile: 패키지 내보내기 미리보기** (`knotes-export-mobile-preview`): `userIgnoreFilters`·`excludeGlobs`·`9_System/scripts/llm-wiki/config.json`의 `exclude_patterns`·기본 제외 규칙을 반영해 발행 대상 건수와 예상 용량을 확인합니다.
+- **K_Notes Mobile: 패키지 발행 (9_System/knotes-mobile)** (`knotes-export-mobile-publish`): 기존 `9_System/AI Vault Search/mobile-index/`를 건드리지 않고, `9_System/knotes-mobile/`에 검증된 `knotes-mobile/1` 릴리즈를 발행합니다(`current.json`은 임시 파일 기록 후 교체하며 직전 릴리즈 1개를 보존). Seek 공용 내보내기 API(`exportIndexForCompanion()` v1)를 우선 사용하고, PC Kiwi 및 기존 `src/mobile/tokenizer.ts`와 완전히 분리된 전용 토크나이저(`tokenizerVersion: 2`)를 사용합니다.
+- **보안 경계**: 제외 경로(`excludeGlobs`, `llm-wiki/config.json` `exclude_patterns`, Obsidian `userIgnoreFilters` 파일·폴더·`/regex/`), `.obsidian`, `9_System`, 숨김/관리 문서는 위키 인덱스, AI 후보, 우측 미리보기, 모바일 패키지에서 차단됩니다.
 
 ## Lifecycle guarantees
 

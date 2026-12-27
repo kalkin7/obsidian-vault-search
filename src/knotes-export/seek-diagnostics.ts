@@ -42,16 +42,57 @@ export interface SeekStoreLike {
   listAllMeta?: () => Promise<SeekMetaRecord[]> | SeekMetaRecord[];
   getTiersByIds?: (
     ids: string[],
-  ) => Promise<Map<string, SeekTierRecord | null> | Record<string, SeekTierRecord | null>>;
+  ) => Promise<
+    | Array<SeekTierRecord | null>
+    | Map<string, SeekTierRecord | null>
+    | Record<string, SeekTierRecord | null>
+  >;
   getBodiesMap?: (
     ids: string[],
   ) => Promise<Map<string, string> | Record<string, string>>;
-  listAllEmbeddings?: () => Promise<Array<{ id?: string; chunk_id?: string; q?: { q?: unknown; s?: unknown } }>>;
+  listAllEmbeddings?: () => Promise<
+    | { ids: string[]; vecs: Array<{ q?: unknown; s?: unknown }> }
+    | Array<{ id?: string; chunk_id?: string; q?: { q?: unknown; s?: unknown } }>
+  >;
+}
+
+export interface SeekCompanionExportSnapshotLike {
+  version: number;
+  consistent: boolean;
+  meta: {
+    version: number;
+    pluginVersion: string;
+    embeddingDim: number;
+    modelId: string;
+    revision: string | null;
+    chunkerVersion: number;
+    lastIndexedAt: string | null;
+    files: number;
+    chunks: number;
+  };
+  filePaths: string[];
+  chunks: Array<{
+    chunk_id: string;
+    note_path: string;
+    title: string;
+    heading_path: string[];
+    start_line: number;
+    end_line: number;
+    lexicalOnly: boolean;
+    content: string | null;
+    vector: Int8Array | null;
+    scale: number | null;
+  }>;
 }
 
 export interface SeekPluginDiagnosticHandle {
   manifest?: { version?: string };
   getIndexStats?: () => Promise<{ files: number; chunks: number; lastUpdatedAt: string | null }>;
+  exportIndexForCompanion?: (options?: {
+    limit?: number;
+    batchSize?: number;
+    includeBodies?: boolean;
+  }) => Promise<SeekCompanionExportSnapshotLike>;
   store?: SeekStoreLike;
 }
 
@@ -74,6 +115,7 @@ export interface SeekDiagnosticReport {
   stats: { files: number; chunks: number; lastUpdatedAt: string | null } | null;
   storeMeta: Record<string, unknown> | null;
   methods: {
+    exportIndexForCompanion: boolean;
     getMeta: boolean;
     listFileRecords: boolean;
     listAllMeta: boolean;
@@ -81,6 +123,7 @@ export interface SeekDiagnosticReport {
     getBodiesMap: boolean;
     listAllEmbeddings: boolean;
   };
+  exportApiUsed?: boolean;
   schemaValid: boolean;
   schemaError: string | null;
   totalMeta: number;
@@ -137,6 +180,49 @@ function toRecordMap<T>(
   if (!value) return new Map();
   if (value instanceof Map) return value;
   return new Map(Object.entries(value));
+}
+
+/** Normalize Seek `getTiersByIds(ids)` return values: supports the real Seek
+ *  positional `Array<tier | null>` aligned to `ids` as well as `Map`/`Record`. */
+export function resolveTiersByIdsMap(
+  ids: string[],
+  value:
+    | Array<SeekTierRecord | null>
+    | Map<string, SeekTierRecord | null>
+    | Record<string, SeekTierRecord | null>
+    | null
+    | undefined,
+): Map<string, SeekTierRecord | null> {
+  const out = new Map<string, SeekTierRecord | null>();
+  if (!value) return out;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < ids.length; i++) {
+      out.set(ids[i], value[i] ?? null);
+    }
+    return out;
+  }
+  if (value instanceof Map) {
+    return value;
+  }
+  if (typeof value === "object") {
+    return new Map(Object.entries(value));
+  }
+  return out;
+}
+
+/** Extract chunk text from either a raw string or Seek's `{ content: string }` Chunk object. */
+export function extractTierChunkBody(
+  tier: SeekTierRecord | null | undefined,
+): string | null {
+  if (typeof tier?.chunk === "string") return tier.chunk;
+  if (
+    tier?.chunk &&
+    typeof tier.chunk === "object" &&
+    typeof (tier.chunk as { content?: unknown }).content === "string"
+  ) {
+    return (tier.chunk as { content: string }).content;
+  }
+  return null;
 }
 
 function digestStrings(values: string[]): string {
@@ -215,6 +301,7 @@ export async function diagnoseSeekStore(
   const handle =
     options.seekHandle !== undefined ? options.seekHandle : getSeekHandle(app);
   const emptyMethods = {
+    exportIndexForCompanion: false,
     getMeta: false,
     listFileRecords: false,
     listAllMeta: false,
@@ -253,6 +340,7 @@ export async function diagnoseSeekStore(
     typeof handle.manifest?.version === "string" ? handle.manifest.version : null;
   const store = handle.store;
   const methods = {
+    exportIndexForCompanion: typeof handle.exportIndexForCompanion === "function",
     getMeta: typeof store?.getMeta === "function",
     listFileRecords: typeof store?.listFileRecords === "function",
     listAllMeta: typeof store?.listAllMeta === "function",
@@ -260,6 +348,212 @@ export async function diagnoseSeekStore(
     getBodiesMap: typeof store?.getBodiesMap === "function",
     listAllEmbeddings: typeof store?.listAllEmbeddings === "function",
   };
+
+  // Option B primary path: prefer Seek's isolated read-only public export API
+  if (methods.exportIndexForCompanion) {
+    const existingMd = getExistingMarkdownSet(app, options.existingMarkdownPaths);
+    let snapshot: SeekCompanionExportSnapshotLike;
+    try {
+      snapshot = await handle.exportIndexForCompanion!({
+        includeBodies: true,
+      });
+    } catch {
+      return {
+        available: true,
+        seekVersion,
+        stats: null,
+        storeMeta: null,
+        methods,
+        exportApiUsed: true,
+        schemaValid: false,
+        schemaError: "COMPANION_EXPORT_API_FAILED",
+        totalMeta: 0,
+        excludedOrMissingCount: 0,
+        eligibleCount: 0,
+        sampledCount: 0,
+        validVectorCount: 0,
+        lexicalOnlyCount: 0,
+        unexplainedNullCount: 0,
+        invalidRecordCount: 0,
+        duplicateIdCount: 0,
+        issues: [],
+        snapshotConsistent: false,
+        fallbackEmbeddingsAvailable: methods.listAllEmbeddings,
+        publishSafe: false,
+        reason: "COMPANION_EXPORT_API_FAILED",
+      };
+    }
+
+    if (
+      !snapshot ||
+      snapshot.version !== 1 ||
+      !snapshot.meta ||
+      !Array.isArray(snapshot.chunks)
+    ) {
+      return {
+        available: true,
+        seekVersion,
+        stats: null,
+        storeMeta: null,
+        methods,
+        exportApiUsed: true,
+        schemaValid: false,
+        schemaError: "COMPANION_EXPORT_SCHEMA_MISMATCH",
+        totalMeta: 0,
+        excludedOrMissingCount: 0,
+        eligibleCount: 0,
+        sampledCount: 0,
+        validVectorCount: 0,
+        lexicalOnlyCount: 0,
+        unexplainedNullCount: 0,
+        invalidRecordCount: 0,
+        duplicateIdCount: 0,
+        issues: [],
+        snapshotConsistent: false,
+        fallbackEmbeddingsAvailable: methods.listAllEmbeddings,
+        publishSafe: false,
+        reason: "META_SCHEMA_MISMATCH",
+      };
+    }
+
+    const stats: SeekDiagnosticReport["stats"] = {
+      files: Number.isFinite(snapshot.meta.files) ? snapshot.meta.files : snapshot.filePaths.length,
+      chunks: Number.isFinite(snapshot.meta.chunks) ? snapshot.meta.chunks : snapshot.chunks.length,
+      lastUpdatedAt: snapshot.meta.lastIndexedAt ?? null,
+    };
+    const storeMeta: Record<string, unknown> = {
+      embeddingDim: snapshot.meta.embeddingDim,
+      modelId: snapshot.meta.modelId,
+      revision: snapshot.meta.revision,
+      chunkerVersion: snapshot.meta.chunkerVersion,
+    };
+
+    const seenIds = new Set<string>();
+    const eligibleRows: typeof snapshot.chunks = [];
+    let duplicateIdCount = 0;
+    let excludedOrMissingCount = 0;
+    let validVectorCount = 0;
+    let lexicalOnlyCount = 0;
+    let unexplainedNullCount = 0;
+    let invalidRecordCount = 0;
+    const issues: SeekDiagnosticIssue[] = [];
+
+    for (const row of snapshot.chunks) {
+      if (
+        !row ||
+        typeof row.chunk_id !== "string" ||
+        !row.chunk_id.trim() ||
+        typeof row.note_path !== "string" ||
+        !row.note_path.trim()
+      ) {
+        invalidRecordCount++;
+        issues.push({ chunkId: String(row?.chunk_id ?? ""), reason: "META_SCHEMA_MISMATCH" });
+        continue;
+      }
+      const id = row.chunk_id.trim();
+      const notePath = row.note_path.replace(/\\/g, "/").trim();
+      if (seenIds.has(id)) {
+        duplicateIdCount++;
+        continue;
+      }
+      seenIds.add(id);
+      if (
+        !existingMd.has(notePath) ||
+        !isValidPathForDiagnostic(notePath, includeGlobs, excludeGlobs)
+      ) {
+        excludedOrMissingCount++;
+        continue;
+      }
+      eligibleRows.push(row);
+    }
+
+    const eligibleCount = eligibleRows.length;
+    const sampled = eligibleRows.slice(0, sampleSize);
+
+    for (const row of sampled) {
+      const id = row.chunk_id.trim();
+      const lineRangeOk =
+        Number.isInteger(row.start_line) &&
+        row.start_line >= 1 &&
+        Number.isInteger(row.end_line) &&
+        row.end_line >= row.start_line;
+      if (!lineRangeOk) {
+        invalidRecordCount++;
+        issues.push({ chunkId: id, reason: "INVALID_LINE_RANGE" });
+        continue;
+      }
+
+      if (row.lexicalOnly) {
+        if (typeof row.content === "string") {
+          lexicalOnlyCount++;
+        } else {
+          unexplainedNullCount++;
+          issues.push({ chunkId: id, reason: "LEXICAL_ONLY_BODY_MISSING" });
+        }
+        continue;
+      }
+
+      if (row.vector === null || row.vector === undefined) {
+        unexplainedNullCount++;
+        issues.push({ chunkId: id, reason: "UNEXPLAINED_NULL_TIER" });
+        continue;
+      }
+
+      const qOk = row.vector instanceof Int8Array && row.vector.length === expectedDim;
+      const sOk = typeof row.scale === "number" && Number.isFinite(row.scale) && row.scale > 0;
+      if (!qOk) {
+        invalidRecordCount++;
+        issues.push({ chunkId: id, reason: "INVALID_VECTOR_DIM_OR_TYPE" });
+        continue;
+      }
+      if (!sOk) {
+        invalidRecordCount++;
+        issues.push({ chunkId: id, reason: "INVALID_SCALE_FACTOR" });
+        continue;
+      }
+      validVectorCount++;
+    }
+
+    const snapshotConsistent = Boolean(snapshot.consistent);
+    const publishSafe =
+      snapshotConsistent &&
+      duplicateIdCount === 0 &&
+      unexplainedNullCount === 0 &&
+      invalidRecordCount === 0 &&
+      eligibleCount > 0;
+
+    let reason: string | null = null;
+    if (!snapshotConsistent) reason = "INDEX_CHANGED_DURING_DIAGNOSTIC";
+    else if (eligibleCount === 0) reason = "NO_ELIGIBLE_CHUNKS";
+    else if (duplicateIdCount > 0) reason = "DUPLICATE_CHUNK_IDS";
+    else if (unexplainedNullCount > 0) reason = "UNEXPLAINED_NULL_TIERS";
+    else if (invalidRecordCount > 0) reason = "INVALID_VECTOR_OR_LINE_RECORDS";
+
+    return {
+      available: true,
+      seekVersion: snapshot.meta.pluginVersion || seekVersion,
+      stats,
+      storeMeta,
+      methods,
+      exportApiUsed: true,
+      schemaValid: true,
+      schemaError: null,
+      totalMeta: snapshot.meta.chunks,
+      excludedOrMissingCount,
+      eligibleCount,
+      sampledCount: sampled.length,
+      validVectorCount,
+      lexicalOnlyCount,
+      unexplainedNullCount,
+      invalidRecordCount,
+      duplicateIdCount,
+      issues,
+      snapshotConsistent,
+      fallbackEmbeddingsAvailable: methods.listAllEmbeddings,
+      publishSafe,
+      reason,
+    };
+  }
 
   let stats: { files: number; chunks: number; lastUpdatedAt: string | null } | null = null;
   if (typeof handle.getIndexStats === "function") {
@@ -384,7 +678,10 @@ export async function diagnoseSeekStore(
 
   const sample = eligible.slice(0, sampleSize);
   const sampleIds = sample.map((item) => item.id);
-  const tiersMap = toRecordMap(await store!.getTiersByIds!(sampleIds));
+  const tiersMap = resolveTiersByIdsMap(
+    sampleIds,
+    await store!.getTiersByIds!(sampleIds),
+  );
   const bodiesMap = methods.getBodiesMap
     ? toRecordMap(await store!.getBodiesMap!(sampleIds))
     : new Map<string, string>();
@@ -412,8 +709,10 @@ export async function diagnoseSeekStore(
     }
 
     if (item.meta.lexicalOnly === true || tier?.lexicalOnly === true) {
-      const hasBody = typeof bodiesMap.get(item.id) === "string";
-      if (hasBody || typeof tier?.chunk === "string") {
+      const hasBody =
+        typeof bodiesMap.get(item.id) === "string" ||
+        extractTierChunkBody(tier) !== null;
+      if (hasBody) {
         lexicalOnlyCount++;
       } else {
         unexplainedNullCount++;

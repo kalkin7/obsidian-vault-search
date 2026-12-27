@@ -274,4 +274,49 @@ describe("WikiDashboardView (PC-01)", () => {
     expect(revealed).toHaveLength(2);
     expect(workspace.getLeavesOfType(VIEW_TYPE_VAULT_AI_SEARCH)).toHaveLength(0);
   });
+
+  it("opens sample q1 citation S2 across all three layout widths with highlight, scroll lock, and Esc focus restore", async () => {
+    const widths: Array<{ width: number; mode: "three-column" | "two-column" | "single-column" }> = [
+      { width: 1200, mode: "three-column" },
+      { width: 900, mode: "two-column" },
+      { width: 600, mode: "single-column" },
+    ];
+
+    for (const { width, mode } of widths) {
+      const ctx = createFakeOwner();
+      const view = new WikiDashboardView(new WorkspaceLeaf(), ctx.owner);
+      await (view as unknown as { onOpen(): Promise<void> }).onOpen();
+      view.loadSampleSession("q1");
+      view.applyContainerWidth(width);
+
+      const contentEl = view.contentEl as unknown as StubElement;
+      const root = contentEl.querySelector(".vs-wiki-dashboard")!;
+      expect(root.getAttribute("data-layout")).toBe(mode);
+
+      const centerScroll = contentEl.querySelector(".vs-dash-center-scroll")!;
+      centerScroll.scrollTop = 180;
+
+      const cite2 = contentEl.querySelector('.vs-dash-cite-btn[data-citation-id="S2"]')!;
+      expect(cite2).toBeTruthy();
+      cite2.dispatch("click");
+
+      expect(root.getAttribute("data-evidence-open")).toBe("true");
+      expect(centerScroll.scrollTop).toBe(180);
+      expect(contentEl.querySelector(".vs-dash-cite-counter")!.textContent).toBe("2/4");
+      expect(contentEl.querySelector(".vs-dash-highlight")!.textContent).toBe(
+        "두 업체가 견적을 냈다. 가람은 바탕면 보수 비용을 포함했고 나래는 별도 비용으로 표시했다.",
+      );
+
+      for (const h of keydownHandlers) {
+        h({ key: "Escape", preventDefault: vi.fn() } as unknown as KeyboardEvent);
+      }
+      expect(cite2.focused).toBe(true);
+      expect(contentEl.querySelector(".vs-dash-evidence-list")).toBeTruthy();
+      if (mode === "single-column") {
+        expect(root.getAttribute("data-evidence-open")).toBe("false");
+      }
+
+      await (view as unknown as { onClose(): Promise<void> }).onClose();
+    }
+  });
 });

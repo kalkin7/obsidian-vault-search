@@ -185,4 +185,38 @@ describe("K_Notes Mobile exporter & reader (MOB-02)", () => {
     );
     expect(stillActive.releaseId).toBe("rel-002");
   });
+
+  it("indexes distinct per-chunk text instead of duplicating full document body in terms.json.gz", () => {
+    const multiChunkDoc: ExportInputDoc = {
+      path: "2_Notes/multi.md",
+      mtime: 1000,
+      size: 200,
+      content: [
+        "---",
+        "title: 멀티청크",
+        "---",
+        "# 섹션1",
+        "알파고유단어 내용",
+        "# 섹션2",
+        "베타고유단어 내용",
+      ].join("\n"),
+      chunks: [
+        { chunkId: "mc-0", heading: "섹션1", startLine: 4, endLine: 5 },
+        { chunkId: "mc-1", heading: "섹션2", startLine: 6, endLine: 7, body: "베타직접본문 내용" },
+      ],
+    };
+    const pkg = buildKnotesMobilePackage([multiChunkDoc], {
+      releaseId: "rel-chunks",
+    });
+    const verified = verifyAndReadKnotesPackage(
+      pkg.currentJsonBytes,
+      pkg.manifestBytes,
+      pkg.files,
+    );
+    const postings = verified.terms.fields.body.postings;
+    expect(postings["알파고유단어"]?.map(([idx]) => idx)).toEqual([0]);
+    expect(postings["베타직접본문"]?.map(([idx]) => idx)).toEqual([1]);
+    expect(postings["베타고유단어"]).toBeUndefined();
+    expect(postings["title"]).toBeUndefined();
+  });
 });

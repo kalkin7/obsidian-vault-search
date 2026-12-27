@@ -3,7 +3,10 @@
  *  - Zero Node built-in imports so mobile-bundle loading stays clean. */
 
 import type { App } from "obsidian";
-import { getEffectiveExcludeGlobs } from "../dashboard/wiki-index";
+import {
+  getEffectiveExcludeGlobs,
+  loadLlmWikiExcludePatterns,
+} from "../dashboard/wiki-index";
 import {
   KNOTES_MOBILE_PACKAGE_ROOT,
   buildKnotesMobilePackage,
@@ -18,12 +21,13 @@ import { KNOTES_VECTOR_DIM } from "./reader";
 import {
   captureSeekSnapshot,
   diagnoseSeekStore,
+  extractTierChunkBody,
   isSeekSnapshotConsistent,
+  resolveTiersByIdsMap,
   type SeekDiagnosticReport,
   type SeekFileRecord,
   type SeekMetaRecord,
   type SeekPluginDiagnosticHandle,
-  type SeekTierRecord,
 } from "./seek-diagnostics";
 
 const MIN_BATCH_SIZE = 128;
@@ -190,14 +194,6 @@ function clampBatchSize(raw?: number): number {
   return Math.max(MIN_BATCH_SIZE, Math.min(MAX_BATCH_SIZE, Math.round(raw)));
 }
 
-function toTierMap(
-  value: Map<string, SeekTierRecord | null> | Record<string, SeekTierRecord | null> | null | undefined,
-): Map<string, SeekTierRecord | null> {
-  if (!value) return new Map();
-  if (value instanceof Map) return value;
-  return new Map(Object.entries(value));
-}
-
 function isValidVectorPair(q: unknown, s: unknown): q is Int8Array {
   return (
     q instanceof Int8Array &&
@@ -241,16 +237,80 @@ export async function extractSeekChunksInBatches(
 
   const handle =
     options.seekHandle !== undefined ? options.seekHandle : getSeekPluginHandle(app);
+  const existingMd = options.existingMarkdownPaths
+    ? new Set([...options.existingMarkdownPaths].map(normRelPath))
+    : new Set((app.vault?.getMarkdownFiles?.() ?? []).map((f) => normRelPath(f.path)));
+  const excludes = options.excludeGlobs ?? [];
+
+  // Option B primary path: prefer Seek's public read-only exportIndexForCompanion API
+  if (handle && typeof handle.exportIndexForCompanion === "function") {
+    const snapshot = await handle
+      .exportIndexForCompanion({ batchSize, includeBodies: true })
+      .catch(() => null);
+    if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.chunks)) {
+      return options.allowLexicalFallback
+        ? { mode: "lexical-only", chunksByPath: new Map(), report, reason: "COMPANION_EXPORT_API_FAILED" }
+        : { mode: "blocked", chunksByPath: new Map(), report, reason: "COMPANION_EXPORT_API_FAILED" };
+    }
+    if (!snapshot.consistent) {
+      return {
+        mode: "blocked",
+        chunksByPath: new Map(),
+        report: {
+          ...report,
+          snapshotConsistent: false,
+          publishSafe: false,
+          reason: "INDEX_CHANGED_DURING_EXPORT",
+        },
+        reason: "INDEX_CHANGED_DURING_EXPORT",
+      };
+    }
+
+    const chunksByPath = new Map<string, ExtractedChunkInput[]>();
+    const seenIds = new Set<string>();
+    for (const row of snapshot.chunks) {
+      const id = typeof row?.chunk_id === "string" ? row.chunk_id.trim() : "";
+      const notePath = typeof row?.note_path === "string" ? normRelPath(row.note_path) : "";
+      if (!id || !notePath || seenIds.has(id)) continue;
+      seenIds.add(id);
+      if (!existingMd.has(notePath)) continue;
+      if (classifyExportPath(notePath, excludes) === "excluded") continue;
+
+      const heading = Array.isArray(row.heading_path) && row.heading_path.length > 0
+        ? String(row.heading_path[0])
+        : notePath.split("/").pop()?.replace(/\.md$/i, "") ?? "";
+      const startLine = Math.max(1, Math.floor(Number(row.start_line ?? 1) || 1));
+      const endLine = Math.max(startLine, Math.floor(Number(row.end_line ?? startLine) || startLine));
+      const hasValidVec = !row.lexicalOnly && isValidVectorPair(row.vector, row.scale);
+
+      const entry: ExtractedChunkInput = {
+        chunkId: id,
+        heading,
+        startLine,
+        endLine,
+        body: typeof row.content === "string" ? row.content : undefined,
+        vector: hasValidVec ? (row.vector as Int8Array) : null,
+        scale: hasValidVec ? (row.scale as number) : null,
+      };
+      const arr = chunksByPath.get(notePath) ?? [];
+      arr.push(entry);
+      chunksByPath.set(notePath, arr);
+    }
+
+    return {
+      mode: "seek-vectors",
+      chunksByPath,
+      report,
+      reason: null,
+    };
+  }
+
   const store = handle?.store;
   if (!handle || !store?.listAllMeta || !store.listFileRecords || !store.getTiersByIds) {
     return options.allowLexicalFallback
       ? { mode: "lexical-only", chunksByPath: new Map(), report, reason: "SEEK_PLUGIN_UNAVAILABLE" }
       : { mode: "blocked", chunksByPath: new Map(), report, reason: "SEEK_PLUGIN_UNAVAILABLE" };
   }
-
-  const existingMd = options.existingMarkdownPaths
-    ? new Set([...options.existingMarkdownPaths].map(normRelPath))
-    : new Set((app.vault?.getMarkdownFiles?.() ?? []).map((f) => normRelPath(f.path)));
 
   const statsBefore =
     typeof handle.getIndexStats === "function"
@@ -271,7 +331,6 @@ export async function extractSeekChunksInBatches(
   );
 
   const allMeta: SeekMetaRecord[] = (await Promise.resolve(store.listAllMeta())) || [];
-  const excludes = options.excludeGlobs ?? [];
   const seenIds = new Set<string>();
   const eligible: Array<{ id: string; notePath: string; meta: SeekMetaRecord }> = [];
 
@@ -291,7 +350,10 @@ export async function extractSeekChunksInBatches(
   for (let i = 0; i < eligible.length; i += batchSize) {
     const batch = eligible.slice(i, i + batchSize);
     const batchIds = batch.map((item) => item.id);
-    const tierMap = toTierMap(await store.getTiersByIds(batchIds));
+    const tierMap = resolveTiersByIdsMap(
+      batchIds,
+      await store.getTiersByIds(batchIds),
+    );
 
     for (const item of batch) {
       const tier = tierMap.get(item.id);
@@ -318,6 +380,7 @@ export async function extractSeekChunksInBatches(
         heading,
         startLine,
         endLine,
+        body: extractTierChunkBody(tier) ?? undefined,
         vector,
         scale,
       };
@@ -332,11 +395,27 @@ export async function extractSeekChunksInBatches(
 
   // Fallback once to listAllEmbeddings if getTiersByIds left non-lexical chunks without vectors
   if (missingVectorIds.length > 0 && typeof store.listAllEmbeddings === "function") {
-    const fallbackRows = (await store.listAllEmbeddings().catch(() => [])) || [];
+    const fallbackRaw = await store.listAllEmbeddings().catch(() => null);
     const fallbackMap = new Map<string, { q?: unknown; s?: unknown }>();
-    for (const row of fallbackRows) {
-      const key = String(row?.chunk_id ?? row?.id ?? "").trim();
-      if (key && row?.q) fallbackMap.set(key, row.q);
+    if (Array.isArray(fallbackRaw)) {
+      for (const row of fallbackRaw) {
+        const key = String(row?.chunk_id ?? row?.id ?? "").trim();
+        if (key && row?.q) fallbackMap.set(key, row.q);
+      }
+    } else if (
+      fallbackRaw &&
+      typeof fallbackRaw === "object" &&
+      Array.isArray(fallbackRaw.ids) &&
+      Array.isArray(fallbackRaw.vecs)
+    ) {
+      const count = Math.min(fallbackRaw.ids.length, fallbackRaw.vecs.length);
+      for (let i = 0; i < count; i++) {
+        const key = String(fallbackRaw.ids[i] ?? "").trim();
+        const vec = fallbackRaw.vecs[i];
+        if (key && vec && typeof vec === "object") {
+          fallbackMap.set(key, vec);
+        }
+      }
     }
     for (const entry of missingVectorIds) {
       const fb = fallbackMap.get(entry.item.id);
@@ -423,6 +502,7 @@ export async function publishVaultToKnotesMobile(
 ): Promise<PublishKnotesResult> {
   const writer =
     options.writer ?? new VaultPackageWriter(app.vault.adapter as unknown as VaultAdapterLike);
+  await loadLlmWikiExcludePatterns(app, true);
   const effectiveExcludes = [
     ...getEffectiveExcludeGlobs(app, options.excludeGlobs ?? []),
     ...(options.mobileExcludeGlobs ?? []),

@@ -5,7 +5,7 @@
 import { gzipSync, strToU8 } from "fflate";
 import { sha256BytesHex, sha256Hex } from "../sha256";
 import { isObsidianConfigPath, isPathInScope, isSafeVaultRelativePath } from "../mobile/scope";
-import { tokenizeMobileQuery } from "../mobile/tokenizer";
+import { KNOTES_TOKENIZER_VERSION, tokenizeKnotesText } from "./tokenizer";
 import {
   KNOTES_MOBILE_SCHEMA,
   KNOTES_PINNED_MODEL_FILE,
@@ -54,6 +54,7 @@ export interface ExportInputDoc {
     heading: string;
     startLine: number;
     endLine: number;
+    body?: string;
     vector?: Int8Array | null;
     scale?: number | null;
   }>;
@@ -217,7 +218,7 @@ function addTermPostings(
   chunkIdx: number,
   text: string,
 ): void {
-  const { terms, bigrams } = tokenizeMobileQuery(text);
+  const { terms, bigrams } = tokenizeKnotesText(text);
   const all = [...terms, ...bigrams];
   const counts = new Map<string, number>();
   for (const t of all) counts.set(t, (counts.get(t) ?? 0) + 1);
@@ -427,6 +428,13 @@ export function buildKnotesMobilePackage(
           },
         ];
 
+    const normalizedDoc = item.doc.content.replace(/\r\n/g, "\n");
+    const rawLines = normalizedDoc.split("\n");
+    const fmBlockMatch = /^---\n[\s\S]*?\n---\n?/.exec(normalizedDoc);
+    const fmLineCount = fmBlockMatch
+      ? fmBlockMatch[0].split("\n").length - (fmBlockMatch[0].endsWith("\n") ? 1 : 0)
+      : 0;
+
     for (let i = 0; i < inputChunks.length; i++) {
       const c = inputChunks[i];
       let vectorRow: number | null = null;
@@ -442,18 +450,33 @@ export function buildKnotesMobilePackage(
         scaleValues.push(c.scale);
       }
       const chunkIdx = chunkRecords.length;
+      const startLine = Math.max(1, c.startLine);
+      const endLine = Math.max(startLine, c.endLine);
       chunkRecords.push({
         chunkId: c.chunkId || `${item.docId}:${i}`,
         docId: item.docId,
         heading: c.heading || title,
-        startLine: Math.max(1, c.startLine),
-        endLine: Math.max(Math.max(1, c.startLine), c.endLine),
+        startLine,
+        endLine,
         vectorRow,
       });
 
+      let chunkBodyText: string;
+      if (typeof c.body === "string") {
+        chunkBodyText = c.body;
+      } else if (!item.doc.chunks?.length) {
+        chunkBodyText = body;
+      } else {
+        const sliceStart = Math.max(fmLineCount, startLine - 1);
+        const sliceEnd = Math.min(rawLines.length, endLine);
+        const sliced =
+          sliceEnd > sliceStart ? rawLines.slice(sliceStart, sliceEnd).join("\n").trim() : "";
+        chunkBodyText = sliced || (inputChunks.length === 1 ? body : "");
+      }
+
       addTermPostings(titleField, chunkIdx, `${title} ${aliases.join(" ")}`);
       addTermPostings(pathField, chunkIdx, item.path);
-      addTermPostings(bodyField, chunkIdx, body);
+      addTermPostings(bodyField, chunkIdx, chunkBodyText);
     }
   }
 
@@ -461,7 +484,7 @@ export function buildKnotesMobilePackage(
     arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
 
   const terms: KnotesTermIndex = {
-    tokenizerVersion: 1,
+    tokenizerVersion: KNOTES_TOKENIZER_VERSION,
     totalChunks: chunkRecords.length,
     avgFieldLengths: {
       title: avgLen(titleField.lengths),
@@ -517,7 +540,7 @@ export function buildKnotesMobilePackage(
       chunkerVersion: options.chunkerVersion ?? 12,
     },
     vectorLayout: KNOTES_VECTOR_LAYOUT,
-    tokenizerVersion: 1,
+    tokenizerVersion: KNOTES_TOKENIZER_VERSION,
     releaseId: options.releaseId,
     createdAt: options.createdAt ?? new Date().toISOString(),
     scopeVersion: 1,

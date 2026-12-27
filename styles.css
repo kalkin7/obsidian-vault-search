@@ -1652,11 +1652,20 @@ input.vault-answer-task-checkbox:disabled {
  display: flex;
  align-items: baseline;
  justify-content: space-between;
+ gap: 8px;
 }
 
 .vs-wiki-dashboard .vs-dash-progress-head h3 {
  margin: 0;
  font-size: 14px;
+ white-space: nowrap;
+ flex-shrink: 0;
+}
+
+.vs-wiki-dashboard .vs-dash-progress-head .vs-dash-muted {
+ width: auto;
+ white-space: nowrap;
+ flex-shrink: 0;
 }
 
 .vs-wiki-dashboard .vs-dash-progress-row {

@@ -59,9 +59,16 @@ import {
   type AiStatusViewSubscriber,
 } from "./dashboard/dashboard-view";
 import { diagnoseSeekStore } from "./knotes-export/seek-diagnostics";
-import { previewKnotesExport } from "./knotes-export/exporter";
+import {
+  KNOTES_MOBILE_PACKAGE_ROOT,
+  classifyExportPath,
+  previewKnotesExport,
+} from "./knotes-export/exporter";
 import { publishVaultToKnotesMobile } from "./knotes-export/publisher";
-import { getEffectiveExcludeGlobs } from "./dashboard/wiki-index";
+import {
+  getEffectiveExcludeGlobs,
+  loadLlmWikiExcludePatterns,
+} from "./dashboard/wiki-index";
 import {
   createSessionId,
   getGeminiApiKey,
@@ -604,12 +611,18 @@ export default class VaultSearchPlugin extends Plugin {
   }
 
   private isMobileSnapshotPath(filePath: string): boolean {
+    const norm = filePath.replace(/\\/g, "/").replace(/^\/+/, "");
+    if (
+      norm === KNOTES_MOBILE_PACKAGE_ROOT ||
+      norm.startsWith(`${KNOTES_MOBILE_PACKAGE_ROOT}/`)
+    ) {
+      return true;
+    }
     const folder = (this.settings?.mobileSnapshotFolder || "")
       .trim()
       .replace(/\\/g, "/")
       .replace(/^\/+|\/+$/g, "");
     if (!folder) return false;
-    const norm = filePath.replace(/\\/g, "/").replace(/^\/+/, "");
     return norm === folder || norm.startsWith(`${folder}/`);
   }
 
@@ -1785,19 +1798,21 @@ export default class VaultSearchPlugin extends Plugin {
           new Notice("이 명령은 PC 데스크톱에서만 실행할 수 있습니다.");
           return;
         }
-        void diagnoseSeekStore(this.app, {
-          includeGlobs: this.settings.includeGlobs,
-          excludeGlobs: getEffectiveExcludeGlobs(
-            this.app,
-            this.settings.excludeGlobs || [],
-          ),
-        }).then((report) => {
+        void (async () => {
+          await loadLlmWikiExcludePatterns(this.app, true);
+          const report = await diagnoseSeekStore(this.app, {
+            includeGlobs: this.settings.includeGlobs,
+            excludeGlobs: getEffectiveExcludeGlobs(
+              this.app,
+              this.settings.excludeGlobs || [],
+            ),
+          });
           console.info("[knotes-seek-diagnostic]", report);
           const msg = report.available
             ? `Seek 진단: 샘플 ${report.sampledCount} · 정상 벡터 ${report.validVectorCount} · 키워드만 ${report.lexicalOnlyCount} · 누락/null ${report.unexplainedNullCount} · 오류 ${report.invalidRecordCount} · 발행 가능: ${report.publishSafe ? "예" : `아니오(${report.reason})`}`
             : "Seek 플러그인을 사용할 수 없습니다.";
           new Notice(msg, 10000);
-        });
+        })();
       },
     });
     this.addCommand({
@@ -1809,18 +1824,25 @@ export default class VaultSearchPlugin extends Plugin {
           return;
         }
         void (async () => {
+          await loadLlmWikiExcludePatterns(this.app, true);
+          const effectiveExcludes = getEffectiveExcludeGlobs(
+            this.app,
+            this.settings.excludeGlobs || [],
+          );
           const files = this.app.vault.getMarkdownFiles();
-          const docs = files.map((f) => ({
-            path: f.path,
-            content: "",
-            mtime: f.stat?.mtime ?? 0,
-            size: f.stat?.size ?? 0,
-          }));
+          const docs = [];
+          for (const f of files) {
+            const isExcluded = classifyExportPath(f.path, effectiveExcludes) === "excluded";
+            const content = isExcluded ? "" : await this.app.vault.read(f);
+            docs.push({
+              path: f.path,
+              content,
+              mtime: f.stat?.mtime ?? 0,
+              size: f.stat?.size ?? content.length,
+            });
+          }
           const preview = previewKnotesExport(docs, {
-            excludeGlobs: getEffectiveExcludeGlobs(
-              this.app,
-              this.settings.excludeGlobs || [],
-            ),
+            excludeGlobs: effectiveExcludes,
           });
           console.info("[knotes-mobile-export-preview]", preview);
           new Notice(

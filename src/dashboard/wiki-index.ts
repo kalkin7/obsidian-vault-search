@@ -142,6 +142,60 @@ function readObsidianUserIgnoreFilters(app: App): string[] {
   return [];
 }
 
+export const LLM_WIKI_CONFIG_PATH = "9_System/scripts/llm-wiki/config.json";
+const llmWikiExcludeCache = new WeakMap<App, string[]>();
+
+/** Load `exclude_patterns` from `9_System/scripts/llm-wiki/config.json` via
+ *  Obsidian's vault API (zero Node built-ins; safe for mobile bundle). */
+export async function loadLlmWikiExcludePatterns(
+  app: App,
+  forceRefresh = false,
+): Promise<string[]> {
+  if (!app || typeof app !== "object") return [];
+  if (!forceRefresh && llmWikiExcludeCache.has(app)) {
+    return llmWikiExcludeCache.get(app) ?? [];
+  }
+  let raw: string | null = null;
+  try {
+    const adapter = app.vault?.adapter as unknown as {
+      exists?: (path: string) => Promise<boolean>;
+      read?: (path: string) => Promise<string>;
+    } | undefined;
+    if (typeof adapter?.exists === "function" && typeof adapter?.read === "function") {
+      if (await adapter.exists(LLM_WIKI_CONFIG_PATH)) {
+        const text = await adapter.read(LLM_WIKI_CONFIG_PATH);
+        if (typeof text === "string") raw = text;
+      }
+    }
+    if (raw === null) {
+      const file = app.vault?.getAbstractFileByPath?.(LLM_WIKI_CONFIG_PATH) as TFile | null | undefined;
+      if (file && typeof app.vault?.read === "function") {
+        const text = await app.vault.read(file);
+        if (typeof text === "string") raw = text;
+      }
+    }
+  } catch {
+    raw = null;
+  }
+
+  let patterns: string[] = [];
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as { exclude_patterns?: unknown };
+      if (Array.isArray(parsed?.exclude_patterns)) {
+        patterns = parsed.exclude_patterns
+          .filter((entry): entry is string => typeof entry === "string")
+          .map((entry) => entry.trim())
+          .filter(Boolean);
+      }
+    } catch {
+      patterns = [];
+    }
+  }
+  llmWikiExcludeCache.set(app, patterns);
+  return patterns;
+}
+
 export function getEffectiveExcludeGlobs(
   app: App,
   excludeGlobs: string[],
@@ -164,7 +218,16 @@ export function getEffectiveExcludeGlobs(
       expanded.push(norm, `${norm}/**`);
     }
   }
-  return [...excludeGlobs, ...expanded];
+  const llmWikiExcludes =
+    app && typeof app === "object" ? (llmWikiExcludeCache.get(app) ?? []) : [];
+  const merged: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of [...excludeGlobs, ...expanded, ...llmWikiExcludes]) {
+    if (!entry || seen.has(entry)) continue;
+    seen.add(entry);
+    merged.push(entry);
+  }
+  return merged;
 }
 
 export class WikiIndex {
@@ -315,13 +378,24 @@ export class WikiIndex {
   subscribe(): void {
     this.unsubscribe();
     this.refresh();
+    void loadLlmWikiExcludePatterns(this.app, true).then((patterns) => {
+      if (patterns.length > 0) this.refresh();
+    });
     const vault = this.app?.vault as unknown as {
       on?: (name: string, cb: (file: TAbstractFile, oldPath?: string) => void) => EventRef;
     };
     const cache = this.app?.metadataCache as unknown as {
       on?: (name: string, cb: (file: TFile) => void) => EventRef;
     };
-    const onVaultChange = () => this.refresh();
+    const onVaultChange = (file?: TAbstractFile, oldPath?: string) => {
+      const changedPath = (file as { path?: string } | undefined)?.path?.replace(/\\/g, "/");
+      const prevPath = typeof oldPath === "string" ? oldPath.replace(/\\/g, "/") : undefined;
+      if (changedPath === LLM_WIKI_CONFIG_PATH || prevPath === LLM_WIKI_CONFIG_PATH) {
+        void loadLlmWikiExcludePatterns(this.app, true).then(() => this.refresh());
+        return;
+      }
+      this.refresh();
+    };
     for (const evt of ["create", "modify", "delete", "rename"]) {
       const ref = vault?.on?.(evt, onVaultChange);
       if (ref) this.eventRefs.push({ ref, source: "vault" } as unknown as EventRef);
