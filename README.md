@@ -178,5 +178,6 @@ list rendering without the model. See
 - [K_Notes migration and rollback](docs/migration-from-knotes.md)
 - [2026-08-11 implementation report](docs/implementation-report-2026-08-11.md)
 - [Search quality improvements and Omnisearch live comparison](docs/search-quality-improvements-2026-08-11.md)
+- [Seek 1.3.4 vs Vault Search 0.1.77 benchmark (2026-12-28)](docs/seek-comparison-benchmark-2026-12-28.md)
 - [Semantic search improvement roadmap](docs/semantic-search-improvement-roadmap-2026-08-11.md)
 - [Original implementation plan](plan.md)
