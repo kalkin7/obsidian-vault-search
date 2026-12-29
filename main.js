@@ -2633,10 +2633,14 @@ function resolveSeekPlugin(app) {
   if (!manager) {
     return { plugin: null, reason: "missing" };
   }
-  if (manager.enabledPlugins instanceof Set && !manager.enabledPlugins.has("seek")) {
+  const seekIds = ["seek-knotes", "seek"];
+  const enabled = manager.enabledPlugins;
+  if (enabled instanceof Set && !seekIds.some((id) => enabled.has(id))) {
     return { plugin: null, reason: "missing" };
   }
-  const candidate = typeof manager.getPlugin === "function" ? manager.getPlugin("seek") : manager.plugins?.["seek"];
+  const candidate = seekIds.map(
+    (id) => typeof manager.getPlugin === "function" ? manager.getPlugin(id) : manager.plugins?.[id]
+  ).find((entry) => entry && typeof entry === "object");
   if (!candidate || typeof candidate !== "object") {
     return { plugin: null, reason: "missing" };
   }
@@ -2735,7 +2739,7 @@ var SeekBridgeSearchEngine = class {
 // src/mobile/snapshot-store.ts
 var import_obsidian5 = require("obsidian");
 
-// node_modules/fflate/esm/browser.js
+// ../../../node_modules/fflate/esm/browser.js
 var u8 = Uint8Array;
 var u16 = Uint16Array;
 var i32 = Int32Array;
@@ -2934,13 +2938,12 @@ var ec = [
   // determined by compression function
   "no callback",
   "invalid UTF-8 data",
-  "invalid extra field",
+  "extra field too long",
   "date not in range 1980-2099",
   "filename too long",
   "stream finishing",
-  "invalid zip data",
+  "invalid zip data"
   // determined by unknown compression method
-  "comment too long"
 ];
 var err = function(ind, msg, nt) {
   var e = new Error(msg || ec[ind]);
@@ -2952,12 +2955,12 @@ var err = function(ind, msg, nt) {
   return e;
 };
 var inflt = function(dat, st, buf, dict) {
-  var sl = dat.length, dl = dict ? dict.length : 0, tbts = sl * 8;
-  var noBuf = !buf, fst = st.i;
-  var resize = noBuf || fst != 2;
-  var final = st.f || 0, pos = st.p || 0, bt = st.b || 0, lm = st.l, dm = st.d, lbt = st.m, dbt = st.n;
-  if (!sl || final && !lm)
-    return noBuf ? new u8(0) : buf.subarray(0, st.b || 0);
+  var sl = dat.length, dl = dict ? dict.length : 0;
+  if (!sl || st.f && !st.l)
+    return buf || new u8(0);
+  var noBuf = !buf;
+  var resize = noBuf || st.i != 2;
+  var noSt = st.i;
   if (noBuf)
     buf = new u8(sl * 3);
   var cbuf = function(l2) {
@@ -2968,6 +2971,8 @@ var inflt = function(dat, st, buf, dict) {
       buf = nbuf;
     }
   };
+  var final = st.f || 0, pos = st.p || 0, bt = st.b || 0, lm = st.l, dm = st.d, lbt = st.m, dbt = st.n;
+  var tbts = sl * 8;
   do {
     if (!lm) {
       final = bits(dat, pos, 1);
@@ -2976,13 +2981,13 @@ var inflt = function(dat, st, buf, dict) {
       if (!type) {
         var s = shft(pos) + 4, l = dat[s - 4] | dat[s - 3] << 8, t = s + l;
         if (t > sl) {
-          if (fst)
+          if (noSt)
             err(0);
           break;
         }
         if (resize)
           cbuf(bt + l);
-        buf.set(dat.subarray(s, Math.min(t, s + buf.length - bt)), bt);
+        buf.set(dat.subarray(s, t), bt);
         st.b = bt += l, st.p = pos = t * 8, st.f = final;
         continue;
       } else if (type == 1)
@@ -3025,7 +3030,7 @@ var inflt = function(dat, st, buf, dict) {
       } else
         err(1);
       if (pos > tbts) {
-        if (fst)
+        if (noSt)
           err(0);
         break;
       }
@@ -3038,7 +3043,7 @@ var inflt = function(dat, st, buf, dict) {
       var c = lm[bits16(dat, pos) & lms], sym = c >> 4;
       pos += c & 15;
       if (pos > tbts) {
-        if (fst)
+        if (noSt)
           err(0);
         break;
       }
@@ -3066,7 +3071,7 @@ var inflt = function(dat, st, buf, dict) {
           dt += bits16(dat, pos) & (1 << b) - 1, pos += b;
         }
         if (pos > tbts) {
-          if (fst)
+          if (noSt)
             err(0);
           break;
         }
@@ -3087,7 +3092,7 @@ var inflt = function(dat, st, buf, dict) {
     st.l = lm, st.p = lpos, st.b = bt, st.f = final;
     if (lm)
       final = 1, st.m = lbt, st.d = dm, st.n = dbt;
-  } while (!final && (resize || bt < buf.length));
+  } while (!final);
   return bt != buf.length && noBuf ? slc(buf, 0, bt) : buf.subarray(0, bt);
 };
 var wbits = function(d, p, v) {
@@ -3111,10 +3116,11 @@ var hTree = function(d, mb) {
   }
   var s = t.length;
   var t2 = t.slice();
-  if (s <= 1) {
-    var c = s && t[0].s;
-    var v = new u8(c + 1);
-    v[c] = 1;
+  if (!s)
+    return { t: et, l: 0 };
+  if (s == 1) {
+    var v = new u8(t[0].s + 1);
+    v[t[0].s] = 1;
     return { t: v, l: 1 };
   }
   t.sort(function(a, b) {
@@ -3215,7 +3221,7 @@ var clen = function(cf, cl) {
 var wfblk = function(out, pos, dat) {
   var s = dat.length;
   var o = shft(pos + 2);
-  out[o] = s;
+  out[o] = s & 255;
   out[o + 1] = s >> 8;
   out[o + 2] = out[o] ^ 255;
   out[o + 3] = out[o + 1] ^ 255;
@@ -3290,11 +3296,11 @@ var wblk = function(dat, out, final, syms, lf, df, eb, li, bs, bl, p) {
 var deo = /* @__PURE__ */ new i32([65540, 131080, 131088, 131104, 262176, 1048704, 1048832, 2114560, 2117632]);
 var et = /* @__PURE__ */ new u8(0);
 var dflt = function(dat, lvl, plvl, pre, post, st) {
-  var s = st.z == null ? dat.length : st.z;
+  var s = st.z || dat.length;
   var o = new u8(pre + s + 5 * (1 + Math.ceil(s / 7e3)) + post);
   var w = o.subarray(pre, o.length - post);
   var lst = st.l;
-  var pos = (st.r || 0) & 7, wi = st.w || 0;
+  var pos = (st.r || 0) & 7;
   if (lvl) {
     if (pos)
       w[0] = st.r >> 3;
@@ -3308,7 +3314,7 @@ var dflt = function(dat, lvl, plvl, pre, post, st) {
     };
     var syms = new i32(25e3);
     var lf = new u16(288), df = new u16(32);
-    var lc_1 = 0, eb = 0, i = st.i || 0, li = 0, bs = wi;
+    var lc_1 = 0, eb = 0, i = st.i || 0, li = 0, wi = st.w || 0, bs = 0;
     for (; i + 2 < s; ++i) {
       var hv = hsh(i);
       var imod = i & 32767, pimod = head[hv];
@@ -3375,11 +3381,10 @@ var dflt = function(dat, lvl, plvl, pre, post, st) {
     if (!lst) {
       st.r = pos & 7 | w[pos / 8 | 0] << 3;
       pos -= 7;
-      st.h = head, st.p = prev, st.i = i;
+      st.h = head, st.p = prev, st.i = i, st.w = wi;
     }
   } else {
-    var z = Math.max(s, wi + lst);
-    for (var i = wi; i < z; i += 65535) {
+    for (var i = st.w || 0; i < s + lst; i += 65535) {
       var e = i + 65535;
       if (e >= s) {
         w[pos / 8 | 0] = lst;
@@ -3500,13 +3505,7 @@ var Inflate = /* @__PURE__ */ (function() {
     var bts = this.s.b;
     var dt = inflt(this.p, this.s, this.o);
     this.ondata(slc(dt, bts, this.s.b), this.d);
-    this.o = new u8(dt.buffer, dt.byteOffset);
-    if (this.s.b > 262144) {
-      var w = this.o.subarray(this.s.b - 32768, this.s.b);
-      if (this.o.length > 1048575)
-        this.o = new u8(524288);
-      this.o.set(w), this.s.b = 32768;
-    }
+    this.o = slc(dt, this.s.b - 32768), this.s.b = this.o.length;
     this.p = slc(this.p, this.s.p / 8 | 0), this.s.p &= 7;
   };
   Inflate2.prototype.push = function(chunk, final) {
@@ -3532,39 +3531,36 @@ var Gunzip = /* @__PURE__ */ (function() {
     Inflate.call(this, opts, cb);
   }
   Gunzip2.prototype.push = function(chunk, final) {
-    for (; ; ) {
-      Inflate.prototype.e.call(this, chunk);
-      this.r += chunk.length;
-      if (this.v) {
-        var p = this.p.subarray(this.v - 1);
-        var s = p.length > 3 ? gzs(p) : 4;
-        if (s > p.length) {
-          if (!final)
-            return;
-        } else if (this.v > 1 && this.onmember) {
-          this.onmember(this.r - p.length);
-        }
-        this.p = p.subarray(s), this.v = 0;
+    Inflate.prototype.e.call(this, chunk);
+    this.r += chunk.length;
+    if (this.v) {
+      var p = this.p.subarray(this.v - 1);
+      var s = p.length > 3 ? gzs(p) : 4;
+      if (s > p.length) {
+        if (!final)
+          return;
+      } else if (this.v > 1 && this.onmember) {
+        this.onmember(this.r - p.length);
       }
-      Inflate.prototype.c.call(this, 0);
-      if (!this.s.f || this.s.l)
-        break;
+      this.p = p.subarray(s), this.v = 0;
+    }
+    Inflate.prototype.c.call(this, 0);
+    if (this.s.f && !this.s.l) {
       this.v = shft(this.s.p) + 9;
       this.s = { i: 0 };
       this.o = new u8(0);
-      chunk = new u8(0);
-    }
-    if (final) {
+      this.push(new u8(0), final);
+    } else if (final) {
       Inflate.prototype.c.call(this, final);
     }
   };
   return Gunzip2;
 })();
 function gunzipSync(data, opts) {
-  var st = gzs(data), sc = data.length - st - 8, su = gzl(data);
-  if (sc < 0 || su > sc * 1032)
+  var st = gzs(data);
+  if (st + 8 > data.length)
     err(6, "invalid gzip data");
-  return inflt(data.subarray(st, -8), { i: 2 }, opts && opts.out || new u8(su), opts && opts.dictionary);
+  return inflt(data.subarray(st, -8), { i: 2 }, opts && opts.out || new u8(gzl(data)), opts && opts.dictionary);
 }
 var te = typeof TextEncoder != "undefined" && /* @__PURE__ */ new TextEncoder();
 var td = typeof TextDecoder != "undefined" && /* @__PURE__ */ new TextDecoder();
@@ -3617,7 +3613,7 @@ function strToU8(str, latin1) {
     else if (c < 2048)
       w(192 | c >> 6), w(128 | c & 63);
     else if (c > 55295 && c < 57344)
-      c = 65536 + ((c & 1023) << 10) | str.charCodeAt(++i) & 1023, w(240 | c >> 18), w(128 | c >> 12 & 63), w(128 | c >> 6 & 63), w(128 | c & 63);
+      c = 65536 + (c & 1023 << 10) | str.charCodeAt(++i) & 1023, w(240 | c >> 18), w(128 | c >> 12 & 63), w(128 | c >> 6 & 63), w(128 | c & 63);
     else
       w(224 | c >> 12), w(128 | c >> 6 & 63), w(128 | c & 63);
   }
@@ -3641,21 +3637,15 @@ function strFromU8(dat, latin1) {
 var slzh = function(d, b) {
   return b + 30 + b2(d, b + 26) + b2(d, b + 28);
 };
-var dzs = function(d, u, c) {
-  return u ? strFromU8(d) : c ? c(d) : strFromU8(d, true);
+var zh = function(d, b, z) {
+  var fnl = b2(d, b + 28), efl = b2(d, b + 30), fn = strFromU8(d.subarray(b + 46, b + 46 + fnl), !(b2(d, b + 8) & 2048)), es = b + 46 + fnl;
+  var _a2 = z64hs(d, es, efl, z, b4(d, b + 20), b4(d, b + 24), b4(d, b + 42)), sc = _a2[0], su = _a2[1], off = _a2[2];
+  return [b2(d, b + 10), sc, su, fn, es + efl + b2(d, b + 32), off];
 };
-var rzd = function(e) {
-  return new Date((e >> 25) + 1980, (e >> 21 & 15) - 1, e >> 16 & 31, e >> 11 & 31, e >> 5 & 63, (e & 31) << 1);
-};
-var zh = function(d, b, c) {
-  var fnl = b2(d, b + 28), efl = b2(d, b + 30), fn = dzs(d.subarray(b + 46, b + 46 + fnl), b2(d, b + 8) & 2048, c), es = b + 46 + fnl;
-  var _a2 = z64hs(d, es, efl, b4(d, b + 20), b4(d, b + 24), b4(d, b + 42)), sc = _a2[0], su = _a2[1], off = _a2[2];
-  return [b2(d, b + 10), rzd(b4(d, b + 12)), sc, su, fn, es + efl + b2(d, b + 32), b4(d, b + 38), off];
-};
-var z64hs = function(d, b, l, sc, su, off) {
+var z64hs = function(d, b, l, z, sc, su, off) {
   var nsc = sc == 4294967295, nsu = su == 4294967295, noff = off == 4294967295, e = b + l;
   var nf = nsc + nsu + noff;
-  if (nf) {
+  if (z && nf) {
     for (; b + 4 < e; b += 4 + b2(d, b + 2)) {
       if (b2(d, b) == 1) {
         return [
@@ -3666,50 +3656,48 @@ var z64hs = function(d, b, l, sc, su, off) {
         ];
       }
     }
+    if (z < 2)
+      err(13);
   }
   return [sc, su, off, 0];
 };
 function unzipSync(data, opts) {
-  var files = /* @__PURE__ */ Object.create(null);
-  var l = data.length;
-  var e = l - 22;
+  var files = {};
+  var e = data.length - 22;
   for (; b4(data, e) != 101010256; --e) {
-    if (e < 0 || l - e > 65558)
+    if (!e || data.length - e > 65558)
       err(13);
   }
   ;
   var c = b2(data, e + 8);
+  if (!c)
+    return {};
   var o = b4(data, e + 16);
-  if (b4(data, e - 20) == 117853008) {
-    var ze = b8(data, e - 12);
-    if (b4(data, ze) == 101075792) {
+  var z = b4(data, e - 20) == 117853008;
+  if (z) {
+    var ze = b4(data, e - 12);
+    z = b4(data, ze) == 101075792;
+    if (z) {
       c = b4(data, ze + 32);
-      o = b8(data, ze + 48);
+      o = b4(data, ze + 48);
     }
   }
-  if (!c)
-    return files;
   var fltr = opts && opts.filter;
-  var fnd = opts && opts.filenameDecoder;
   for (var i = 0; i < c; ++i) {
-    var _a2 = zh(data, o, fnd), c_1 = _a2[0], mtm = _a2[1], sc = _a2[2], su = _a2[3], fn = _a2[4], no = _a2[5], ea = _a2[6], off = _a2[7], b = slzh(data, off);
+    var _a2 = zh(data, o, z), c_2 = _a2[0], sc = _a2[1], su = _a2[2], fn = _a2[3], no = _a2[4], off = _a2[5], b = slzh(data, off);
     o = no;
-    if (o > l || b + sc > l || c_1 == 8 && su > sc * 1032)
-      err(13);
     if (!fltr || fltr({
       name: fn,
-      compression: c_1,
-      mtime: mtm,
-      attrs: ea,
       size: sc,
-      originalSize: su
+      originalSize: su,
+      compression: c_2
     })) {
-      if (!c_1)
+      if (!c_2)
         files[fn] = slc(data, b, b + sc);
-      else if (c_1 == 8)
+      else if (c_2 == 8)
         files[fn] = inflateSync(data.subarray(b, b + sc), { out: new u8(su) });
       else
-        err(14, "unknown compression type " + c_1);
+        err(14, "unknown compression type " + c_2);
     }
   }
   return files;
@@ -17013,10 +17001,14 @@ var SEEK_DEFAULT_SAMPLE_SIZE = 100;
 function getSeekHandle(app) {
   const manager = app.plugins;
   if (!manager) return null;
-  if (manager.enabledPlugins instanceof Set && !manager.enabledPlugins.has("seek")) {
+  const seekIds = ["seek-knotes", "seek"];
+  const enabled = manager.enabledPlugins;
+  if (enabled instanceof Set && !seekIds.some((id) => enabled.has(id))) {
     return null;
   }
-  const plugin = typeof manager.getPlugin === "function" ? manager.getPlugin("seek") : manager.plugins?.["seek"];
+  const plugin = seekIds.map(
+    (id) => typeof manager.getPlugin === "function" ? manager.getPlugin(id) : manager.plugins?.[id]
+  ).find((entry) => entry && typeof entry === "object");
   return plugin && typeof plugin === "object" ? plugin : null;
 }
 function toRecordMap(value) {
@@ -18418,10 +18410,14 @@ var VaultPackageWriter = class {
 function getSeekPluginHandle(app) {
   const manager = app.plugins;
   if (!manager) return null;
-  if (manager.enabledPlugins instanceof Set && !manager.enabledPlugins.has("seek")) {
+  const seekIds = ["seek-knotes", "seek"];
+  const enabled = manager.enabledPlugins;
+  if (enabled instanceof Set && !seekIds.some((id) => enabled.has(id))) {
     return null;
   }
-  const plugin = typeof manager.getPlugin === "function" ? manager.getPlugin("seek") : manager.plugins?.["seek"];
+  const plugin = seekIds.map(
+    (id) => typeof manager.getPlugin === "function" ? manager.getPlugin(id) : manager.plugins?.[id]
+  ).find((entry) => entry && typeof entry === "object");
   return plugin && typeof plugin === "object" ? plugin : null;
 }
 function clampBatchSize(raw) {
