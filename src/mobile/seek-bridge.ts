@@ -298,16 +298,21 @@ export function resolveSeekPlugin(app: App): {
   if (!manager) {
     return { plugin: null, reason: "missing" };
   }
+  const seekIds = ["seek-knotes", "seek"];
+  const enabled = manager.enabledPlugins;
   if (
-    manager.enabledPlugins instanceof Set &&
-    !manager.enabledPlugins.has("seek")
+    enabled instanceof Set &&
+    !seekIds.some((id) => enabled.has(id))
   ) {
     return { plugin: null, reason: "missing" };
   }
-  const candidate =
-    typeof manager.getPlugin === "function"
-      ? manager.getPlugin("seek")
-      : manager.plugins?.["seek"];
+  const candidate = seekIds
+    .map((id) =>
+      typeof manager.getPlugin === "function"
+        ? manager.getPlugin(id)
+        : manager.plugins?.[id],
+    )
+    .find((entry) => entry && typeof entry === "object");
   if (!candidate || typeof candidate !== "object") {
     return { plugin: null, reason: "missing" };
   }

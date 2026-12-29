@@ -162,13 +162,18 @@ function getSeekHandle(app: App): SeekPluginDiagnosticHandle | null {
     };
   }).plugins;
   if (!manager) return null;
-  if (manager.enabledPlugins instanceof Set && !manager.enabledPlugins.has("seek")) {
+  const seekIds = ["seek-knotes", "seek"];
+  const enabled = manager.enabledPlugins;
+  if (enabled instanceof Set && !seekIds.some((id) => enabled.has(id))) {
     return null;
   }
-  const plugin =
-    typeof manager.getPlugin === "function"
-      ? manager.getPlugin("seek")
-      : manager.plugins?.["seek"];
+  const plugin = seekIds
+    .map((id) =>
+      typeof manager.getPlugin === "function"
+        ? manager.getPlugin(id)
+        : manager.plugins?.[id],
+    )
+    .find((entry) => entry && typeof entry === "object");
   return plugin && typeof plugin === "object"
     ? (plugin as SeekPluginDiagnosticHandle)
     : null;
