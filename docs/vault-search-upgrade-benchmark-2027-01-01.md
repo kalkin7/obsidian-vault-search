@@ -112,7 +112,23 @@ CUDA가 없는 사무실 PC 환경을 상정해 동일 ONNX 그래프를 `CPUExe
 
 - 검색 1건당 쿼리 인코딩은 약 15 ms로 `e5-base` 대비 약 2 ms 차이뿐이며, 모델 로드는 오히려 2배 빠르다. 전체 재색인은 1회성이고 평상시 노트 1건 수정 증분 동기화는 0.3초 미만이다.
 
-## 5. 미수행(사용자 승인 대기) 후속 단계
+## 5. 적대적 독립 리뷰 및 보완 이력 (3라운드 최종 PASS)
+
+`origin/main..HEAD` 전체 변경 사항(백엔드·프론트엔드·`knotes-mobile/1` 교차 저장소 계약·문서 개인정보 위생)에 대해 독립 서브에이전트를 통한 3라운드 적대적 리뷰를 수행하고, 모든 타당 지적을 수정·검증한 뒤 최종 **PASS**를 받았다.
+
+| 라운드 | 판정 | 반영 커밋 | 주요 보완 내용 |
+|---|---|---|---|
+| Round 1 | 백엔드 `FAIL` (B1/M4/m4) · 프론트엔드 `FAIL` (M3/m4) | `c35552e`, `744bb20` | 기존 v0.1.77 `chunks.db` 업그레이드 시 `file_nav_meta` 누락/부분 테이블 안전 마이그레이션(`lexical_index_problems` + `_load_nav_cache` `LEFT JOIN`), `/regex/` 제외 패턴 백슬래시 보존 및 `scope_hash` 정합화, 인라인 쿼리 필터 SQLite TEMP 테이블 푸시다운 및 선택적 벡터 보강, `vault_read`의 `.base` 허용 및 제한적 `include_globs` 존중, `grep_vault` 정규식 디렉터리 오차단 방지, 한국어 IME `isComposing`·`Enter`·`Escape` 모달 보호, `knotes-export-mobile-publish` 백엔드 자동 기동 및 실패 시 라이브 768d 릴리스 보호(`allowLexicalFallback: !allowExternalEmbedding`), 16,000자 초과 단일 라인 청크 분할, >50% 문서 감소 가드를 외부 Gemini 호출 이전으로 이동, 동일 초 `releaseId` 충돌 방지, `reader.ts` 제어문자 차단 일치, YAML 순환 참조 가드, 모바일 설정에서 데스크톱 전용 항목 제거 |
+| Round 2 | 프론트엔드 `PASS` · 백엔드 `FAIL` (B1/M1/m2) | `5dffa31` | 선택적 벡터 폴백에서 `ModelManager.encode_query()` 2차원 `(1, D)`와 `usearch.get()` 1차원 `(D,)` 배열을 `.reshape(-1)` + shape 일치 가드로 정합화(NumPy 2.x `TypeError` 해결) 및 기존 ANN 결과 병합, `_apply_negated_terms`에서 한글+영문 대문자 혼합 제외어를 위한 무조건 `INSTR(LOWER(content), ?)` 적용, `_nav_match_files` 내부 `allowed_files` 선필터링, `UNSAFE_DOC_PATH` 실검증 테스트 보완, `starting`/`error` 상태 사이드카 대기·재기동, UTF-16 서로게이트 페어 경계 분할 보호 및 빈 섹션 제목 길이 제한 |
+| Round 3 | **최종 `PASS`** (잔여 지적 0건) | - | 2라운드 백엔드·프론트엔드 수정 전 항목 및 비공허 회귀 테스트, 저장소 위생·개인정보 무유출 최종 확인 |
+
+### 최종 검증 결과
+
+- 플러그인 테스트 (`npm test`): **51개 파일 / 423건 통과**
+- 타입 체크 및 프로덕션 빌드 (`npm run build`): **통과**
+- 백엔드 테스트 (`python -X utf8 -m pytest backend/tests -q`): **556 passed, 3 skipped** (기존 `test_mcp_host.py` deprecation warning 1건)
+- 듀얼 벤치마크 (Jina v5 nano ONNX CUDA): `DEV72 MRR@10 = 0.9213 (62/71/71, nDCG@10 = 0.9269)`, `G17 Recall@40 = 36/44 (Complete 11/17, MRR@40 = 0.7486, forbidden@20 = 0)`, `p50 = 85.93 ms / p95 = 101.27 ms / p99 = 108.96 ms`
+
+## 6. 후속 운영 단계 (실사용 볼트 적용 대기)
 
 - 실사용 `K_Notes` 볼트 백업, 플러그인 업데이트 및 최초 Gemini 768차원 `knotes-mobile/1` 실발행
-- 원격 `git push`
