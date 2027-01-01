@@ -294,6 +294,7 @@ def test_service_mobile_export_rpcs_work_in_idle_state(
 ) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     cfg = _make_config(tmp_path)
+    cfg.mobile_export_legacy_auto = True
     _seed_db(cfg, [("notes/a.md", "h1", "테스트 노트 내용", ["제목"])])
 
     service = SearchService(cfg, lambda _event, _data: None)
@@ -370,6 +371,7 @@ def test_service_sync_paths_does_not_schedule_export_for_noop_changes(
 ) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     cfg = _make_config(tmp_path)
+    cfg.mobile_export_legacy_auto = True
     service = SearchService(cfg, lambda _event, _data: None)
     try:
         scheduled: list[bool] = []
@@ -494,6 +496,7 @@ def test_service_apply_config_reschedules_and_cancels_mobile_export(
 ) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     cfg = _make_config(tmp_path)
+    cfg.mobile_export_legacy_auto = True
     _seed_db(cfg, [("notes/a.md", "h1", "테스트 노트 내용", ["제목"])])
 
     service = SearchService(cfg, lambda _event, _data: None)
@@ -665,3 +668,31 @@ def test_embed_knotes_chunks_caches_and_returns_768d_int8(
         manager.close()
         set_runtime_api_keys({"GEMINI_API_KEY": ""})
 
+
+
+def test_service_default_disables_legacy_mobile_auto_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    cfg = _make_config(tmp_path)
+    assert cfg.mobile_export_legacy_auto is False
+    _seed_db(cfg, [("notes/a.md", "h1", "테스트 노트 내용", ["제목"])])
+    service = SearchService(cfg, lambda _event, _data: None)
+    try:
+        scheduled: list[bool] = []
+        monkeypatch.setattr(
+            service.mobile_exporter,
+            "schedule_export",
+            lambda force_compact=False: scheduled.append(force_compact),
+        )
+
+        class _RealChangeIndex:
+            def sync_paths(self, _changed: list[str], _deleted: list[str]) -> dict[str, Any]:
+                return {"changed": 1, "deleted": 0, "removed_chunks": 0, "added_chunks": 2}
+
+        service.index = _RealChangeIndex()  # type: ignore[assignment]
+        service._sync_paths(["notes/a.md"], [])
+        service.call("apply_search_config", {"mobileSnapshotFolder": "9_System/other"})
+        assert scheduled == []
+    finally:
+        service.close()

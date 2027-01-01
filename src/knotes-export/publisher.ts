@@ -177,6 +177,13 @@ export type KnotesEmbedChunksFn = (
   dim: number,
 ) => Promise<KnotesEmbedBatchResponse>;
 
+export interface PublishProgress {
+  stage: "reading_db" | "embedding" | "writing_snapshot";
+  done: number;
+  total: number;
+  cachedCount: number;
+}
+
 export interface PublishKnotesOptions {
   releaseId?: string;
   exporterVersion?: string;
@@ -189,6 +196,7 @@ export interface PublishKnotesOptions {
   keepReleases?: number;
   embedChunks?: KnotesEmbedChunksFn | null;
   writer?: PackageWriter;
+  onProgress?: (progress: PublishProgress) => void;
 }
 
 export interface PublishKnotesResult {
@@ -198,6 +206,8 @@ export interface PublishKnotesResult {
   preview: KnotesExportPreview | null;
   cachedChunks: number;
   embeddedChunks: number;
+  totalBytes?: number;
+  exportedFolder?: string;
   reason: string | null;
 }
 
@@ -468,6 +478,12 @@ export async function publishVaultToKnotesMobile(
   }
 
   // Filter markdown files BEFORE reading contents
+  options.onProgress?.({
+    stage: "reading_db",
+    done: 0,
+    total: 0,
+    cachedCount: 0,
+  });
   const allMdFiles = app.vault?.getMarkdownFiles?.() ?? [];
   const eligibleFiles = allMdFiles.filter(
     (file) => classifyExportPath(file.path, effectiveExcludes) !== "excluded",
@@ -564,6 +580,12 @@ export async function publishVaultToKnotesMobile(
         }
         cachedChunks += Number(resp.cachedCount ?? 0) || 0;
         embeddedChunks += Number(resp.embeddedCount ?? 0) || 0;
+        options.onProgress?.({
+          stage: "embedding",
+          done: idx,
+          total: embedTargets.length,
+          cachedCount: cachedChunks,
+        });
       }
       vectorMode = "gemini-768";
     } catch (err) {
@@ -645,11 +667,22 @@ export async function publishVaultToKnotesMobile(
     previousDocCount,
   });
 
+  options.onProgress?.({
+    stage: "writing_snapshot",
+    done: embedTargets.length,
+    total: embedTargets.length,
+    cachedCount: cachedChunks,
+  });
   // Always retain at least the immediate previous release for rollback safety
   await stageAndCommitRelease(writer, pkg, {
     purgePrevious: false,
     previousReleaseId,
   });
+
+  let totalBytes = pkg.currentJsonBytes.byteLength + pkg.manifestBytes.byteLength;
+  for (const data of Object.values(pkg.files)) {
+    totalBytes += data.byteLength;
+  }
 
   // Prune older releases beyond `keepReleases` (default 2)
   const keepCount = Math.max(2, options.keepReleases ?? DEFAULT_KEEP_RELEASES);
@@ -670,6 +703,8 @@ export async function publishVaultToKnotesMobile(
     preview,
     cachedChunks,
     embeddedChunks,
+    totalBytes,
+    exportedFolder: KNOTES_MOBILE_PACKAGE_ROOT,
     reason: fallbackReason,
   };
 }

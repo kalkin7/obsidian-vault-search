@@ -359,12 +359,12 @@ export class VaultSearchSettingTab extends PluginSettingTab {
 
   private renderMobileExportSection(parent: HTMLElement): void {
     const draft = this.owner.draftSettings;
-    this.heading(parent, "모바일 동기화 인덱스 (Gemini)");
+    this.heading(parent, "모바일 통합 패키지 (knotes-mobile/1 · Gemini)");
 
     new Setting(parent)
-      .setName("모바일 스냅샷 자동 내보내기")
+      .setName("모바일 패키지 자동 내보내기")
       .setDesc(
-        "활성화하면 인덱스 변경 시 변경된 청크만 Gemini 임베딩 API로 계산해 Base + Delta 스냅샷(파일당 3.9MB 이하)을 볼트 폴더에 자동 저장합니다. 기본값은 꺼짐입니다.",
+        "활성화하면 노트 변경 시 단일 knotes-mobile/1 패키지(9_System/knotes-mobile)를 Gemini 임베딩 API 캐시와 함께 자동 갱신합니다. Obsidian 모바일 앱과 knotes-dashboard PWA가 동일한 패키지를 공유합니다.",
       )
       .addToggle((toggle) =>
         toggle.setValue(draft.mobileExportEnabled).onChange((value) => {
@@ -376,9 +376,9 @@ export class VaultSearchSettingTab extends PluginSettingTab {
     this.renderGeminiKeySetting(parent);
 
     new Setting(parent)
-      .setName("스냅샷 저장 폴더")
+      .setName("패키지 저장 폴더")
       .setDesc(
-        "Remotely Save 등에서 .obsidian 동기화를 끄고 있어도 전달되도록 일반 볼트 폴더에 저장합니다 (기본: AI Vault Search/mobile-index).",
+        "Obsidian 모바일 앱과 knotes-dashboard PWA가 함께 읽는 통합 knotes-mobile/1 패키지 경로입니다 (기본: 9_System/knotes-mobile).",
       )
       .addText((text) =>
         text

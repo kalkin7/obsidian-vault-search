@@ -514,14 +514,25 @@ describe("Mobile export live progress UI & event routing", () => {
 
     // Manual export suppresses background Notice.
     h.notices.length = 0;
+    (plugin as any).settings = cloneSettings(DEFAULT_SETTINGS);
     (plugin as any).applyDraftSettings = vi.fn(async () => undefined);
-    (plugin as any).requireDesktop = () => ({
-      call: vi.fn(async () => {
-        (plugin as any).handleMobileExportStatus(makeStatus({ state: "exporting" }));
-        const done = makeStatus({ state: "ready" });
-        (plugin as any).handleMobileExportStatus(done);
-        return done;
-      }),
+    (plugin as any).runUnifiedMobilePublish = vi.fn(async () => {
+      (plugin as any).handleMobileExportStatus(makeStatus({ state: "exporting" }));
+      const done = makeStatus({ state: "ready" });
+      (plugin as any).handleMobileExportStatus(done);
+      return {
+        status: done,
+        result: {
+          ok: true,
+          releaseId: "rel-1",
+          vectorMode: "lexical-only",
+          preview: null,
+          cachedChunks: 0,
+          embeddedChunks: 0,
+          reason: null,
+        },
+        hasGeminiKey: false,
+      };
     });
     await plugin.exportMobileSnapshot(false);
     expect(h.notices).toHaveLength(0);

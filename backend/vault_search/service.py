@@ -938,6 +938,7 @@ class SearchService:
         if (
             payload["keys"].get("GEMINI_API_KEY")
             and self.config.mobile_export_enabled
+            and self.config.mobile_export_legacy_auto
             and self.config.db_path.exists()
             and self.mobile_exporter.needs_export()
         ):
@@ -2405,6 +2406,7 @@ class SearchService:
             self.mobile_exporter.cancel_scheduled()
         elif (
             self.config.mobile_export_enabled
+            and self.config.mobile_export_legacy_auto
             and self.config.db_path.exists()
             and mobile_target_changed
         ):
@@ -2421,7 +2423,8 @@ class SearchService:
         result = self.index.rebuild_all()
         self.index_rebuild_reason = None
         self._refresh_index_compatibility()
-        self.mobile_exporter.schedule_export(force_compact=True)
+        if self.config.mobile_export_legacy_auto:
+            self.mobile_exporter.schedule_export(force_compact=True)
         return result
 
     def _rebuild_vectors(self) -> dict[str, Any]:
@@ -2453,7 +2456,8 @@ class SearchService:
             )
             snapshot_missing = self.mobile_exporter.needs_export()
             if changed or snapshot_missing:
-                self.mobile_exporter.schedule_export(force_compact=False)
+                if self.config.mobile_export_legacy_auto:
+                    self.mobile_exporter.schedule_export(force_compact=False)
         return result
 
     def _sync_paths(self, changed: list[str], deleted: list[str]) -> dict[str, Any]:
@@ -2474,7 +2478,8 @@ class SearchService:
                 or result.get("removed_chunks")
                 or result.get("added_chunks")
             ):
-                self.mobile_exporter.schedule_export(force_compact=False)
+                if self.config.mobile_export_legacy_auto:
+                    self.mobile_exporter.schedule_export(force_compact=False)
         return result
 
     def _run_index_operation(self, state: str, operation: Callable[[], Any]) -> Any:

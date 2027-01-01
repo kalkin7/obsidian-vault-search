@@ -112,9 +112,10 @@ class SearchConfig:
     skill_roots: list[SkillRootConfig] = field(default_factory=list)
     enabled_skills: set[str] = field(default_factory=set)
     plugin_path: Path | None = None
-    # --- Mobile snapshot export (Gemini Base + Delta) ---
+    # --- Mobile unified package / legacy snapshot export ---
     mobile_export_enabled: bool = False
-    mobile_snapshot_folder: str = "AI Vault Search/mobile-index"
+    mobile_export_legacy_auto: bool = False
+    mobile_snapshot_folder: str = "9_System/knotes-mobile"
     mobile_embedding_model: str = "gemini-embedding-001"
     mobile_embedding_dim: int = 768
     mobile_export_auto_debounce_seconds: float = 45.0
@@ -590,12 +591,13 @@ def load_config(
         enabled_skills=enabled_skills,
         plugin_path=plugin_path,
         mobile_export_enabled=bool(raw.get("mobileExportEnabled", False)),
+        mobile_export_legacy_auto=bool(raw.get("mobileExportLegacyAuto", False)),
         mobile_snapshot_folder=(
-            str(raw.get("mobileSnapshotFolder") or "AI Vault Search/mobile-index")
+            str(raw.get("mobileSnapshotFolder") or "9_System/knotes-mobile")
             .strip()
             .replace("\\", "/")
             .strip("/")
-            or "AI Vault Search/mobile-index"
+            or "9_System/knotes-mobile"
         ),
         mobile_embedding_model=(
             str(raw.get("mobileEmbeddingModel") or "gemini-embedding-001").strip()[:128]

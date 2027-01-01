@@ -188,6 +188,7 @@ export default class VaultSearchPlugin extends Plugin {
   agentIntegration: AgentIntegrationStatus | null = null;
   lastMobileExportStatus: MobileExportStatus | null = null;
   private manualMobileExportInFlight = false;
+  private mobileAutoPublishTimer: ReturnType<typeof setTimeout> | null = null;
   private knotesMobilePublishInFlight = false;
   private _unloaded = false;
   private _agentIntegrationTask: Promise<void> | null = null;
@@ -275,6 +276,7 @@ export default class VaultSearchPlugin extends Plugin {
         if (!this.settings.autoSync) return true;
         if (!this.isReady()) return false;
         await this.backend.call("sync_paths", { changed, deleted }, 120_000);
+        this.scheduleUnifiedMobilePublish();
         return true;
       },
     );
@@ -364,6 +366,10 @@ export default class VaultSearchPlugin extends Plugin {
     this._unloaded = true;
     this.settingTab?.hide();
     if (this.draftApplyTimer !== null) clearTimeout(this.draftApplyTimer);
+    if (this.mobileAutoPublishTimer !== null) {
+      clearTimeout(this.mobileAutoPublishTimer);
+      this.mobileAutoPublishTimer = null;
+    }
     this.queue?.dispose();
     this.clearRecoveryTimers();
     // Plugin unload must not kill a standalone daemon started by the CLI; it
@@ -422,6 +428,17 @@ export default class VaultSearchPlugin extends Plugin {
       )
     ) {
       this.settings.mobileSearchBackend = "auto";
+    }
+    const rawMobFolder = String(this.settings.mobileSnapshotFolder || "")
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/^\/+|\/+$/g, "");
+    if (
+      !rawMobFolder ||
+      rawMobFolder === "AI Vault Search/mobile-index" ||
+      rawMobFolder === "9_System/AI Vault Search/mobile-index"
+    ) {
+      this.settings.mobileSnapshotFolder = KNOTES_MOBILE_PACKAGE_ROOT;
     }
     if (!["off", "default", "high"].includes(String(this.settings.recencyMode))) {
       this.settings.recencyMode = "off";
@@ -625,14 +642,321 @@ export default class VaultSearchPlugin extends Plugin {
     }
   }
 
+  private scheduleUnifiedMobilePublish(): void {
+    if (this.isMobileMode || this._unloaded) return;
+    if (!this.settings.mobileExportEnabled || !getGeminiApiKey(this.app)) {
+      return;
+    }
+    if (this.mobileAutoPublishTimer !== null) {
+      clearTimeout(this.mobileAutoPublishTimer);
+    }
+    const delayMs =
+      Math.max(5, Number(this.settings.mobileExportAutoDebounceSeconds) || 45) *
+      1000;
+    this.mobileAutoPublishTimer = setTimeout(() => {
+      this.mobileAutoPublishTimer = null;
+      if (
+        this._unloaded ||
+        this.knotesMobilePublishInFlight ||
+        !this.settings.mobileExportEnabled
+      ) {
+        return;
+      }
+      void this.runUnifiedMobilePublish({ isBackground: true }).catch(
+        (error) => {
+          console.warn("[knotes-mobile-auto-publish]", error);
+        },
+      );
+    }, delayMs);
+  }
+
+  private async runUnifiedMobilePublish(options?: {
+    isBackground?: boolean;
+  }): Promise<{
+    status: MobileExportStatus;
+    result: Awaited<ReturnType<typeof publishVaultToKnotesMobile>>;
+    hasGeminiKey: boolean;
+  }> {
+    if (this.knotesMobilePublishInFlight) {
+      throw new Error("K_Notes Mobile 패키지 발행이 이미 진행 중입니다.");
+    }
+    this.knotesMobilePublishInFlight = true;
+    const hasGeminiKey = Boolean(getGeminiApiKey(this.app));
+    const allowExternalEmbedding =
+      hasGeminiKey && this.settings.mobileExportEnabled;
+    const embedChunks: KnotesEmbedChunksFn | null = allowExternalEmbedding
+      ? async (texts, model, dim) => {
+          const resp = await this.requireDesktop().call<{
+            cached_count: number;
+            embedded_count: number;
+            items: Array<{ scale: number; vector_b64: string }>;
+          }>("knotes_embed_chunks", { texts, model, dim }, 120_000);
+          return {
+            cachedCount: resp.cached_count,
+            embeddedCount: resp.embedded_count,
+            items: resp.items.map((item) => {
+              const raw = atob(item.vector_b64);
+              const bytes = new Int8Array(raw.length);
+              for (let i = 0; i < raw.length; i++) {
+                bytes[i] =
+                  raw.charCodeAt(i) > 127
+                    ? raw.charCodeAt(i) - 256
+                    : raw.charCodeAt(i);
+              }
+              return { vector: bytes, scale: item.scale };
+            }),
+          };
+        }
+      : null;
+
+    const emitProgress = (
+      stage: "reading_db" | "embedding" | "writing_snapshot",
+      done: number,
+      total: number,
+      cachedCount: number,
+    ) => {
+      const prev = this.lastMobileExportStatus;
+      this.handleMobileExportStatus({
+        enabled: this.settings.mobileExportEnabled,
+        state: "exporting",
+        folder: KNOTES_MOBILE_PACKAGE_ROOT,
+        exported_folder: prev?.exported_folder ?? KNOTES_MOBILE_PACKAGE_ROOT,
+        embedding_model: this.settings.mobileEmbeddingModel,
+        embedding_dim: this.settings.mobileEmbeddingDim,
+        base_generation: prev?.base_generation ?? null,
+        delta_generation: null,
+        file_count: prev?.file_count ?? 0,
+        chunk_count: prev?.chunk_count ?? 0,
+        delta_chunk_count: 0,
+        total_bytes: prev?.total_bytes ?? 0,
+        last_exported_at: prev?.last_exported_at ?? null,
+        last_error: null,
+        has_api_key: hasGeminiKey,
+        progress_stage: stage,
+        progress_done: done,
+        progress_total: total,
+        cached_count: cachedCount,
+      });
+    };
+
+    try {
+      emitProgress("reading_db", 0, 0, 0);
+      if (allowExternalEmbedding && this.desktopBackend) {
+        const st = this.desktopBackend.status.state;
+        if (st === "stopped" || st === "error") {
+          await this.startLazyBackend();
+        } else if (st === "starting") {
+          await this.desktopBackend.waitUntilAvailable();
+        }
+      }
+      const result = await publishVaultToKnotesMobile(this.app, {
+        exporterVersion: this.manifest.version,
+        excludeGlobs: this.settings.excludeGlobs,
+        allowExternalEmbedding,
+        allowLexicalFallback: !allowExternalEmbedding,
+        embedChunks,
+        onProgress: (p) =>
+          emitProgress(p.stage, p.done, p.total, p.cachedCount),
+      });
+      console.info("[knotes-mobile-publish]", result);
+      if (!result.ok) {
+        const errStatus: MobileExportStatus = {
+          enabled: this.settings.mobileExportEnabled,
+          state: "error",
+          folder: KNOTES_MOBILE_PACKAGE_ROOT,
+          exported_folder:
+            this.lastMobileExportStatus?.exported_folder ??
+            KNOTES_MOBILE_PACKAGE_ROOT,
+          embedding_model: this.settings.mobileEmbeddingModel,
+          embedding_dim: this.settings.mobileEmbeddingDim,
+          base_generation: this.lastMobileExportStatus?.base_generation ?? null,
+          delta_generation: null,
+          file_count: this.lastMobileExportStatus?.file_count ?? 0,
+          chunk_count: this.lastMobileExportStatus?.chunk_count ?? 0,
+          delta_chunk_count: 0,
+          total_bytes: this.lastMobileExportStatus?.total_bytes ?? 0,
+          last_exported_at:
+            this.lastMobileExportStatus?.last_exported_at ?? null,
+          last_error: result.reason ?? "EXPORT_BLOCKED",
+          has_api_key: hasGeminiKey,
+          progress_stage: null,
+          progress_done: 0,
+          progress_total: 0,
+          cached_count: result.cachedChunks,
+        };
+        this.handleMobileExportStatus(errStatus);
+        return { status: errStatus, result, hasGeminiKey };
+      }
+      const p = result.preview!;
+      const okStatus: MobileExportStatus = {
+        enabled: this.settings.mobileExportEnabled,
+        state: "ready",
+        folder: KNOTES_MOBILE_PACKAGE_ROOT,
+        exported_folder: result.exportedFolder ?? KNOTES_MOBILE_PACKAGE_ROOT,
+        embedding_model: this.settings.mobileEmbeddingModel,
+        embedding_dim: this.settings.mobileEmbeddingDim,
+        base_generation: result.releaseId,
+        delta_generation: null,
+        file_count: p.eligibleDocs,
+        chunk_count: p.vectorChunks + p.lexicalOnlyChunks,
+        delta_chunk_count: 0,
+        total_bytes: result.totalBytes ?? 0,
+        last_exported_at: Date.now() / 1000,
+        last_error: null,
+        has_api_key: hasGeminiKey,
+        progress_stage: null,
+        progress_done: 0,
+        progress_total: 0,
+        cached_count: result.cachedChunks,
+      };
+      this.handleMobileExportStatus(okStatus);
+      return { status: okStatus, result, hasGeminiKey };
+    } catch (error) {
+      const prev = this.lastMobileExportStatus;
+      const errStatus: MobileExportStatus = {
+        enabled: this.settings.mobileExportEnabled,
+        state: "error",
+        folder: KNOTES_MOBILE_PACKAGE_ROOT,
+        exported_folder: prev?.exported_folder ?? KNOTES_MOBILE_PACKAGE_ROOT,
+        embedding_model: this.settings.mobileEmbeddingModel,
+        embedding_dim: this.settings.mobileEmbeddingDim,
+        base_generation: prev?.base_generation ?? null,
+        delta_generation: null,
+        file_count: prev?.file_count ?? 0,
+        chunk_count: prev?.chunk_count ?? 0,
+        delta_chunk_count: 0,
+        total_bytes: prev?.total_bytes ?? 0,
+        last_exported_at: prev?.last_exported_at ?? null,
+        last_error: this.errorMessage(error),
+        has_api_key: hasGeminiKey,
+        progress_stage: null,
+        progress_done: 0,
+        progress_total: 0,
+        cached_count: 0,
+      };
+      this.handleMobileExportStatus(errStatus);
+      if (options?.isBackground) {
+        return {
+          status: errStatus,
+          result: {
+            ok: false,
+            releaseId: null,
+            vectorMode: "blocked",
+            preview: null,
+            cachedChunks: 0,
+            embeddedChunks: 0,
+            reason: this.errorMessage(error),
+          },
+          hasGeminiKey,
+        };
+      }
+      throw error;
+    } finally {
+      this.knotesMobilePublishInFlight = false;
+    }
+  }
+
   async getMobileExportStatus(): Promise<MobileExportStatus> {
-    const status = await this.requireDesktop().call<MobileExportStatus>(
-      "mobile_export_status",
-      {},
-      15_000,
-    );
-    this.lastMobileExportStatus = status;
-    return status;
+    const hasKey = Boolean(getGeminiApiKey(this.app));
+    const adapter = this.app?.vault?.adapter as unknown as {
+      exists?: (p: string) => Promise<boolean>;
+      readBinary?: (p: string) => Promise<ArrayBuffer>;
+    };
+    const ptrPath = `${KNOTES_MOBILE_PACKAGE_ROOT}/current.json`;
+    try {
+      if (
+        typeof adapter?.exists === "function" &&
+        typeof adapter?.readBinary === "function" &&
+        (await adapter.exists(ptrPath))
+      ) {
+        const ptr = JSON.parse(
+          new TextDecoder().decode(
+            new Uint8Array(await adapter.readBinary(ptrPath)),
+          ),
+        ) as { releaseId?: string; manifestPath?: string };
+        if (ptr.releaseId && ptr.manifestPath) {
+          const mPath = `${KNOTES_MOBILE_PACKAGE_ROOT}/${ptr.manifestPath}`;
+          if (await adapter.exists(mPath)) {
+            const manifest = JSON.parse(
+              new TextDecoder().decode(
+                new Uint8Array(await adapter.readBinary(mPath)),
+              ),
+            ) as {
+              createdAt?: string;
+              model?: { modelId?: string; dim?: number };
+              counts?: { docs?: number; chunks?: number; vectors?: number };
+              files?: Array<{ bytes?: number }>;
+            };
+            const totalBytes = (manifest.files || []).reduce(
+              (acc, f) => acc + (Number(f.bytes) || 0),
+              0,
+            );
+            const parsedTs = manifest.createdAt
+              ? Date.parse(manifest.createdAt) / 1000
+              : null;
+            const liveStatus: MobileExportStatus = {
+              enabled: this.settings.mobileExportEnabled,
+              state:
+                this.lastMobileExportStatus?.state === "exporting"
+                  ? "exporting"
+                  : "ready",
+              folder: KNOTES_MOBILE_PACKAGE_ROOT,
+              exported_folder: KNOTES_MOBILE_PACKAGE_ROOT,
+              embedding_model:
+                manifest.model?.modelId || this.settings.mobileEmbeddingModel,
+              embedding_dim:
+                manifest.model?.dim || this.settings.mobileEmbeddingDim,
+              base_generation: ptr.releaseId,
+              delta_generation: null,
+              file_count: manifest.counts?.docs ?? 0,
+              chunk_count: manifest.counts?.chunks ?? 0,
+              delta_chunk_count: 0,
+              total_bytes: totalBytes,
+              last_exported_at: Number.isFinite(parsedTs) ? parsedTs : null,
+              last_error: null,
+              has_api_key: hasKey,
+              progress_stage:
+                this.lastMobileExportStatus?.progress_stage ?? null,
+              progress_done: this.lastMobileExportStatus?.progress_done ?? 0,
+              progress_total: this.lastMobileExportStatus?.progress_total ?? 0,
+              cached_count: this.lastMobileExportStatus?.cached_count ?? 0,
+            };
+            this.lastMobileExportStatus = liveStatus;
+            return liveStatus;
+          }
+        }
+      }
+    } catch {
+      // Fall through to idle status
+    }
+    const idle: MobileExportStatus = {
+      enabled: this.settings.mobileExportEnabled,
+      state:
+        this.lastMobileExportStatus?.state === "exporting"
+          ? "exporting"
+          : this.lastMobileExportStatus?.state === "error"
+            ? "error"
+            : "idle",
+      folder: KNOTES_MOBILE_PACKAGE_ROOT,
+      exported_folder: null,
+      embedding_model: this.settings.mobileEmbeddingModel,
+      embedding_dim: this.settings.mobileEmbeddingDim,
+      base_generation: null,
+      delta_generation: null,
+      file_count: 0,
+      chunk_count: 0,
+      delta_chunk_count: 0,
+      total_bytes: 0,
+      last_exported_at: null,
+      last_error: this.lastMobileExportStatus?.last_error ?? null,
+      has_api_key: hasKey,
+      progress_stage: null,
+      progress_done: 0,
+      progress_total: 0,
+      cached_count: 0,
+    };
+    this.lastMobileExportStatus = idle;
+    return idle;
   }
 
   private isMobileSnapshotPath(filePath: string): boolean {
@@ -651,45 +975,17 @@ export default class VaultSearchPlugin extends Plugin {
     return norm === folder || norm.startsWith(`${folder}/`);
   }
 
-  async exportMobileSnapshot(forceCompact = false): Promise<MobileExportStatus> {
+  async exportMobileSnapshot(_forceCompact = false): Promise<MobileExportStatus> {
     await this.applyDraftSettings();
     this.manualMobileExportInFlight = true;
     try {
-      const result = await this.requireDesktop().call<MobileExportStatus>(
-        "export_mobile_snapshot",
-        { force_compact: forceCompact },
-        600_000,
-      );
-      this.lastMobileExportStatus = result;
-      this.settingTab?.updateMobileExportStatus(result);
-      return result;
-    } catch (error) {
-      const prev = this.lastMobileExportStatus;
-      const errStatus: MobileExportStatus = {
-        enabled: prev?.enabled ?? this.settings.mobileExportEnabled,
-        state: "error",
-        folder: prev?.folder ?? this.settings.mobileSnapshotFolder,
-        exported_folder: prev?.exported_folder ?? null,
-        embedding_model:
-          prev?.embedding_model ?? this.settings.mobileEmbeddingModel,
-        embedding_dim: prev?.embedding_dim ?? this.settings.mobileEmbeddingDim,
-        base_generation: prev?.base_generation ?? null,
-        delta_generation: prev?.delta_generation ?? null,
-        file_count: prev?.file_count ?? 0,
-        chunk_count: prev?.chunk_count ?? 0,
-        delta_chunk_count: prev?.delta_chunk_count ?? 0,
-        total_bytes: prev?.total_bytes ?? 0,
-        last_exported_at: prev?.last_exported_at ?? null,
-        last_error: this.errorMessage(error),
-        has_api_key: prev?.has_api_key ?? Boolean(this.getGeminiApiKey()),
-        progress_stage: null,
-        progress_done: 0,
-        progress_total: 0,
-        cached_count: 0,
-      };
-      this.lastMobileExportStatus = errStatus;
-      this.settingTab?.updateMobileExportStatus(errStatus);
-      throw error;
+      const { status, result } = await this.runUnifiedMobilePublish({
+        isBackground: false,
+      });
+      if (!result.ok) {
+        throw new Error(result.reason ?? "모바일 패키지 발행 중단");
+      }
+      return status;
     } finally {
       this.manualMobileExportInFlight = false;
     }
@@ -1169,6 +1465,10 @@ export default class VaultSearchPlugin extends Plugin {
   /** Debounced auto-apply for draft edits (batches text-field keystrokes). */
   scheduleDraftApply(): void {
     if (this.draftApplyTimer !== null) clearTimeout(this.draftApplyTimer);
+    if (this.mobileAutoPublishTimer !== null) {
+      clearTimeout(this.mobileAutoPublishTimer);
+      this.mobileAutoPublishTimer = null;
+    }
     this.draftApplyTimer = window.setTimeout(() => {
       this.draftApplyTimer = null;
       void this.applyDraftSettings().catch((error) => {
@@ -1867,71 +2167,39 @@ export default class VaultSearchPlugin extends Plugin {
           new Notice("K_Notes Mobile 패키지 발행이 이미 진행 중입니다.");
           return;
         }
-        this.knotesMobilePublishInFlight = true;
-        const hasGeminiKey = Boolean(getGeminiApiKey(this.app));
-        const allowExternalEmbedding = hasGeminiKey && this.settings.mobileExportEnabled;
-        const embedChunks: KnotesEmbedChunksFn | null = allowExternalEmbedding
-          ? async (texts, model, dim) => {
-              const resp = await this.requireDesktop().call<{
-                cached_count: number;
-                embedded_count: number;
-                items: Array<{ scale: number; vector_b64: string }>;
-              }>("knotes_embed_chunks", { texts, model, dim }, 120_000);
-              return {
-                cachedCount: resp.cached_count,
-                embeddedCount: resp.embedded_count,
-                items: resp.items.map((item) => {
-                  const raw = atob(item.vector_b64);
-                  const bytes = new Int8Array(raw.length);
-                  for (let i = 0; i < raw.length; i++) {
-                    bytes[i] = raw.charCodeAt(i) > 127 ? raw.charCodeAt(i) - 256 : raw.charCodeAt(i);
-                  }
-                  return { vector: bytes, scale: item.scale };
-                }),
-              };
-            }
-          : null;
+        this.manualMobileExportInFlight = true;
         new Notice("K_Notes Mobile 패키지를 발행하는 중…");
-        void (async () => {
-          if (allowExternalEmbedding && this.desktopBackend) {
-            const st = this.desktopBackend.status.state;
-            if (st === "stopped" || st === "error") {
-              await this.startLazyBackend();
-            } else if (st === "starting") {
-              await this.desktopBackend.waitUntilAvailable();
+        void this.runUnifiedMobilePublish({ isBackground: false })
+          .then(({ result, hasGeminiKey }) => {
+            if (!result.ok) {
+              new Notice(
+                `모바일 패키지 발행 중단: ${result.reason ?? "알 수 없는 오류"}`,
+                10000,
+              );
+              return;
             }
-          }
-          const result = await publishVaultToKnotesMobile(this.app, {
-            exporterVersion: this.manifest.version,
-            excludeGlobs: this.settings.excludeGlobs,
-            allowExternalEmbedding,
-            allowLexicalFallback: !allowExternalEmbedding,
-            embedChunks,
-          });
-          console.info("[knotes-mobile-publish]", result);
-          if (!result.ok) {
-            new Notice(`모바일 패키지 발행 중단: ${result.reason ?? "알 수 없는 오류"}`, 10000);
-            return;
-          }
-          const p = result.preview!;
-          const modeLabel =
-            result.vectorMode === "gemini-768"
-              ? `Gemini 768차원 하이브리드 벡터 포함 (캐시 ${result.cachedChunks} · 신규 ${result.embeddedChunks})`
-              : !hasGeminiKey
-                ? "키워드 전용 폴백 (Gemini API 키 미설정)"
-                : !this.settings.mobileExportEnabled
-                  ? "키워드 전용 폴백 (외부 임베딩 비활성화)"
-                  : `키워드 전용 폴백 (${result.reason ?? "오류"})`;
-          new Notice(
-            `발행 완료 (${result.releaseId}) · ${modeLabel} · 대상 ${p.eligibleDocs} (위키 ${p.wikiDocs} · 원본 ${p.sourceDocs}) · 벡터 청크 ${p.vectorChunks}`,
-            10000,
-          );
-        })()
+            const p = result.preview!;
+            const modeLabel =
+              result.vectorMode === "gemini-768"
+                ? `Gemini 768차원 하이브리드 벡터 포함 (캐시 ${result.cachedChunks} · 신규 ${result.embeddedChunks})`
+                : !hasGeminiKey
+                  ? "키워드 전용 폴백 (Gemini API 키 미설정)"
+                  : !this.settings.mobileExportEnabled
+                    ? "키워드 전용 폴백 (외부 임베딩 비활성화)"
+                    : `키워드 전용 폴백 (${result.reason ?? "오류"})`;
+            new Notice(
+              `발행 완료 (${result.releaseId}) · ${modeLabel} · 대상 ${p.eligibleDocs} (위키 ${p.wikiDocs} · 원본 ${p.sourceDocs}) · 벡터 청크 ${p.vectorChunks}`,
+              10000,
+            );
+          })
           .catch((error) => {
-            new Notice(`모바일 패키지 발행 실패: ${this.errorMessage(error)}`, 10000);
+            new Notice(
+              `모바일 패키지 발행 실패: ${this.errorMessage(error)}`,
+              10000,
+            );
           })
           .finally(() => {
-            this.knotesMobilePublishInFlight = false;
+            this.manualMobileExportInFlight = false;
           });
       },
     });

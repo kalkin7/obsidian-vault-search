@@ -2,6 +2,8 @@ import type { App } from "obsidian";
 import { BackendCallError, type ISearchBackend } from "../backend-interface";
 import type { BackendStatus, ToolDecision, VaultSearchSettings } from "../types";
 import { MobileAgentRunner } from "./agent-runner";
+import { KnotesPackageStore } from "./knotes-package-store";
+import { KnotesMobileSearchEngine } from "./knotes-search-engine";
 import { MobileProviderError } from "./llm-client";
 import {
   MobileSearchEngine,
@@ -16,11 +18,14 @@ import {
 import { MobileSnapshotError, MobileSnapshotStore } from "./snapshot-store";
 
 export class MobileBackendManager implements ISearchBackend {
+  readonly knotesStore: KnotesPackageStore;
+  readonly knotesEngine: KnotesMobileSearchEngine;
   readonly store: MobileSnapshotStore;
   readonly searchEngine: MobileSearchEngine;
   readonly seekBridge: SeekBridgeSearchEngine;
   readonly agentRunner: MobileAgentRunner;
   private statusValue: BackendStatus = { state: "stopped" };
+  private loadedSnapshotKind: "knotes" | "legacy" | null = null;
 
   constructor(
     app: App,
@@ -31,6 +36,15 @@ export class MobileBackendManager implements ISearchBackend {
     ) => string,
     private readonly statusChanged: (status: BackendStatus) => void,
   ) {
+    this.knotesStore = new KnotesPackageStore(
+      app,
+      () => this.getSettings().mobileSnapshotFolder,
+    );
+    this.knotesEngine = new KnotesMobileSearchEngine(
+      this.knotesStore,
+      getSettings,
+      getGeminiApiKey,
+    );
     this.store = new MobileSnapshotStore(
       app,
       () => this.getSettings().mobileSnapshotFolder,
@@ -80,6 +94,9 @@ export class MobileBackendManager implements ISearchBackend {
   ): Promise<MobileSearchOutcome> {
     if (this.resolveActiveEngine() === "seek") {
       return this.seekBridge.search(query, options);
+    }
+    if (this.loadedSnapshotKind === "knotes") {
+      return this.knotesEngine.search(query, options);
     }
     return this.searchEngine.search(query, options);
   }
@@ -138,8 +155,34 @@ export class MobileBackendManager implements ISearchBackend {
     }
 
     try {
+      if (await this.knotesStore.hasPackage()) {
+        const loadedKnotes = await this.knotesStore.ensureLoaded(
+          Boolean(options?.forceRefresh),
+        );
+        if (loadedKnotes) {
+          this.loadedSnapshotKind = "knotes";
+          const m = loadedKnotes.pkg.manifest;
+          const parsedMs = Date.parse(m.createdAt);
+          this.setStatus({
+            state: "ready",
+            files: m.counts.docs,
+            chunks: m.counts.chunks,
+            last_updated_at: Number.isFinite(parsedMs) ? parsedMs / 1000 : null,
+            count_available: true,
+            model_id: "modelId" in m.model ? m.model.modelId : m.model.repo,
+            dimension: m.model.dim,
+            device:
+              this.getGeminiApiKey().trim() && m.counts.vectors > 0
+                ? "gemini-api"
+                : "lexical-only",
+          });
+          return;
+        }
+      }
+
       const loaded = await this.store.ensureLoaded();
       if (!loaded) {
+        this.loadedSnapshotKind = null;
         this.setStatus({
           state: "ready_no_index",
           files: 0,
@@ -148,6 +191,7 @@ export class MobileBackendManager implements ISearchBackend {
         });
         return;
       }
+      this.loadedSnapshotKind = "legacy";
       this.setStatus({
         state: "ready",
         files: loaded.manifest.file_count,
@@ -172,7 +216,9 @@ export class MobileBackendManager implements ISearchBackend {
   }
 
   async reloadSnapshot(): Promise<void> {
+    this.knotesStore.clear();
     this.store.clear();
+    this.loadedSnapshotKind = null;
     await this.ensureStarted({ forceRefresh: true });
   }
 
@@ -266,7 +312,9 @@ export class MobileBackendManager implements ISearchBackend {
   }
 
   async stop(_detach?: boolean): Promise<void> {
+    this.knotesStore.clear();
     this.store.clear();
+    this.loadedSnapshotKind = null;
     this.setStatus({ state: "stopped" });
   }
 }
