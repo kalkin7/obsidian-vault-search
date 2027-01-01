@@ -84,8 +84,45 @@ _VECTOR_BG_SAMPLE_PAIRS = 1000
 _VECTOR_BG_MIN_PAIRS = 20
 _VECTOR_NOISE_Z_THRESHOLD = 1.0
 
+_DISPLAY_CHUNK_POOL_TOP_N = 50
 _SNIPPET_MAX_CHARS = 240
 _MARKDOWN_NOISE_RE = re.compile(r"^\s*(?:#{1,6}\s+|[-*+]\s+\[[ xX]\]\s*|[-*+]\s+|\d+[.)]\s+|>\s*)")
+
+
+def _pick_display_chunk(
+    selected_cid: int,
+    file_path: str,
+    pool_by_file: Mapping[str, list[int]],
+    rows: Mapping[int, tuple[str, str, Any, int]],
+    query_tokens: list[str],
+) -> int:
+    """Choose the sibling chunk with strictly more distinct query-term hits for display only."""
+    siblings = pool_by_file.get(file_path)
+    if not siblings or len(siblings) < 2:
+        return selected_cid
+    q_unique = [t.casefold() for t in dict.fromkeys(query_tokens) if len(t) >= 2]
+    if not q_unique:
+        return selected_cid
+
+    def _hit_count(cid: int) -> int:
+        row = rows.get(cid)
+        if row is None:
+            return 0
+        _fp, body, heading_path, _sl = row
+        heading_text = " ".join(str(h) for h in heading_path) if heading_path else ""
+        haystack = f"{heading_text}\n{body}".casefold()
+        return sum(1 for tok in q_unique if tok in haystack)
+
+    best_cid = selected_cid
+    best_hits = _hit_count(selected_cid)
+    for sib_cid in siblings:
+        if sib_cid == selected_cid:
+            continue
+        hits = _hit_count(sib_cid)
+        if hits > best_hits:
+            best_hits = hits
+            best_cid = sib_cid
+    return best_cid
 
 
 def _select_semantic_snippet(
@@ -591,18 +628,36 @@ class SearchEngine:
             selected = select_diverse(
                 ranked, rows, requested, self.config.max_chunks_per_file
             )
+            pool_by_file: dict[str, list[int]] = defaultdict(list)
+            if self.config.max_chunks_per_file == 1:
+                for pool_cid, _pool_score in ranked[:_DISPLAY_CHUNK_POOL_TOP_N]:
+                    pool_row = rows.get(pool_cid)
+                    if pool_row is not None:
+                        pool_by_file[pool_row[0]].append(pool_cid)
             results: list[dict[str, Any]] = []
             for chunk_id, score in selected:
-                file_path, content, heading_path, start_line = rows[chunk_id]
+                file_path = rows[chunk_id][0]
+                display_cid = (
+                    _pick_display_chunk(
+                        chunk_id,
+                        file_path,
+                        pool_by_file,
+                        rows,
+                        effective_query_tokens,
+                    )
+                    if self.config.max_chunks_per_file == 1
+                    else chunk_id
+                )
+                file_path, content, heading_path, start_line = rows[display_cid]
                 open_line = _compute_open_line(
                     start_line,
-                    is_nav_match=chunk_id in nav_kind_by_chunk,
+                    is_nav_match=display_cid in nav_kind_by_chunk,
                     has_lexical_body_or_heading=(
-                        chunk_id in bm25_rank or chunk_id in heading_rank
+                        display_cid in bm25_rank or display_cid in heading_rank
                     ),
-                    has_file_match=chunk_id in file_rank,
-                    bm25_rank=bm25_rank.get(chunk_id, -1),
-                    file_rank=file_rank.get(chunk_id, -1),
+                    has_file_match=display_cid in file_rank,
+                    bm25_rank=bm25_rank.get(display_cid, -1),
+                    file_rank=file_rank.get(display_cid, -1),
                 )
                 snippet = _select_semantic_snippet(content, effective_query_tokens)
                 entry: dict[str, Any] = {
@@ -616,6 +671,9 @@ class SearchEngine:
                     "snippet": snippet,
                 }
                 if verbose:
+                    if display_cid != chunk_id:
+                        entry["rank_chunk_id"] = chunk_id
+                        entry["display_chunk_id"] = display_cid
                     result_channels = set(sources.get(chunk_id, set()))
                     if chunk_id in bm25_rank:
                         result_channels.add("body")
