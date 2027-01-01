@@ -4,6 +4,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .dense_clean import clean_dense_body
+
 
 @dataclass(frozen=True, slots=True)
 class DocumentChunk:
@@ -111,7 +113,8 @@ def _paragraph_chunks(text: str, chunk_chars: int, overlap_chars: int) -> list[D
             start_line = text.count("\n", 0, position) + 1
             end_line = start_line + content.count("\n")
             search_start = position + 1
-        result.append(DocumentChunk(content, content, (), start_line, end_line))
+        cleaned = clean_dense_body(content).strip()
+        result.append(DocumentChunk(content, cleaned or content, (), start_line, end_line))
     return result
 
 
@@ -142,9 +145,10 @@ def _markdown_chunks(
         content = "\n\n".join(atom.content for atom in buffer).strip()
         if content:
             heading_path = buffer[0].heading_path
+            cleaned = clean_dense_body(content).strip()
             chunks.append(DocumentChunk(
                 content=content,
-                embedding_text=_embedding_text(title, heading_path, content),
+                embedding_text=_embedding_text(title, heading_path, cleaned or content),
                 heading_path=heading_path,
                 start_line=buffer[0].start_line,
                 end_line=buffer[-1].end_line,
