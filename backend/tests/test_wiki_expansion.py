@@ -94,7 +94,7 @@ def test_sparse_results_append_sources_without_moving_direct_results(tmp_path: P
     )
 
 
-def test_full_results_keep_top_thirty_and_limit_expansion_to_five(tmp_path: Path):
+def test_full_results_keep_top_thirty_five_and_limit_expansion_to_five(tmp_path: Path):
     cfg = _config(tmp_path)
     wiki = "5_Wiki/issues/issue.md"
     sources = [f"notes/source-{index}.md" for index in range(7)]
@@ -111,15 +111,55 @@ def test_full_results_keep_top_thirty_and_limit_expansion_to_five(tmp_path: Path
     connection = _database(cfg, sources)
     try:
         direct = _direct(40, wiki)
-        top_thirty = [item["file_path"] for item in direct[:30]]
+        top_thirty_five = [item["file_path"] for item in direct[:35]]
         results = expand_wiki_sources(
             connection, cfg, direct, "연결", "timeline", 40, False, ["연결"], "any"
         )
     finally:
         connection.close()
 
-    assert [item["file_path"] for item in results[:30]] == top_thirty
-    assert [item["file_path"] for item in results[30:35]] == sources[:5]
+    assert [item["file_path"] for item in results[:35]] == top_thirty_five
+    assert [item["file_path"] for item in results[35:40]] == sources[:5]
+    assert len(results) == 40
+
+
+def test_round_robin_wiki_expansion_and_tail_backfill(tmp_path: Path):
+    cfg = _config(tmp_path)
+    wiki_a = "5_Wiki/issues/a.md"
+    wiki_b = "5_Wiki/entities/b.md"
+    sources_a = ["notes/a1.md", "notes/a2.md", "notes/a3.md"]
+    sources_b = ["notes/b1.md"]
+    for wiki_path, srcs in ((wiki_a, sources_a), (wiki_b, sources_b)):
+        target = tmp_path / wiki_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            "---\nsources:\n" + "".join(f"  - {s}\n" for s in srcs) + "---\n",
+            encoding="utf-8",
+        )
+    all_sources = [*sources_a, *sources_b]
+    for source in all_sources:
+        path = tmp_path / source
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("source", encoding="utf-8")
+    connection = _database(cfg, all_sources)
+    try:
+        direct = _direct(40, wiki_a)
+        direct[1]["file_path"] = wiki_b
+        results = expand_wiki_sources(
+            connection, cfg, direct, "연결", "timeline", 40, False, ["연결"], "any"
+        )
+    finally:
+        connection.close()
+
+    # Round-robin order: a1, b1, a2, a3 (4 expanded), plus 1 tail backfill from direct[35]
+    assert [item["file_path"] for item in results[35:39]] == [
+        "notes/a1.md",
+        "notes/b1.md",
+        "notes/a2.md",
+        "notes/a3.md",
+    ]
+    assert results[39]["file_path"] == direct[35]["file_path"]
+    assert not results[39].get("expanded")
     assert len(results) == 40
 
 

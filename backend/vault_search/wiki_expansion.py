@@ -10,7 +10,7 @@ import yaml
 from .config import SearchConfig
 from .scope import is_in_scope, normalize_relative, resolve_inside_vault
 
-PRESERVE_RESULTS = 30
+PRESERVE_RESULTS = 35
 MAX_WIKI_FILES = 5
 MAX_SOURCE_RESULTS = 5
 MAX_WIKI_BYTES = 256 * 1024
@@ -57,17 +57,27 @@ def expand_wiki_sources(
         return direct
 
     direct_paths = {str(item["file_path"]) for item in direct}
+    wiki_sources_lists: list[tuple[str, list[str]]] = [
+        (wiki_path, _read_sources(config, wiki_path)) for wiki_path in wiki_paths
+    ]
     candidates: list[tuple[str, str]] = []
     seen: set[str] = set()
-    for wiki_path in wiki_paths:
-        for source in _read_sources(config, wiki_path):
-            if source in direct_paths or source in seen:
-                continue
-            seen.add(source)
-            candidates.append((source, wiki_path))
+    cursors = [0] * len(wiki_sources_lists)
+    while len(candidates) < MAX_SOURCE_RESULTS:
+        progressed = False
+        for idx, (wiki_path, sources) in enumerate(wiki_sources_lists):
+            while cursors[idx] < len(sources):
+                source = sources[cursors[idx]]
+                cursors[idx] += 1
+                if source in direct_paths or source in seen:
+                    continue
+                seen.add(source)
+                candidates.append((source, wiki_path))
+                progressed = True
+                break
             if len(candidates) >= MAX_SOURCE_RESULTS:
                 break
-        if len(candidates) >= MAX_SOURCE_RESULTS:
+        if not progressed:
             break
     if not candidates:
         return direct
