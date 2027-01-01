@@ -415,6 +415,8 @@ var DEFAULT_SETTINGS = {
   normalizeEmbeddings: true,
   includeGlobs: ["**/*.md"],
   excludeGlobs: [".obsidian/**", "**/node_modules/**"],
+  honorIgnoredFolders: true,
+  indexBases: true,
   wikiFolders: ["5_Wiki/issues", "5_Wiki/entities", "5_Wiki/decisions"],
   chunkChars: 400,
   chunkOverlap: 60,
@@ -426,6 +428,10 @@ var DEFAULT_SETTINGS = {
   maxChunksPerFile: 1,
   titleRrfWeight: 1,
   prefixFallback: true,
+  recencyMode: "off",
+  recencyDateField: "modified",
+  recencyCreatedProp: "created",
+  synonymExpansion: false,
   syncDebounceMs: 1500,
   autoSync: true,
   startupReconcile: true,
@@ -6227,6 +6233,53 @@ function compareDottedVersion(a, b) {
   return 0;
 }
 
+// src/ignore-filters.ts
+function readObsidianUserIgnoreFilters(app) {
+  try {
+    const vault = app?.vault;
+    const filters = vault?.getConfig?.("userIgnoreFilters");
+    if (Array.isArray(filters)) {
+      return filters.filter(
+        (f) => typeof f === "string" && Boolean(f.trim())
+      );
+    }
+  } catch {
+  }
+  return [];
+}
+function expandObsidianIgnoreFilters(app) {
+  const expanded = [];
+  for (const pattern of readObsidianUserIgnoreFilters(app)) {
+    const raw = pattern.trim();
+    if (!raw) continue;
+    if (/^\/(.+)\/([gimsuy]*)$/.test(raw)) {
+      expanded.push(raw);
+      continue;
+    }
+    const norm = raw.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (!norm) continue;
+    if (norm.includes("*") || norm.includes("?")) {
+      expanded.push(norm);
+    } else {
+      expanded.push(norm, `${norm}/**`);
+    }
+  }
+  return expanded;
+}
+function mergeExcludeGlobs(app, excludeGlobs, honorIgnoredFolders) {
+  const source = honorIgnoredFolders ? [...excludeGlobs, ...expandObsidianIgnoreFilters(app)] : [...excludeGlobs];
+  const merged = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const entry of source) {
+    const clean = entry.trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      merged.push(clean);
+    }
+  }
+  return merged;
+}
+
 // src/mcp-server-modal.ts
 var import_obsidian8 = require("obsidian");
 
@@ -6632,7 +6685,9 @@ var VECTOR_KEYS = [
 ];
 var SCOPE_KEYS = [
   "includeGlobs",
-  "excludeGlobs"
+  "excludeGlobs",
+  "honorIgnoredFolders",
+  "indexBases"
 ];
 var RESTART_KEYS = [
   "pythonExecutable",
@@ -6653,6 +6708,10 @@ var HOT_KEYS = [
   "maxChunksPerFile",
   "titleRrfWeight",
   "prefixFallback",
+  "recencyMode",
+  "recencyDateField",
+  "recencyCreatedProp",
+  "synonymExpansion",
   "wikiFolders",
   "answerProvider",
   "answerModel",
@@ -6722,8 +6781,14 @@ function hotConfig(settings) {
     maxChunksPerFile: settings.maxChunksPerFile,
     titleRrfWeight: settings.titleRrfWeight,
     prefixFallback: settings.prefixFallback,
+    recencyMode: settings.recencyMode,
+    recencyDateField: settings.recencyDateField,
+    recencyCreatedProp: settings.recencyCreatedProp,
+    synonymExpansion: settings.synonymExpansion,
     includeGlobs: settings.includeGlobs,
     excludeGlobs: settings.excludeGlobs,
+    honorIgnoredFolders: settings.honorIgnoredFolders,
+    indexBases: settings.indexBases,
     wikiFolders: settings.wikiFolders,
     answerProvider: settings.answerProvider,
     answerModel: settings.answerModel,
@@ -9582,6 +9647,20 @@ var VaultSearchSettingTab = class extends import_obsidian12.PluginSettingTab {
         draft.excludeGlobs = this.lines(value);
       });
     });
+    new import_obsidian12.Setting(parent).setName("Obsidian \uC81C\uC678 \uD30C\uC77C \uC124\uC815 \uBC18\uC601").setDesc(
+      "Obsidian\uC758 '\uD30C\uC77C \uBC0F \uB9C1\uD06C \u2192 \uC81C\uC678\uB41C \uD30C\uC77C' \uBAA9\uB85D\uC744 \uBC31\uC5D4\uB4DC excludeGlobs\uC5D0 \uC790\uB3D9 \uBCD1\uD569\uD569\uB2C8\uB2E4."
+    ).addToggle(
+      (toggle) => toggle.setValue(draft.honorIgnoredFolders).onChange((value) => {
+        draft.honorIgnoredFolders = value;
+      })
+    );
+    new import_obsidian12.Setting(parent).setName("Obsidian Bases (.base) \uC778\uB371\uC2F1").setDesc(
+      ".base \uD30C\uC77C\uC758 \uBDF0 \uC774\uB984\uACFC \uD544\uD130 \uD0A4\uC6CC\uB4DC\uB97C \uAC00\uC0C1 \uBB38\uC11C\uB85C \uC778\uB371\uC2F1\uD558\uC5EC \uAC80\uC0C9 \uB300\uC0C1\uC5D0 \uD3EC\uD568\uD569\uB2C8\uB2E4."
+    ).addToggle(
+      (toggle) => toggle.setValue(draft.indexBases).onChange((value) => {
+        draft.indexBases = value;
+      })
+    );
     new import_obsidian12.Setting(parent).setName("\uC704\uD0A4 \uD3F4\uB354").setDesc(
       "\uD0C0\uC784\uB77C\uC778/\uAD00\uACC4 \uAC80\uC0C9\uC5D0\uC11C sources \uCC38\uC870\uB97C \uB530\uB77C\uAC00\uB294 \uC704\uD0A4 \uD3F4\uB354 \uBAA9\uB85D\uC785\uB2C8\uB2E4 (\uBCFC\uD2B8 \uC0C1\uB300 \uACBD\uB85C, \uD55C \uC904\uC5D0 \uD558\uB098). \uAE30\uBCF8\uAC12(5_Wiki/\u2026)\uC740 K_Notes \uBC30\uCE58\uC785\uB2C8\uB2E4. \uC704\uD0A4\uAC00 \uB2E4\uB978 \uD3F4\uB354\uC5D0 \uC788\uC73C\uBA74 \uC5EC\uAE30\uC11C \uC9C0\uC815\uD558\uACE0, \uC704\uD0A4\uAC00 \uC5C6\uC73C\uBA74 \uBE44\uC6CC \uB450\uBA74 \uD655\uC7A5\uC774 \uB3D9\uC791\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4."
     ).setClass("vault-search-textarea").addTextArea((area) => {
@@ -9694,6 +9773,7 @@ var VaultSearchSettingTab = class extends import_obsidian12.PluginSettingTab {
         draft.prefixFallback = value;
       })
     );
+    this.renderRecencySettings(parent, draft);
     new import_obsidian12.Setting(parent).setName("\uB3D9\uAE30\uD654 debounce (ms)").addText(
       (text) => text.setValue(String(draft.syncDebounceMs)).onChange((value) => {
         draft.syncDebounceMs = this.positiveNumber(value, draft.syncDebounceMs);
@@ -9782,6 +9862,33 @@ var VaultSearchSettingTab = class extends import_obsidian12.PluginSettingTab {
     new import_obsidian12.Setting(parent).setName("\uC811\uB450\uC0AC \uAC80\uC0C9 \uD3F4\uBC31").setDesc("\uC815\uD655 BM25 \uACB0\uACFC\uAC00 \uC5C6\uC744 \uB54C \uD1A0\uD070 \uC811\uB450\uC0AC \uAC80\uC0C9\uC73C\uB85C \uD55C \uBC88 \uB354 \uCC3E\uC2B5\uB2C8\uB2E4.").addToggle(
       (toggle) => toggle.setValue(draft.prefixFallback).onChange((value) => {
         draft.prefixFallback = value;
+      })
+    );
+    this.renderRecencySettings(parent, draft);
+  }
+  renderRecencySettings(parent, draft) {
+    new import_obsidian12.Setting(parent).setName("\uCD5C\uC2E0 \uBB38\uC11C \uAC00\uC911\uCE58").setDesc(
+      "\uC7AC\uC778\uB371\uC2F1 \uC5C6\uC774 \uCD5C\uC2E0 \uBB38\uC11C\uC5D0 \uBD80\uB4DC\uB7EC\uC6B4 \uAC00\uC810\uC744 \uBD80\uC5EC\uD569\uB2C8\uB2E4. \uAE30\uBCF8\uAC12\uC740 \uB054\uC785\uB2C8\uB2E4."
+    ).addDropdown(
+      (dropdown) => dropdown.addOption("off", "\uB054 (\uAE30\uBCF8)").addOption("default", "\uAE30\uBCF8 (\uBC18\uAC10\uAE30 180\uC77C, +4%)").addOption("high", "\uAC15\uD568 (\uBC18\uAC10\uAE30 90\uC77C, +10%)").setValue(draft.recencyMode).onChange((value) => {
+        draft.recencyMode = value;
+      })
+    );
+    new import_obsidian12.Setting(parent).setName("\uCD5C\uC2E0\uC131 \uAE30\uC900 \uB0A0\uC9DC").setDesc("\uC218\uC815 \uC2DC\uAC01 \uB610\uB294 \uD504\uB860\uD2B8\uB9E4\uD130 \uC0DD\uC131/\uB0A0\uC9DC \uC18D\uC131\uC744 \uAE30\uC900\uC73C\uB85C \uACC4\uC0B0\uD569\uB2C8\uB2E4.").addDropdown(
+      (dropdown) => dropdown.addOption("modified", "\uD30C\uC77C \uC218\uC815 \uC2DC\uAC01").addOption("created", "\uD504\uB860\uD2B8\uB9E4\uD130 \uB0A0\uC9DC \uC18D\uC131").setValue(draft.recencyDateField).onChange((value) => {
+        draft.recencyDateField = value;
+      })
+    );
+    new import_obsidian12.Setting(parent).setName("\uD504\uB860\uD2B8\uB9E4\uD130 \uB0A0\uC9DC \uC18D\uC131\uBA85").setDesc("\uAE30\uC900 \uB0A0\uC9DC\uAC00 \uD504\uB860\uD2B8\uB9E4\uD130\uC77C \uB54C \uC6B0\uC120 \uCC38\uC870\uD560 \uC18D\uC131 \uC774\uB984\uC785\uB2C8\uB2E4 (\uAE30\uBCF8: created).").addText(
+      (text) => text.setPlaceholder("created").setValue(draft.recencyCreatedProp).onChange((value) => {
+        draft.recencyCreatedProp = value.trim() || "created";
+      })
+    );
+    new import_obsidian12.Setting(parent).setName("\uBCC4\uCE6D \uB3D9\uC758\uC5B4 \uD655\uC7A5").setDesc(
+      "\uB178\uD2B8 \uBCC4\uCE6D(aliases)\uC774 \uC720\uC77C\uD558\uACE0 \uBE48\uB3C4\uAC00 \uB0AE\uC740(10% \uC774\uD558) \uACBD\uC6B0 \uAC80\uC0C9\uC5B4\uB97C \uD655\uC7A5\uD569\uB2C8\uB2E4. \uB2E4\uBB38\uC11C \uC7AC\uD604\uC728 \uD5A5\uC0C1\uC5D0 \uC720\uB9AC\uD558\uBA70 \uAE30\uBCF8\uAC12\uC740 \uB054(\uC120\uD0DD)\uC785\uB2C8\uB2E4."
+    ).addToggle(
+      (toggle) => toggle.setValue(draft.synonymExpansion).onChange((value) => {
+        draft.synonymExpansion = value;
       })
     );
   }
@@ -11078,6 +11185,120 @@ function fallbackCopyText(text, notify) {
   return ok;
 }
 
+// src/search-filter-hints.ts
+var FILTER_HINT_CHIPS = [
+  { label: "#\uD0DC\uADF8", insert: "#", description: "\uD0DC\uADF8 \uD544\uD130 (\uC608: #\uC810\uAC80)" },
+  { label: "path:\uD3F4\uB354", insert: "path:", description: "\uACBD\uB85C \uD544\uD130 (\uC608: path:\uD68C\uC758)" },
+  { label: "[\uC18D\uC131:\uAC12]", insert: "[", description: "\uD504\uB860\uD2B8\uB9E4\uD130 \uD544\uD130 (\uC608: [\uC0C1\uD0DC:\uC9C4\uD589\uC911], [\uBE44\uC6A9>100])" },
+  { label: "after:", insert: "after:", description: "\uB0A0\uC9DC \uC774\uD6C4 (\uC608: after:2026-01-01)" },
+  { label: "before:", insert: "before:", description: "\uB0A0\uC9DC \uC774\uC804 (\uC608: before:2026-12-31)" },
+  { label: "-\uC81C\uC678\uC5B4", insert: "-", description: "\uD2B9\uC815 \uB2E8\uC5B4\uAC00 \uD3EC\uD568\uB41C \uBB38\uC11C \uC81C\uC678" }
+];
+function collectFilterVocabulary(app) {
+  const tags = /* @__PURE__ */ new Set();
+  try {
+    const cache = app?.metadataCache;
+    const rawTags = cache?.getTags?.();
+    if (rawTags && typeof rawTags === "object") {
+      for (const key of Object.keys(rawTags)) {
+        const clean = key.replace(/^#/, "").trim();
+        if (clean) tags.add(clean);
+      }
+    }
+  } catch {
+  }
+  const folders = /* @__PURE__ */ new Set();
+  try {
+    const vault = app?.vault;
+    const allFiles = vault?.getAllLoadedFiles?.();
+    if (Array.isArray(allFiles)) {
+      for (const item of allFiles) {
+        if (item && Array.isArray(item.children) && typeof item.path === "string") {
+          const norm = item.path.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+          if (norm && norm !== "." && !norm.startsWith(".obsidian")) {
+            folders.add(norm);
+          }
+        }
+      }
+    }
+  } catch {
+  }
+  return {
+    tags: Array.from(tags).sort((a, b) => a.localeCompare(b, "ko")),
+    folders: Array.from(folders).sort((a, b) => a.localeCompare(b, "ko"))
+  };
+}
+function getFilterSuggestions(query, caret, vocab, limit = 8) {
+  const safeCaret = Math.max(0, Math.min(caret, query.length));
+  const before = query.slice(0, safeCaret);
+  const tokenMatch = /(?:^|\s)([^\s]*)$/.exec(before);
+  if (!tokenMatch) return [];
+  const token = tokenMatch[1] ?? "";
+  const start = safeCaret - token.length;
+  if (token.startsWith("#")) {
+    const needle = token.slice(1).toLowerCase();
+    return vocab.tags.filter((t) => !needle || t.toLowerCase().includes(needle)).slice(0, limit).map((t) => ({
+      label: `#${t}`,
+      replacement: `#${t} `,
+      start,
+      end: safeCaret
+    }));
+  }
+  if (token.toLowerCase().startsWith("path:")) {
+    const needle = token.slice(5).replace(/^["']/, "").toLowerCase();
+    return vocab.folders.filter((f) => !needle || f.toLowerCase().includes(needle)).slice(0, limit).map((f) => ({
+      label: `path:${f}`,
+      replacement: f.includes(" ") ? `path:"${f}" ` : `path:${f} `,
+      start,
+      end: safeCaret
+    }));
+  }
+  if (token.toLowerCase().startsWith("tag:")) {
+    const needle = token.slice(4).replace(/^["'#]/, "").toLowerCase();
+    return vocab.tags.filter((t) => !needle || t.toLowerCase().includes(needle)).slice(0, limit).map((t) => ({
+      label: `tag:${t}`,
+      replacement: `tag:${t} `,
+      start,
+      end: safeCaret
+    }));
+  }
+  if (token === "[" || /^\[[^\]]*$/.test(token)) {
+    const inner = token.slice(1).toLowerCase();
+    const examples = [
+      "[\uC0C1\uD0DC:\uC9C4\uD589\uC911]",
+      "[\uC0C1\uD0DC:\uC885\uACB0]",
+      "[\uC5C5\uCCB4:\uC774\uB984]",
+      "[\uAE08\uC561>1000000]",
+      "[\uC5F0\uB3C4=2026]"
+    ];
+    return examples.filter((ex) => !inner || ex.toLowerCase().includes(inner)).slice(0, limit).map((ex) => ({
+      label: ex,
+      replacement: `${ex} `,
+      start,
+      end: safeCaret
+    }));
+  }
+  if (token.toLowerCase() === "after:" || token.toLowerCase() === "before:") {
+    const prefix = token.toLowerCase();
+    const year = (/* @__PURE__ */ new Date()).getFullYear();
+    const samples = [`${year}-01-01`, `${year - 1}-01-01`, `${year}-06-01`];
+    return samples.map((d) => ({
+      label: `${prefix}${d}`,
+      replacement: `${prefix}${d} `,
+      start,
+      end: safeCaret
+    }));
+  }
+  return [];
+}
+function applyFilterSuggestion(query, suggestion) {
+  const value = query.slice(0, suggestion.start) + suggestion.replacement + query.slice(suggestion.end);
+  return {
+    value,
+    caret: suggestion.start + suggestion.replacement.length
+  };
+}
+
 // src/search-modal.ts
 var VaultSearchModal = class extends import_obsidian15.Modal {
   constructor(owner, initialQuery = "") {
@@ -11086,20 +11307,31 @@ var VaultSearchModal = class extends import_obsidian15.Modal {
     this.initialQuery = initialQuery;
   }
   inputEl;
+  suggestionsEl;
   statusEl;
   actionsBarEl;
   resultsEl;
   resultView;
   session;
   searchApi;
+  filterVocab = { tags: [], folders: [] };
+  activeSuggestions = [];
+  activeSuggestionIndex = -1;
   onOpen() {
     this.modalEl.addClass("vault-search-modal");
     this.contentEl.empty();
     this.contentEl.createEl("h2", { text: "Vault Search" });
     this.inputEl = this.contentEl.createEl("input", {
       cls: "vault-search-input",
-      attr: { type: "search", placeholder: "\uBCFC\uD2B8 \uAC80\uC0C9", "aria-label": "Vault Search query" }
+      attr: {
+        type: "search",
+        placeholder: "\uBCFC\uD2B8 \uAC80\uC0C9 (#\uD0DC\uADF8, path:\uD3F4\uB354, [\uC18D\uC131:\uAC12], after:YYYY-MM-DD, -\uC81C\uC678\uC5B4)",
+        "aria-label": "Vault Search query"
+      }
     });
+    this.filterVocab = collectFilterVocabulary(this.owner.app);
+    this.suggestionsEl = this.contentEl.createDiv({ cls: "vault-search-filter-suggestions" });
+    this.renderFilterHintBar();
     this.statusEl = this.contentEl.createDiv({ cls: "vault-search-modal-status" });
     this.actionsBarEl = this.contentEl.createDiv({ cls: "vault-search-modal-actions" });
     this.resultsEl = this.contentEl.createDiv({ cls: "vault-search-results" });
@@ -11109,12 +11341,93 @@ var VaultSearchModal = class extends import_obsidian15.Modal {
     );
     this.searchApi = new SearchApi(this.owner);
     this.session = new SearchSession((query) => this.searchApi.search(query), (state) => this.renderState(state));
-    this.inputEl.addEventListener("input", () => this.session.setQuery(this.inputEl.value));
+    this.inputEl.addEventListener("input", () => {
+      this.refreshFilterSuggestions();
+      this.session.setQuery(this.inputEl.value);
+    });
+    this.inputEl.addEventListener("keydown", (event) => this.handleInputKeydown(event));
     this.inputEl.value = this.initialQuery;
     this.renderBackendStatus(this.owner.backend.status);
     this.session.setQuery(this.initialQuery);
     this.inputEl.focus();
     this.inputEl.setSelectionRange(this.inputEl.value.length, this.inputEl.value.length);
+  }
+  renderFilterHintBar() {
+    const bar = this.contentEl.createDiv({ cls: "vault-search-filter-hints" });
+    for (const chip of FILTER_HINT_CHIPS) {
+      const btn = bar.createEl("button", {
+        text: chip.label,
+        cls: "vault-search-filter-chip",
+        attr: { type: "button", title: chip.description }
+      });
+      btn.addEventListener("click", () => {
+        const cur = this.inputEl.value;
+        const spacer = cur && !cur.endsWith(" ") ? " " : "";
+        this.inputEl.value = `${cur}${spacer}${chip.insert}`;
+        const end = this.inputEl.value.length;
+        this.inputEl.focus();
+        this.inputEl.setSelectionRange(end, end);
+        this.refreshFilterSuggestions();
+        this.session.setQuery(this.inputEl.value);
+      });
+    }
+  }
+  refreshFilterSuggestions() {
+    const caret = this.inputEl.selectionStart ?? this.inputEl.value.length;
+    this.activeSuggestions = getFilterSuggestions(
+      this.inputEl.value,
+      caret,
+      this.filterVocab
+    );
+    this.activeSuggestionIndex = this.activeSuggestions.length > 0 ? 0 : -1;
+    this.renderFilterSuggestions();
+  }
+  renderFilterSuggestions() {
+    this.suggestionsEl.empty();
+    if (this.activeSuggestions.length === 0) return;
+    this.activeSuggestions.forEach((suggestion, index) => {
+      const item = this.suggestionsEl.createEl("button", {
+        text: suggestion.label,
+        cls: index === this.activeSuggestionIndex ? "vault-search-filter-suggestion is-active" : "vault-search-filter-suggestion",
+        attr: { type: "button" }
+      });
+      item.addEventListener("mousedown", (event) => {
+        event.preventDefault();
+        this.pickSuggestion(suggestion);
+      });
+    });
+  }
+  pickSuggestion(suggestion) {
+    const next = applyFilterSuggestion(this.inputEl.value, suggestion);
+    this.inputEl.value = next.value;
+    this.inputEl.focus();
+    this.inputEl.setSelectionRange(next.caret, next.caret);
+    this.activeSuggestions = [];
+    this.activeSuggestionIndex = -1;
+    this.renderFilterSuggestions();
+    this.session.setQuery(this.inputEl.value);
+  }
+  handleInputKeydown(event) {
+    if (this.activeSuggestions.length === 0) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      this.activeSuggestionIndex = (this.activeSuggestionIndex + 1) % this.activeSuggestions.length;
+      this.renderFilterSuggestions();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      this.activeSuggestionIndex = (this.activeSuggestionIndex - 1 + this.activeSuggestions.length) % this.activeSuggestions.length;
+      this.renderFilterSuggestions();
+    } else if (event.key === "Tab" || event.key === "Enter") {
+      const picked = this.activeSuggestions[this.activeSuggestionIndex] ?? this.activeSuggestions[0];
+      if (picked) {
+        event.preventDefault();
+        this.pickSuggestion(picked);
+      }
+    } else if (event.key === "Escape") {
+      this.activeSuggestions = [];
+      this.activeSuggestionIndex = -1;
+      this.renderFilterSuggestions();
+    }
   }
   onClose() {
     this.session?.dispose();
@@ -14119,17 +14432,6 @@ function normalizeVerificationStatus(raw) {
   if (s === "draft" || s === "reviewed" || s === "verified") return s;
   return "unknown";
 }
-function readObsidianUserIgnoreFilters(app) {
-  try {
-    const vault = app.vault;
-    const filters = vault.getConfig?.("userIgnoreFilters");
-    if (Array.isArray(filters)) {
-      return filters.filter((f) => typeof f === "string" && Boolean(f.trim()));
-    }
-  } catch {
-  }
-  return [];
-}
 var LLM_WIKI_CONFIG_PATH = "9_System/scripts/llm-wiki/config.json";
 var llmWikiExcludeCache = /* @__PURE__ */ new WeakMap();
 async function loadLlmWikiExcludePatterns(app, forceRefresh = false) {
@@ -14171,22 +14473,7 @@ async function loadLlmWikiExcludePatterns(app, forceRefresh = false) {
   return patterns;
 }
 function getEffectiveExcludeGlobs(app, excludeGlobs) {
-  const expanded = [];
-  for (const pattern of readObsidianUserIgnoreFilters(app)) {
-    const raw = pattern.trim();
-    if (!raw) continue;
-    if (/^\/(.+)\/([gimsuy]*)$/.test(raw)) {
-      expanded.push(raw);
-      continue;
-    }
-    const norm = raw.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-    if (!norm) continue;
-    if (norm.includes("*") || norm.includes("?")) {
-      expanded.push(norm);
-    } else {
-      expanded.push(norm, `${norm}/**`);
-    }
-  }
+  const expanded = expandObsidianIgnoreFilters(app);
   const llmWikiExcludes = app && typeof app === "object" ? llmWikiExcludeCache.get(app) ?? [] : [];
   const merged = [];
   const seen = /* @__PURE__ */ new Set();
@@ -18422,7 +18709,7 @@ var VaultSearchPlugin = class extends import_obsidian22.Plugin {
     const desktop = new BackendManager(
       vaultPath,
       pluginDir,
-      () => this.settings,
+      () => this.effectiveBackendSettings(this.settings),
       (status) => this.handleStatus(status),
       this.manifest.version,
       () => providerEnvironment(this.app),
@@ -18546,6 +18833,17 @@ var VaultSearchPlugin = class extends import_obsidian22.Plugin {
     this.clearRecoveryTimers();
     if (this.backend) void this.backend.stop(true);
   }
+  effectiveBackendSettings(settings) {
+    if (!settings.honorIgnoredFolders) return settings;
+    return {
+      ...settings,
+      excludeGlobs: mergeExcludeGlobs(
+        this.app,
+        settings.excludeGlobs || [],
+        true
+      )
+    };
+  }
   clearRecoveryTimers() {
   }
   async loadSettings() {
@@ -18574,6 +18872,15 @@ var VaultSearchPlugin = class extends import_obsidian22.Plugin {
       String(this.settings.mobileSearchBackend)
     )) {
       this.settings.mobileSearchBackend = "auto";
+    }
+    if (!["off", "default", "high"].includes(String(this.settings.recencyMode))) {
+      this.settings.recencyMode = "off";
+    }
+    if (!["modified", "created"].includes(String(this.settings.recencyDateField))) {
+      this.settings.recencyDateField = "modified";
+    }
+    if (typeof this.settings.recencyCreatedProp !== "string" || !this.settings.recencyCreatedProp.trim()) {
+      this.settings.recencyCreatedProp = "created";
     }
     this.settings.answerModel = migrateModelId(
       String(this.settings.answerModel || DEFAULT_SETTINGS.answerModel),
@@ -18989,7 +19296,7 @@ var VaultSearchPlugin = class extends import_obsidian22.Plugin {
     }
     const desktop = this.getDesktopBackend();
     if (desktop && desktop.status.state !== "stopped") {
-      await desktop.call("apply_search_config", hotConfig(this.settings), 3e4).catch(() => void 0);
+      await desktop.call("apply_search_config", hotConfig(this.effectiveBackendSettings(this.settings)), 3e4).catch(() => void 0);
     }
     for (const view of this.aiSearchViews) view.refreshModelSelector();
     this.dashboardViews?.forEach((view) => view.refreshModelSelector());
@@ -19040,7 +19347,7 @@ var VaultSearchPlugin = class extends import_obsidian22.Plugin {
     }
     const desktop = this.getDesktopBackend();
     if (desktop && desktop.status.state !== "stopped") {
-      await desktop.call("apply_search_config", hotConfig(this.settings), 3e4).catch(() => void 0);
+      await desktop.call("apply_search_config", hotConfig(this.effectiveBackendSettings(this.settings)), 3e4).catch(() => void 0);
     }
     for (const view of this.aiSearchViews) view.refreshModelSelector();
     this.dashboardViews?.forEach((view) => view.refreshModelSelector());
@@ -19099,7 +19406,7 @@ var VaultSearchPlugin = class extends import_obsidian22.Plugin {
     }
     const desktop = this.getDesktopBackend();
     if (desktop && desktop.status.state !== "stopped") {
-      await desktop.call("apply_search_config", hotConfig(this.settings), 3e4).catch(() => void 0);
+      await desktop.call("apply_search_config", hotConfig(this.effectiveBackendSettings(this.settings)), 3e4).catch(() => void 0);
     }
     for (const view of this.aiSearchViews) view.refreshModelSelector();
     this.dashboardViews?.forEach((view) => view.refreshModelSelector());
@@ -19241,7 +19548,10 @@ var VaultSearchPlugin = class extends import_obsidian22.Plugin {
         this.settings = next;
         await this.saveSettings();
         if (desktop.status.state !== "stopped") {
-          await desktop.call("apply_search_config", hotConfig(next));
+          await desktop.call(
+            "apply_search_config",
+            hotConfig(this.effectiveBackendSettings(next))
+          );
           if (impact === "scope" && this.isReady())
             await desktop.call("reconcile", { mode: "fast" }, 6e5);
         }
