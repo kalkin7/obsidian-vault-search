@@ -388,6 +388,15 @@ def test_limited_fuzzy_ed1_and_unspaced_prefix_navigation(tmp_path: Path):
     assert res_prefix[0]["file_path"] == "2_Notes/지하주차장도색계획.md"
 
 
+def test_paragraph_cooccurrence_rerank_promotes_dense_fact_paragraph(tmp_path: Path):
+    from vault_search.search import _best_paragraph_coverage
+
+    text = "일반 서론 단락입니다.\n\n법령 기준 과태료 납부 기한 산정 세부 조항."
+    cov = _best_paragraph_coverage(text, ["법령", "기준", "과태료", "납부", "기한"])
+    assert cov == 1.0
+    assert _best_paragraph_coverage(text, ["법령", "기준"]) == 0.0  # < min_tokens=4
+
+
 def test_title_channel_can_add_file_outside_body_vector(tmp_path: Path):
     cfg = config(tmp_path, vector_top_k=1, bm25_top_k=30, final_top_k=10)
     connection = init_db(cfg.db_path)

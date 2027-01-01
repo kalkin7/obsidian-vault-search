@@ -54,6 +54,28 @@ _NAV_FUZZY_EXACT_BONUS = 0.045
 _NAV_SUBSTRING_BONUS = 0.025
 _NAV_PROPERTY_PARTIAL_BONUS = 0.03
 
+# Paragraph-level co-occurrence rerank signal (helps dense unique_fact paragraphs)
+_PARA_RERANK_TOP_N = 40
+_PARA_COOCCUR_MIN_TOKENS = 4
+_PARA_COOCCUR_MIN_RATIO = 0.85
+_PARA_COOCCUR_MAX_BONUS = 0.008
+
+
+def _best_paragraph_coverage(content: str, query_tokens: list[str]) -> float:
+    """Return max fraction of distinct query tokens co-occurring in a single paragraph."""
+    unique_tokens = [t for t in dict.fromkeys(query_tokens) if len(t) >= 2]
+    if len(unique_tokens) < _PARA_COOCCUR_MIN_TOKENS or not content:
+        return 0.0
+    paragraphs = [p.strip().casefold() for p in re.split(r"\r?\n\s*\r?\n", content) if p.strip()]
+    if not paragraphs:
+        return 0.0
+    best_hits = 0
+    for para in paragraphs:
+        hits = sum(1 for tok in unique_tokens if tok in para)
+        if hits > best_hits:
+            best_hits = hits
+    return best_hits / len(unique_tokens)
+
 
 def _is_edit_distance_one(a: str, b: str) -> bool:
     """Return True iff Levenshtein distance between `a` and `b` is exactly 1."""
@@ -344,6 +366,30 @@ class SearchEngine:
                         score += _NAV_SUBSTRING_BONUS
                     boosted.append((cid, score))
                 ranked = sorted(boosted, key=lambda item: (-item[1], item[0]))
+
+            # Gentle paragraph-level co-occurrence boost among top RRF candidates
+            if len(set(effective_query_tokens)) >= _PARA_COOCCUR_MIN_TOKENS and ranked:
+                top_cids = [cid for cid, _s in ranked[:_PARA_RERANK_TOP_N]]
+                ph_p = ",".join("?" for _ in top_cids)
+                content_map = {
+                    int(r[0]): str(r[1])
+                    for r in connection.execute(
+                        f"SELECT id, content FROM chunks WHERE id IN ({ph_p})", top_cids
+                    ).fetchall()
+                }
+                reranked: list[tuple[int, float]] = []
+                changed = False
+                for idx, (cid, score) in enumerate(ranked):
+                    if idx < _PARA_RERANK_TOP_N and cid not in nav_kind_by_chunk:
+                        cov = _best_paragraph_coverage(
+                            content_map.get(cid, ""), effective_query_tokens
+                        )
+                        if cov >= _PARA_COOCCUR_MIN_RATIO:
+                            score += _PARA_COOCCUR_MAX_BONUS * cov
+                            changed = True
+                    reranked.append((cid, score))
+                if changed:
+                    ranked = sorted(reranked, key=lambda item: (-item[1], item[0]))
 
             candidate_ids = [chunk_id for chunk_id, _score in ranked]
             placeholders = ",".join("?" for _ in candidate_ids)
