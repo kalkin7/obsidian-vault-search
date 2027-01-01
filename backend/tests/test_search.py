@@ -397,6 +397,67 @@ def test_paragraph_cooccurrence_rerank_promotes_dense_fact_paragraph(tmp_path: P
     assert _best_paragraph_coverage(text, ["법령", "기준"]) == 0.0  # < min_tokens=4
 
 
+def test_smart_open_line_and_semantic_snippet():
+    from vault_search.search import _compute_open_line, _select_semantic_snippet
+
+    # Whole-note/nav/file matches open at line 1
+    assert _compute_open_line(25, is_nav_match=True, has_lexical_body_or_heading=True, has_file_match=True, bm25_rank=1, file_rank=1) == 1
+    assert _compute_open_line(25, is_nav_match=False, has_lexical_body_or_heading=False, has_file_match=True, bm25_rank=-1, file_rank=1) == 1
+    assert _compute_open_line(2, is_nav_match=False, has_lexical_body_or_heading=True, has_file_match=False, bm25_rank=1, file_rank=-1) == 1
+    # Section-specific hit jumps to start_line
+    assert _compute_open_line(42, is_nav_match=False, has_lexical_body_or_heading=True, has_file_match=False, bm25_rank=1, file_rank=-1) == 42
+
+    # Lexical snippet selects matching sentence window
+    content = "# 개요\n일반 소개 문장입니다.\n\n- 핵심: 전기차 충전기 설치 완료 2026년 7월.\n후속 관리 계획."
+    assert "전기차 충전기" in _select_semantic_snippet(content, ["전기차", "충전기"])
+    # Pure semantic snippet strips markdown noise cleanly
+    pure_sem = _select_semantic_snippet("# 제목\n---\n|---|---|\n지하주차장 바닥 에폭시 보수 견적 검토 완료.", ["도색"])
+    assert "지하주차장 바닥 에폭시 보수" in pure_sem
+
+
+def test_vector_zscore_noise_cutoff_filters_low_z_vector_only(tmp_path: Path):
+    import vault_search.search as vs_search
+
+    cfg = config(tmp_path, vector_top_k=10, bm25_top_k=10, final_top_k=10)
+    connection = init_db(cfg.db_path)
+    try:
+        id_lex = insert_chunk(connection, "lex.md", 0, "전기차 충전기 설치", ["전기차", "충전기"])
+        id_noise = insert_chunk(connection, "noise.md", 0, "전혀 무관한 요리 레시피", ["요리", "레시피"])
+        upsert_file_fields(connection, "lex.md", ["전기차"], [], [], [], [])
+        upsert_file_fields(connection, "noise.md", ["요리"], [], [], [], [])
+        upsert_file_state(connection, "lex.md", "h1", 1, 0, 0)
+        upsert_file_state(connection, "noise.md", "h2", 1, 0, 0)
+        connection.commit()
+    finally:
+        connection.close()
+
+    model = ModelManager(cfg)
+    model.load()
+    vector_index = _build_usearch(cfg, model, [id_lex, id_noise], ["전기차 충전기 설치", "전혀 무관한 요리 레시피"])
+    metadata = build_metadata(cfg, model.dimension, cfg.vector_path, len(vector_index), None)
+    write_metadata(cfg.metadata_path, metadata)
+    connection = sqlite3.connect(str(cfg.db_path))
+    try:
+        write_index_metadata(connection, metadata)
+        connection.commit()
+    finally:
+        connection.close()
+
+    engine = SearchEngine(cfg, model, None)  # type: ignore[arg-type]
+    # Inject synthetic background stats with high mean so noise.md vector-only z < 1.0
+    stat = cfg.vector_path.stat()
+    engine._vec_bg_cache_key = (str(cfg.vector_path), stat.st_size, stat.st_mtime_ns)
+    engine._vec_bg_stats = (0.95, 0.05)
+
+    results = engine.search("전기차", top_k=10, verbose=True)
+    paths = [r["file_path"] for r in results]
+    assert "lex.md" in paths
+    assert "noise.md" not in paths
+    assert results[0]["open_line"] == 1
+    assert "snippet" in results[0]
+    assert vs_search._VECTOR_NOISE_Z_THRESHOLD == 1.0
+
+
 def test_title_channel_can_add_file_outside_body_vector(tmp_path: Path):
     cfg = config(tmp_path, vector_top_k=1, bm25_top_k=30, final_top_k=10)
     connection = init_db(cfg.db_path)

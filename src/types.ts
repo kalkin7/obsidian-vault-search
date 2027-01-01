@@ -265,6 +265,8 @@ export interface SearchResult {
   content: string;
   heading_path?: string[];
   start_line?: number;
+  open_line?: number;
+  snippet?: string;
   channels?: string[];
   expanded?: boolean;
   source?: "wiki_sources";

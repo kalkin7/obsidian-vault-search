@@ -6,7 +6,8 @@ export interface SearchResultLocation {
 }
 
 export function resultLocation(result: SearchResult): SearchResultLocation {
-  return { path: result.file_path, line: Math.max(1, result.start_line ?? 1) };
+  const line = result.open_line ?? result.start_line ?? 1;
+  return { path: result.file_path, line: Math.max(1, line) };
 }
 
 export class SearchResultView {
@@ -35,7 +36,8 @@ export class SearchResultView {
       }
       const heading = result.heading_path?.filter(Boolean).join(" › ");
       if (heading) item.createDiv({ cls: "vault-search-result-heading", text: heading });
-      item.createDiv({ cls: "vault-search-result-snippet", text: result.content.replace(/\s+/g, " ").trim() });
+      const preview = (result.snippet || result.content).replace(/\s+/g, " ").trim();
+      item.createDiv({ cls: "vault-search-result-snippet", text: preview });
       item.addEventListener("click", () => void this.openResult(location));
     }
   }

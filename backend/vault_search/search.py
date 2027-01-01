@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 import re
 import sqlite3
 import unicodedata
@@ -9,6 +10,8 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+import numpy as np
 
 from .config import SearchConfig
 from .document_fields import normalize_nav_key
@@ -59,6 +62,78 @@ _PARA_RERANK_TOP_N = 40
 _PARA_COOCCUR_MIN_TOKENS = 4
 _PARA_COOCCUR_MIN_RATIO = 0.85
 _PARA_COOCCUR_MAX_BONUS = 0.008
+
+# Corpus background z-score calibration (suppresses low-z vector-only noise tails)
+_VECTOR_BG_SAMPLE_KEYS = 256
+_VECTOR_BG_SAMPLE_PAIRS = 1000
+_VECTOR_BG_MIN_PAIRS = 20
+_VECTOR_NOISE_Z_THRESHOLD = 1.0
+
+_SNIPPET_MAX_CHARS = 240
+_MARKDOWN_NOISE_RE = re.compile(r"^\s*(?:#{1,6}\s+|[-*+]\s+\[[ xX]\]\s*|[-*+]\s+|\d+[.)]\s+|>\s*)")
+
+
+def _select_semantic_snippet(
+    content: str, query_tokens: list[str], max_chars: int = _SNIPPET_MAX_CHARS
+) -> str:
+    """Pick the most relevant sentence/line window for lexical or pure-semantic hits."""
+    raw = (content or "").strip()
+    if not raw:
+        return ""
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    cleaned_lines = [
+        _MARKDOWN_NOISE_RE.sub("", ln).strip() for ln in lines
+    ]
+    candidates = [ln for ln in cleaned_lines if ln] or lines
+    q_unique = [t.casefold() for t in dict.fromkeys(query_tokens) if len(t) >= 2]
+
+    if q_unique:
+        best_idx = -1
+        best_score = 0
+        for idx, line in enumerate(candidates):
+            low = line.casefold()
+            hits = sum(1 for tok in q_unique if tok in low)
+            if hits > best_score:
+                best_score = hits
+                best_idx = idx
+        if best_idx >= 0:
+            window = candidates[best_idx]
+            if len(window) < max_chars // 2 and best_idx + 1 < len(candidates):
+                window = f"{window} {candidates[best_idx + 1]}"
+            return window[:max_chars].strip()
+
+    # Pure semantic match (zero lexical token overlap): select cleanest substantive lines
+    substantive = [
+        ln for ln in candidates
+        if len(ln) >= 12 and not re.fullmatch(r"[\|\-\s:=]+", ln)
+    ]
+    chosen = substantive if substantive else candidates
+    joined = " ".join(chosen[:3])
+    return re.sub(r"\s+", " ", joined)[:max_chars].strip()
+
+
+def _compute_open_line(
+    start_line: int,
+    *,
+    is_nav_match: bool,
+    has_lexical_body_or_heading: bool,
+    has_file_match: bool,
+    bm25_rank: int,
+    file_rank: int,
+) -> int:
+    """Open whole-note/file-level matches at line 1; jump to start_line when a section leads."""
+    safe_line = max(1, int(start_line or 1))
+    if safe_line <= 3:
+        return 1
+    if is_nav_match:
+        return 1
+    if has_file_match and not has_lexical_body_or_heading:
+        return 1
+    if has_file_match and file_rank == 1 and (bm25_rank < 0 or bm25_rank > 5):
+        return 1
+    return safe_line
 
 
 def _best_paragraph_coverage(content: str, query_tokens: list[str]) -> float:
@@ -219,6 +294,8 @@ class SearchEngine:
         self._avg_stats: tuple[int, float, float, float, float, float, float, float] | None = None
         self._vocab_cache_key: tuple[str, int, int] | None = None
         self._vocab_cache: tuple[str, ...] = ()
+        self._vec_bg_cache_key: tuple[str, int, int] | None = None
+        self._vec_bg_stats: tuple[float, float] | None = None
 
     def search(
         self,
@@ -300,14 +377,38 @@ class SearchEngine:
             keys = matches.keys
             if getattr(keys, "ndim", 1) > 1:
                 keys = keys[0]
+            distances = getattr(matches, "distances", None)
+            if distances is not None and getattr(distances, "ndim", 1) > 1:
+                distances = distances[0]
             vector_ids = [int(key) for key in keys]
+            vector_cos_by_id: dict[int, float] = {}
+            if distances is not None:
+                for raw_key, raw_dist in zip(keys, distances):
+                    cos = 1.0 - float(raw_dist)
+                    if math.isfinite(cos):
+                        vector_cos_by_id[int(raw_key)] = cos
+            bg_stats = self._get_vector_bg_stats(connection, vector_index)
 
             if self.config.title_rrf_weight > 0:
                 vector_ids = _coalesce_file_candidates(connection, file_ids, vector_ids)
+                if vector_cos_by_id and file_ids:
+                    # Keep highest cosine similarity per coalesced representative ID
+                    raw_keys = [int(k) for k in keys]
+                    for raw_k, coal_k in zip(raw_keys, vector_ids):
+                        if raw_k in vector_cos_by_id:
+                            prev = vector_cos_by_id.get(coal_k)
+                            val = vector_cos_by_id[raw_k]
+                            if prev is None or val > prev:
+                                vector_cos_by_id[coal_k] = val
             vector_rank = {
                 chunk_id: rank
                 for rank, chunk_id in enumerate(dict.fromkeys(vector_ids), 1)
             }
+            vector_z_by_id: dict[int, float] = {}
+            if bg_stats is not None:
+                bg_mean, bg_std = bg_stats
+                for cid, cos in vector_cos_by_id.items():
+                    vector_z_by_id[cid] = (cos - bg_mean) / bg_std
 
             bm25f_candidates = list(
                 dict.fromkeys([*bm25_ids, *heading_ids, *file_ids, *vector_ids])
@@ -407,6 +508,25 @@ class SearchEngine:
                 ).fetchall()
             }
 
+            # Corpus z-score noise cutoff: filter pure vector-only tail hits below threshold
+            if vector_z_by_id and ranked:
+                filtered_ranked: list[tuple[int, float]] = []
+                for cid, score in ranked:
+                    ch_set = sources.get(cid, set())
+                    is_vector_only = (
+                        ch_set == {"vector"}
+                        and cid not in bm25_rank
+                        and cid not in heading_rank
+                        and cid not in file_rank
+                        and cid not in nav_kind_by_chunk
+                    )
+                    if is_vector_only and cid in vector_z_by_id:
+                        if vector_z_by_id[cid] < _VECTOR_NOISE_Z_THRESHOLD:
+                            continue
+                    filtered_ranked.append((cid, score))
+                if filtered_ranked:
+                    ranked = filtered_ranked
+
             requested = max(1, int(top_k or self.config.final_top_k))
             selected = select_diverse(
                 ranked, rows, requested, self.config.max_chunks_per_file
@@ -414,6 +534,17 @@ class SearchEngine:
             results: list[dict[str, Any]] = []
             for chunk_id, score in selected:
                 file_path, content, heading_path, start_line = rows[chunk_id]
+                open_line = _compute_open_line(
+                    start_line,
+                    is_nav_match=chunk_id in nav_kind_by_chunk,
+                    has_lexical_body_or_heading=(
+                        chunk_id in bm25_rank or chunk_id in heading_rank
+                    ),
+                    has_file_match=chunk_id in file_rank,
+                    bm25_rank=bm25_rank.get(chunk_id, -1),
+                    file_rank=file_rank.get(chunk_id, -1),
+                )
+                snippet = _select_semantic_snippet(content, effective_query_tokens)
                 entry: dict[str, Any] = {
                     "rank": len(results) + 1,
                     "file_path": file_path,
@@ -421,6 +552,8 @@ class SearchEngine:
                     "content": content,
                     "heading_path": heading_path,
                     "start_line": start_line,
+                    "open_line": open_line,
+                    "snippet": snippet,
                 }
                 if verbose:
                     result_channels = set(sources.get(chunk_id, set()))
@@ -442,6 +575,8 @@ class SearchEngine:
                     entry["file_rank"] = file_rank.get(chunk_id, -1)
                     entry["vector_rank"] = vector_rank.get(chunk_id, -1)
                     entry["title_rank"] = file_rank.get(chunk_id, -1)
+                    if chunk_id in vector_z_by_id:
+                        entry["vector_z"] = round(vector_z_by_id[chunk_id], 3)
                     contributions: dict[str, float] = {}
                     if chunk_id in bm25f_rank:
                         contributions["bm25f"] = round(
@@ -921,6 +1056,66 @@ class SearchEngine:
 
         scored.sort(key=lambda item: (-item[1], item[0]))
         return [cid for cid, _score in scored]
+
+    def _get_vector_bg_stats(
+        self, connection: sqlite3.Connection, vector_index: Any
+    ) -> tuple[float, float] | None:
+        """Compute deterministic background cosine (mean, std) over non-same-file chunk pairs."""
+        try:
+            stat = self.config.vector_path.stat()
+            cache_key = (str(self.config.vector_path), stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            cache_key = None
+        if cache_key is not None and cache_key == self._vec_bg_cache_key:
+            return self._vec_bg_stats
+
+        stats: tuple[float, float] | None = None
+        try:
+            rows = connection.execute(
+                "SELECT id, file_path FROM chunks WHERE lexical_only = 0 ORDER BY id"
+            ).fetchall()
+            if len(rows) >= 12:
+                rng = random.Random(20270101)
+                sampled = (
+                    rng.sample(rows, _VECTOR_BG_SAMPLE_KEYS)
+                    if len(rows) > _VECTOR_BG_SAMPLE_KEYS
+                    else list(rows)
+                )
+                sample_ids = [int(r[0]) for r in sampled]
+                sample_files = [str(r[1]) for r in sampled]
+                raw_vecs = vector_index.get(sample_ids)
+                if raw_vecs is not None:
+                    mat = np.asarray(raw_vecs, dtype=np.float32)
+                    if mat.ndim == 2 and mat.shape[0] == len(sample_ids):
+                        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+                        valid_mask = (norms[:, 0] > 1e-8) & np.all(np.isfinite(mat), axis=1)
+                        valid_indices = [i for i, ok in enumerate(valid_mask) if ok]
+                        if len(valid_indices) >= 10:
+                            mat = mat / np.where(norms > 1e-8, norms, 1.0)
+                            pair_cos: list[float] = []
+                            attempts = 0
+                            max_attempts = _VECTOR_BG_SAMPLE_PAIRS * 3
+                            while len(pair_cos) < _VECTOR_BG_SAMPLE_PAIRS and attempts < max_attempts:
+                                attempts += 1
+                                i, j = rng.sample(valid_indices, 2)
+                                if sample_files[i] == sample_files[j]:
+                                    continue
+                                val = float(np.dot(mat[i], mat[j]))
+                                if math.isfinite(val):
+                                    pair_cos.append(val)
+                            if len(pair_cos) >= _VECTOR_BG_MIN_PAIRS:
+                                arr = np.asarray(pair_cos, dtype=np.float64)
+                                mean = float(arr.mean())
+                                std = float(arr.std())
+                                if math.isfinite(mean) and math.isfinite(std) and std > 1e-6:
+                                    stats = (mean, std)
+        except Exception:
+            stats = None
+
+        if cache_key is not None:
+            self._vec_bg_cache_key = cache_key
+            self._vec_bg_stats = stats
+        return stats
 
 
 def _file_candidate_ids(

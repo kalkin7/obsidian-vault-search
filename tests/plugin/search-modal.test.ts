@@ -52,6 +52,11 @@ describe("Vault search modal", () => {
     expect(resultLocation(result("Folder/note.md"))).toEqual({
       path: "Folder/note.md", line: 12
     });
+    expect(
+      resultLocation({ ...result("Folder/note.md"), open_line: 1 })
+    ).toEqual({
+      path: "Folder/note.md", line: 1
+    });
   });
 
   it("renders service failures as unavailable state", async () => {
