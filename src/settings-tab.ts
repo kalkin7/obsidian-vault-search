@@ -1858,6 +1858,16 @@ export class VaultSearchSettingTab extends PluginSettingTab {
             draft.recencyCreatedProp = value.trim() || "created";
           }),
       );
+    new Setting(parent)
+      .setName("별칭 동의어 확장")
+      .setDesc(
+        "노트 별칭(aliases)이 유일하고 빈도가 낮은(10% 이하) 경우 검색어를 확장합니다. 다문서 재현율 향상에 유리하며 기본값은 끔(선택)입니다.",
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(draft.synonymExpansion).onChange((value) => {
+          draft.synonymExpansion = value;
+        }),
+      );
   }
 
   private renderStatusCard(parent: HTMLElement, status: BackendStatus): void {

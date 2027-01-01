@@ -85,6 +85,7 @@ class SearchConfig:
     recency_mode: str = "off"
     recency_date_field: str = "modified"
     recency_created_prop: str = "created"
+    synonym_expansion: bool = False
     embedding_batch_size_cpu: int = 32
     embedding_batch_size_gpu: int = 64
     lazy_model: bool = False
@@ -517,6 +518,7 @@ def load_config(
         recency_mode=recency_mode,
         recency_date_field=recency_date_field,
         recency_created_prop=recency_created_prop,
+        synonym_expansion=bool(raw.get("synonymExpansion", False)),
         embedding_batch_size_cpu=max(1, _as_int(raw.get("embeddingBatchSizeCpu"), 32)),
         embedding_batch_size_gpu=max(1, _as_int(raw.get("embeddingBatchSizeGpu"), 64)),
         lazy_model=bool(raw.get("lazyModel", raw.get("loadPolicy") == "first-search")),

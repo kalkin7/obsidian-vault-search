@@ -102,6 +102,7 @@ export const DEFAULT_SETTINGS: VaultSearchSettings = {
   recencyMode: "off",
   recencyDateField: "modified",
   recencyCreatedProp: "created",
+  synonymExpansion: false,
   syncDebounceMs: 1500,
   autoSync: true,
   startupReconcile: true,

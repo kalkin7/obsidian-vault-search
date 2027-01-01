@@ -2277,6 +2277,8 @@ class SearchService:
         if "recencyCreatedProp" in params:
             prop_val = str(params["recencyCreatedProp"]).strip()
             self.config.recency_created_prop = prop_val or "created"
+        if "synonymExpansion" in params:
+            self.config.synonym_expansion = bool(params["synonymExpansion"])
         if "includeGlobs" in params:
             self.config.include_globs = [str(value) for value in params["includeGlobs"]]
         if "excludeGlobs" in params:

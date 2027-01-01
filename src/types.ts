@@ -96,6 +96,7 @@ export interface VaultSearchSettings {
   recencyMode: RecencyMode;
   recencyDateField: RecencyDateField;
   recencyCreatedProp: string;
+  synonymExpansion: boolean;
   syncDebounceMs: number;
   autoSync: boolean;
   startupReconcile: boolean;

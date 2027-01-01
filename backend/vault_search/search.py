@@ -8,7 +8,7 @@ import sqlite3
 import time
 import unicodedata
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -21,6 +21,7 @@ from .document_fields import normalize_nav_key
 from .index_metadata import validate_index_files
 from .model_manager import ModelManager
 from .query_filters import matches_file_filters, parse_inline_filters
+from .synonyms import build_synonym_map, expand_query_with_synonyms
 from .tokenizer import tokenize
 from .wiki_expansion import expand_wiki_sources
 
@@ -356,6 +357,8 @@ class SearchEngine:
         self._vocab_cache: tuple[str, ...] = ()
         self._vec_bg_cache_key: tuple[str, int, int] | None = None
         self._vec_bg_stats: tuple[float, float] | None = None
+        self._syn_cache_key: tuple[str, int, int] | None = None
+        self._syn_cache_map: dict[str, tuple[str, ...]] = {}
 
     def search(
         self,
@@ -438,7 +441,19 @@ class SearchEngine:
                         connection, nav_rows_for_filter, allowed_files, requested
                     )
 
-            bm25_results = self._bm25(connection, query_tokens, match_mode)
+            synonym_tokens: list[str] = []
+            if (
+                self.config.synonym_expansion
+                and match_mode == "any"
+                and query_tokens
+            ):
+                syn_map = self._load_synonym_map(connection)
+                synonym_tokens = expand_query_with_synonyms(query_tokens, syn_map)
+            lexical_query_tokens = (
+                [*query_tokens, *synonym_tokens] if synonym_tokens else query_tokens
+            )
+
+            bm25_results = self._bm25(connection, lexical_query_tokens, match_mode)
             bm25_ids = [row[0] for row in bm25_results]
             effective_query_tokens = query_tokens
             if not bm25_ids and match_mode != "phrase":
@@ -451,13 +466,18 @@ class SearchEngine:
                         effective_query_tokens = rescued_tokens
             bm25_rank = {chunk_id: rank for rank, chunk_id in enumerate(bm25_ids, 1)}
 
-            heading_results = self._heading_rows(connection, effective_query_tokens, match_mode)
+            heading_tokens_query = (
+                [*effective_query_tokens, *synonym_tokens]
+                if synonym_tokens and effective_query_tokens is query_tokens
+                else effective_query_tokens
+            )
+            heading_results = self._heading_rows(connection, heading_tokens_query, match_mode)
             heading_ids = [row[0] for row in heading_results]
             heading_rank = {
                 chunk_id: rank for rank, chunk_id in enumerate(heading_ids, 1)
             }
 
-            file_rows = self._file_rows(connection, effective_query_tokens, match_mode)
+            file_rows = self._file_rows(connection, heading_tokens_query, match_mode)
             file_ids = _file_candidate_ids(
                 connection, file_rows, [*bm25_ids, *heading_ids]
             )
@@ -510,7 +530,12 @@ class SearchEngine:
             bm25f_candidates = list(
                 dict.fromkeys([*bm25_ids, *heading_ids, *file_ids, *vector_ids])
             )
-            bm25f_ids = self._bm25f_rank(connection, effective_query_tokens, bm25f_candidates)
+            bm25f_ids = self._bm25f_rank(
+                connection,
+                effective_query_tokens,
+                bm25f_candidates,
+                synonym_tokens=synonym_tokens if effective_query_tokens is query_tokens else (),
+            )
             bm25f_rank = {chunk_id: rank for rank, chunk_id in enumerate(bm25f_ids, 1)}
 
             channels: list[tuple[str, list[int], float]] = []
@@ -1287,16 +1312,72 @@ class SearchEngine:
             self._avg_stats = stats
         return stats
 
+    def _load_synonym_map(
+        self, connection: sqlite3.Connection
+    ) -> dict[str, tuple[str, ...]]:
+        try:
+            stat = self.config.db_path.stat()
+            cache_key = (str(self.config.db_path), stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            cache_key = None
+        if cache_key is not None and cache_key == self._syn_cache_key:
+            return self._syn_cache_map
+
+        nav_rows = self._load_nav_cache(connection)
+        equiv_classes: list[list[str]] = []
+        candidate_terms: set[str] = set()
+        for row in nav_rows:
+            if not row.aliases:
+                continue
+            cls: list[str] = []
+            if row.stem_norm:
+                cls.append(row.stem_norm)
+            if row.title_norm:
+                cls.append(row.title_norm)
+            cls.extend(row.aliases)
+            if len(set(cls)) >= 2:
+                equiv_classes.append(cls)
+                for term in cls:
+                    norm = term.strip().casefold()
+                    if len(norm) >= 2:
+                        candidate_terms.add(norm)
+
+        df_counts: dict[str, int] = {}
+        if candidate_terms and _has_sqlite_table(connection, "file_fields"):
+            for bt, at in connection.execute(
+                "SELECT basename_tokens, alias_tokens FROM file_fields"
+            ).fetchall():
+                present: set[str] = set()
+                for raw in (bt, at):
+                    for tok in str(raw or "").split():
+                        t = tok.casefold()
+                        if t in candidate_terms:
+                            present.add(t)
+                for t in present:
+                    df_counts[t] = df_counts.get(t, 0) + 1
+
+        syn_map = build_synonym_map(equiv_classes, df_counts, len(nav_rows))
+        if cache_key is not None:
+            self._syn_cache_key = cache_key
+            self._syn_cache_map = syn_map
+        return syn_map
+
     def _bm25f_rank(
         self,
         connection: sqlite3.Connection,
         query_tokens: list[str],
         candidate_ids: list[int],
+        synonym_tokens: Iterable[str] = (),
     ) -> list[int]:
         """Unified BM25F scoring: combines length-normalized weighted field TFs, then saturates once per IDF."""
-        if not candidate_ids or not query_tokens:
+        syn_list = [t for t in dict.fromkeys(synonym_tokens) if t and t not in query_tokens]
+        if not candidate_ids or (not query_tokens and not syn_list):
             return []
-        q_terms = list(dict.fromkeys(query_tokens))
+        orig_terms = list(dict.fromkeys(query_tokens))
+        q_terms = [*orig_terms, *syn_list]
+        term_weights: dict[str, float] = {t: 1.0 for t in orig_terms}
+        for t in syn_list:
+            term_weights[t] = 0.5
         (
             n_chunks,
             avg_body,
@@ -1403,7 +1484,7 @@ class SearchEngine:
                 if tf > 0.0:
                     df = df_map[term]
                     idf = math.log((n_chunks - df + 0.5) / (df + 0.5) + 1.0)
-                    total += idf * (tf / (_BM25F_K1 + tf))
+                    total += term_weights[term] * idf * (tf / (_BM25F_K1 + tf))
             if total > 0.0:
                 scored.append((int(cid), total))
 
