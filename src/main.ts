@@ -15,6 +15,7 @@ import {
   type WrapperInstallResult,
 } from "./agent-integration";
 import { BackendManager } from "./backend-manager";
+import { mergeExcludeGlobs } from "./ignore-filters";
 import {
   DEFAULT_SETTINGS,
   LLM_CLIENT_USER_AGENT,
@@ -235,7 +236,7 @@ export default class VaultSearchPlugin extends Plugin {
     const desktop = new BackendManager(
       vaultPath,
       pluginDir,
-      () => this.settings,
+      () => this.effectiveBackendSettings(this.settings),
       (status) => this.handleStatus(status),
       this.manifest.version,
       () => providerEnvironment(this.app),
@@ -368,6 +369,20 @@ export default class VaultSearchPlugin extends Plugin {
     // Plugin unload must not kill a standalone daemon started by the CLI; it
     // only detaches from it (heartbeat stops, process survives).
     if (this.backend) void this.backend.stop(true);
+  }
+
+  private effectiveBackendSettings(
+    settings: VaultSearchSettings,
+  ): VaultSearchSettings {
+    if (!settings.honorIgnoredFolders) return settings;
+    return {
+      ...settings,
+      excludeGlobs: mergeExcludeGlobs(
+        this.app,
+        settings.excludeGlobs || [],
+        true,
+      ),
+    };
   }
 
   private clearRecoveryTimers(): void {
@@ -921,7 +936,7 @@ export default class VaultSearchPlugin extends Plugin {
     const desktop = this.getDesktopBackend();
     if (desktop && desktop.status.state !== "stopped") {
       await desktop
-        .call("apply_search_config", hotConfig(this.settings), 30_000)
+        .call("apply_search_config", hotConfig(this.effectiveBackendSettings(this.settings)), 30_000)
         .catch(() => undefined);
     }
     for (const view of this.aiSearchViews) view.refreshModelSelector();
@@ -984,7 +999,7 @@ export default class VaultSearchPlugin extends Plugin {
     const desktop = this.getDesktopBackend();
     if (desktop && desktop.status.state !== "stopped") {
       await desktop
-        .call("apply_search_config", hotConfig(this.settings), 30_000)
+        .call("apply_search_config", hotConfig(this.effectiveBackendSettings(this.settings)), 30_000)
         .catch(() => undefined);
     }
     for (const view of this.aiSearchViews) view.refreshModelSelector();
@@ -1064,7 +1079,7 @@ export default class VaultSearchPlugin extends Plugin {
     const desktop = this.getDesktopBackend();
     if (desktop && desktop.status.state !== "stopped") {
       await desktop
-        .call("apply_search_config", hotConfig(this.settings), 30_000)
+        .call("apply_search_config", hotConfig(this.effectiveBackendSettings(this.settings)), 30_000)
         .catch(() => undefined);
     }
     for (const view of this.aiSearchViews) view.refreshModelSelector();
@@ -1231,7 +1246,10 @@ export default class VaultSearchPlugin extends Plugin {
         // (lazy sidecar): the service applies them without the model. Scope
         // changes additionally need a ready index to reconcile.
         if (desktop.status.state !== "stopped") {
-          await desktop.call("apply_search_config", hotConfig(next));
+          await desktop.call(
+            "apply_search_config",
+            hotConfig(this.effectiveBackendSettings(next)),
+          );
           if (impact === "scope" && this.isReady())
             await desktop.call("reconcile", { mode: "fast" }, 600_000);
         }

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 from pathlib import Path, PurePosixPath
+
+_REGEX_PATTERN_RE = re.compile(r"^/(.+)/([a-zA-Z]*)$")
 
 
 def normalize_relative(path: str) -> str:
@@ -15,7 +18,18 @@ def normalize_relative(path: str) -> str:
 
 def glob_match(path: str, pattern: str) -> bool:
     path = path.replace("\\", "/").strip("/")
-    pattern = pattern.replace("\\", "/").strip("/")
+    raw_pattern = pattern.strip()
+    if not raw_pattern:
+        return False
+    regex_match = _REGEX_PATTERN_RE.match(raw_pattern)
+    if regex_match:
+        expr, raw_flags = regex_match.group(1), regex_match.group(2)
+        flags = re.IGNORECASE if ("i" in raw_flags or os.name == "nt") else 0
+        try:
+            return re.search(expr, path, flags) is not None
+        except re.error:
+            return False
+    pattern = raw_pattern.replace("\\", "/").strip("/")
     if not pattern:
         return False
     if os.name == "nt":
@@ -44,30 +58,48 @@ def matches_scope_globs(
     return included and not excluded
 
 
-def is_in_scope(path: str, include_globs: list[str], exclude_globs: list[str]) -> bool:
+def is_in_scope(
+    path: str,
+    include_globs: list[str],
+    exclude_globs: list[str],
+    index_bases: bool = False,
+) -> bool:
     rel = normalize_relative(path)
-    if not rel.lower().endswith(".md"):
+    lower = rel.lower()
+    if lower.endswith(".base"):
+        if not index_bases:
+            return False
+        return not any(glob_match(rel, pattern) for pattern in exclude_globs)
+    if not lower.endswith(".md"):
         return False
     return bool(include_globs) and matches_scope_globs(rel, include_globs, exclude_globs)
 
 
-def iter_vault_files(vault: Path, include_globs: list[str],
-                     exclude_globs: list[str]) -> list[str]:
+def iter_vault_files(
+    vault: Path,
+    include_globs: list[str],
+    exclude_globs: list[str],
+    index_bases: bool = False,
+) -> list[str]:
     vault_resolved = vault.resolve()
     files: list[str] = []
-    for file in vault.rglob("*.md"):
-        if not file.is_file():
-            continue
-        try:
-            rel = file.relative_to(vault).as_posix()
-            resolved = file.resolve()
-            resolved_rel = resolved.relative_to(vault_resolved).as_posix()
-        except (ValueError, OSError):
-            continue
-        if is_in_scope(rel, include_globs, exclude_globs) and is_in_scope(
-            resolved_rel, include_globs, exclude_globs
-        ):
-            files.append(rel)
+    patterns = ("*.md", "*.base") if index_bases else ("*.md",)
+    for glob_pat in patterns:
+        for file in vault.rglob(glob_pat):
+            if not file.is_file():
+                continue
+            try:
+                rel = file.relative_to(vault).as_posix()
+                resolved = file.resolve()
+                resolved_rel = resolved.relative_to(vault_resolved).as_posix()
+            except (ValueError, OSError):
+                continue
+            if is_in_scope(
+                rel, include_globs, exclude_globs, index_bases=index_bases
+            ) and is_in_scope(
+                resolved_rel, include_globs, exclude_globs, index_bases=index_bases
+            ):
+                files.append(rel)
     return sorted(files)
 
 

@@ -2,6 +2,7 @@
  *  Never reads file contents during initialization. */
 
 import type { App, EventRef, TAbstractFile, TFile } from "obsidian";
+import { expandObsidianIgnoreFilters } from "../ignore-filters";
 import { isSafeDashboardPath, isValidIsoDate, normalizeVaultPath } from "./contracts";
 
 export type WikiCategory =
@@ -127,21 +128,6 @@ function normalizeVerificationStatus(raw: unknown): VerificationStatus {
   return "unknown";
 }
 
-function readObsidianUserIgnoreFilters(app: App): string[] {
-  try {
-    const vault = app.vault as unknown as {
-      getConfig?: (key: string) => unknown;
-    };
-    const filters = vault.getConfig?.("userIgnoreFilters");
-    if (Array.isArray(filters)) {
-      return filters.filter((f): f is string => typeof f === "string" && Boolean(f.trim()));
-    }
-  } catch {
-    // Ignore if unavailable.
-  }
-  return [];
-}
-
 export const LLM_WIKI_CONFIG_PATH = "9_System/scripts/llm-wiki/config.json";
 const llmWikiExcludeCache = new WeakMap<App, string[]>();
 
@@ -200,24 +186,7 @@ export function getEffectiveExcludeGlobs(
   app: App,
   excludeGlobs: string[],
 ): string[] {
-  const expanded: string[] = [];
-  for (const pattern of readObsidianUserIgnoreFilters(app)) {
-    const raw = pattern.trim();
-    if (!raw) continue;
-    // Preserve Obsidian /regex/ ignore filters untouched.
-    if (/^\/(.+)\/([gimsuy]*)$/.test(raw)) {
-      expanded.push(raw);
-      continue;
-    }
-    const norm = raw.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-    if (!norm) continue;
-    if (norm.includes("*") || norm.includes("?")) {
-      expanded.push(norm);
-    } else {
-      // Match both exact file path and folder subtree.
-      expanded.push(norm, `${norm}/**`);
-    }
-  }
+  const expanded = expandObsidianIgnoreFilters(app);
   const llmWikiExcludes =
     app && typeof app === "object" ? (llmWikiExcludeCache.get(app) ?? []) : [];
   const merged: string[] = [];

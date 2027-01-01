@@ -29,6 +29,8 @@ const VECTOR_KEYS: (keyof VaultSearchSettings)[] = [
 const SCOPE_KEYS: (keyof VaultSearchSettings)[] = [
   "includeGlobs",
   "excludeGlobs",
+  "honorIgnoredFolders",
+  "indexBases",
 ];
 const RESTART_KEYS: (keyof VaultSearchSettings)[] = [
   "pythonExecutable",
@@ -148,6 +150,8 @@ export function hotConfig(
     synonymExpansion: settings.synonymExpansion,
     includeGlobs: settings.includeGlobs,
     excludeGlobs: settings.excludeGlobs,
+    honorIgnoredFolders: settings.honorIgnoredFolders,
+    indexBases: settings.indexBases,
     wikiFolders: settings.wikiFolders,
     answerProvider: settings.answerProvider,
     answerModel: settings.answerModel,

@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 
+from .base_extractor import extract_base_document
 from .chunking import DocumentChunk, chunk_document
 from .config import SearchConfig
 from .database import (
@@ -294,7 +295,10 @@ class IndexManager:
 
     def preview_scope(self) -> dict[str, Any]:
         files = iter_vault_files(
-            self.config.vault_path, self.config.include_globs, self.config.exclude_globs
+            self.config.vault_path,
+            self.config.include_globs,
+            self.config.exclude_globs,
+            index_bases=self.config.index_bases,
         )
         return {"count": len(files), "sample": files[:30]}
 
@@ -310,7 +314,10 @@ class IndexManager:
                 self._archive_unreadable_db(reason)
         dimension = self._dimension()
         files = iter_vault_files(
-            self.config.vault_path, self.config.include_globs, self.config.exclude_globs
+            self.config.vault_path,
+            self.config.include_globs,
+            self.config.exclude_globs,
+            index_bases=self.config.index_bases,
         )
         self.progress("rebuild_started", {"files": len(files)})
         snapshots: list[tuple[str, str, os.stat_result]] = []
@@ -574,7 +581,10 @@ class IndexManager:
         finally:
             connection.close()
         current = iter_vault_files(
-            self.config.vault_path, self.config.include_globs, self.config.exclude_globs
+            self.config.vault_path,
+            self.config.include_globs,
+            self.config.exclude_globs,
+            index_bases=self.config.index_bases,
         )
         current_set = set(current)
         changed: list[str] = []
@@ -641,7 +651,10 @@ class IndexManager:
             except ValueError:
                 continue
             if target.exists() and is_in_scope(
-                relative, self.config.include_globs, self.config.exclude_globs
+                relative,
+                self.config.include_globs,
+                self.config.exclude_globs,
+                index_bases=self.config.index_bases,
             ):
                 changed.append(relative)
             else:
@@ -688,7 +701,10 @@ class IndexManager:
                 "changed"
                 if target.exists()
                 and is_in_scope(
-                    relative, self.config.include_globs, self.config.exclude_globs
+                    relative,
+                    self.config.include_globs,
+                    self.config.exclude_globs,
+                    index_bases=self.config.index_bases,
                 )
                 else "deleted"
             )
@@ -867,6 +883,9 @@ class IndexManager:
         LOGGER.warning("Archived unreadable state DB (%s) to %s", reason, archive.name)
 
     def _chunks(self, text: str, relative: str) -> list[DocumentChunk]:
+        if relative.lower().endswith(".base"):
+            content, emb_text = extract_base_document(relative, text)
+            return [DocumentChunk(content, emb_text, (), 1, 1)]
         return chunk_document(
             text,
             relative,

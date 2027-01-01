@@ -88,6 +88,8 @@ export const DEFAULT_SETTINGS: VaultSearchSettings = {
   normalizeEmbeddings: true,
   includeGlobs: ["**/*.md"],
   excludeGlobs: [".obsidian/**", "**/node_modules/**"],
+  honorIgnoredFolders: true,
+  indexBases: true,
   wikiFolders: ["5_Wiki/issues", "5_Wiki/entities", "5_Wiki/decisions"],
   chunkChars: 400,
   chunkOverlap: 60,

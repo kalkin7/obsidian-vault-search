@@ -1575,6 +1575,26 @@ export class VaultSearchSettingTab extends PluginSettingTab {
         });
       });
     new Setting(parent)
+      .setName("Obsidian 제외 파일 설정 반영")
+      .setDesc(
+        "Obsidian의 '파일 및 링크 → 제외된 파일' 목록을 백엔드 excludeGlobs에 자동 병합합니다.",
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(draft.honorIgnoredFolders).onChange((value) => {
+          draft.honorIgnoredFolders = value;
+        }),
+      );
+    new Setting(parent)
+      .setName("Obsidian Bases (.base) 인덱싱")
+      .setDesc(
+        ".base 파일의 뷰 이름과 필터 키워드를 가상 문서로 인덱싱하여 검색 대상에 포함합니다.",
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(draft.indexBases).onChange((value) => {
+          draft.indexBases = value;
+        }),
+      );
+    new Setting(parent)
       .setName("위키 폴더")
       .setDesc(
         "타임라인/관계 검색에서 sources 참조를 따라가는 위키 폴더 목록입니다 (볼트 상대 경로, 한 줄에 하나). " +

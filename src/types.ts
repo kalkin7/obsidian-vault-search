@@ -82,6 +82,8 @@ export interface VaultSearchSettings {
   normalizeEmbeddings: boolean;
   includeGlobs: string[];
   excludeGlobs: string[];
+  honorIgnoredFolders: boolean;
+  indexBases: boolean;
   wikiFolders: string[];
   chunkChars: number;
   chunkOverlap: number;

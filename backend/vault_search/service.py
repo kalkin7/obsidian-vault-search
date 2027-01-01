@@ -2279,6 +2279,8 @@ class SearchService:
             self.config.recency_created_prop = prop_val or "created"
         if "synonymExpansion" in params:
             self.config.synonym_expansion = bool(params["synonymExpansion"])
+        if "indexBases" in params:
+            self.config.index_bases = bool(params["indexBases"])
         if "includeGlobs" in params:
             self.config.include_globs = [str(value) for value in params["includeGlobs"]]
         if "excludeGlobs" in params:
