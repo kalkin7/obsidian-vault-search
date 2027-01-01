@@ -263,6 +263,7 @@ function normalizeReaderPath(raw: string): string {
 
 function isSafeRelativePackagePath(path: unknown): path is string {
   if (typeof path !== "string") return false;
+  if (/[\x00-\x1f\x7f]/.test(path)) return false;
   const norm = normalizeReaderPath(path);
   return (
     isSafeVaultRelativePath(norm) &&

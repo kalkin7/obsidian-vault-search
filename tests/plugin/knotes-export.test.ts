@@ -328,4 +328,18 @@ describe("K_Notes Mobile exporter & reader (Gemini 768d)", () => {
     expect(postings["베타고유단어"]).toBeUndefined();
     expect(postings["title"]).toBeUndefined();
   });
+
+  it("rejects control characters in manifest doc paths", () => {
+    const pkg = buildKnotesMobilePackage(SAMPLE_DOCS, {
+      releaseId: "rel-ctrl",
+      excludeGlobs: ["Private/**"],
+    });
+    const docsPath = "releases/rel-ctrl/docs.jsonl";
+    const docsText = new TextDecoder().decode(pkg.files[docsPath]!);
+    const patched = docsText.replace("2_Notes/", "2_Notes/bad\x00");
+    pkg.files[docsPath] = strToU8(patched);
+    expect(() =>
+      verifyAndReadKnotesPackage(pkg.currentJsonBytes, pkg.manifestBytes, pkg.files),
+    ).toThrow();
+  });
 });

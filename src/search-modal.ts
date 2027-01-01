@@ -107,7 +107,7 @@ export class VaultSearchModal extends Modal {
       caret,
       this.filterVocab,
     );
-    this.activeSuggestionIndex = this.activeSuggestions.length > 0 ? 0 : -1;
+    this.activeSuggestionIndex = -1;
     this.renderFilterSuggestions();
   }
 
@@ -142,7 +142,13 @@ export class VaultSearchModal extends Modal {
   }
 
   private handleInputKeydown(event: KeyboardEvent): void {
-    if (this.activeSuggestions.length === 0) return;
+    if (
+      event.isComposing ||
+      event.keyCode === 229 ||
+      this.activeSuggestions.length === 0
+    ) {
+      return;
+    }
     if (event.key === "ArrowDown") {
       event.preventDefault();
       this.activeSuggestionIndex =
@@ -151,18 +157,29 @@ export class VaultSearchModal extends Modal {
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
       this.activeSuggestionIndex =
-        (this.activeSuggestionIndex - 1 + this.activeSuggestions.length) %
-        this.activeSuggestions.length;
+        this.activeSuggestionIndex <= 0
+          ? this.activeSuggestions.length - 1
+          : this.activeSuggestionIndex - 1;
       this.renderFilterSuggestions();
-    } else if (event.key === "Tab" || event.key === "Enter") {
-      const picked =
-        this.activeSuggestions[this.activeSuggestionIndex] ??
-        this.activeSuggestions[0];
+    } else if (event.key === "Tab") {
+      const idx =
+        this.activeSuggestionIndex >= 0 ? this.activeSuggestionIndex : 0;
+      const picked = this.activeSuggestions[idx];
       if (picked) {
         event.preventDefault();
         this.pickSuggestion(picked);
       }
+    } else if (event.key === "Enter") {
+      if (this.activeSuggestionIndex >= 0) {
+        const picked = this.activeSuggestions[this.activeSuggestionIndex];
+        if (picked) {
+          event.preventDefault();
+          this.pickSuggestion(picked);
+        }
+      }
     } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
       this.activeSuggestions = [];
       this.activeSuggestionIndex = -1;
       this.renderFilterSuggestions();

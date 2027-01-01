@@ -1892,33 +1892,36 @@ export default class VaultSearchPlugin extends Plugin {
             }
           : null;
         new Notice("K_Notes Mobile 패키지를 발행하는 중…");
-        void publishVaultToKnotesMobile(this.app, {
-          exporterVersion: this.manifest.version,
-          excludeGlobs: this.settings.excludeGlobs,
-          allowExternalEmbedding,
-          allowLexicalFallback: true,
-          embedChunks,
-        })
-          .then((result) => {
-            console.info("[knotes-mobile-publish]", result);
-            if (!result.ok) {
-              new Notice(`모바일 패키지 발행 중단: ${result.reason ?? "알 수 없는 오류"}`, 10000);
-              return;
-            }
-            const p = result.preview!;
-            const modeLabel =
-              result.vectorMode === "gemini-768"
-                ? `Gemini 768차원 하이브리드 벡터 포함 (캐시 ${result.cachedChunks} · 신규 ${result.embeddedChunks})`
-                : !hasGeminiKey
-                  ? "키워드 전용 폴백 (Gemini API 키 미설정)"
-                  : !this.settings.mobileExportEnabled
-                    ? "키워드 전용 폴백 (외부 임베딩 비활성화)"
-                    : `키워드 전용 폴백 (${result.reason ?? "오류"})`;
-            new Notice(
-              `발행 완료 (${result.releaseId}) · ${modeLabel} · 대상 ${p.eligibleDocs} (위키 ${p.wikiDocs} · 원본 ${p.sourceDocs}) · 벡터 청크 ${p.vectorChunks}`,
-              10000,
-            );
-          })
+        void (async () => {
+          if (allowExternalEmbedding && this.desktopBackend?.status.state === "stopped") {
+            await this.startLazyBackend();
+          }
+          const result = await publishVaultToKnotesMobile(this.app, {
+            exporterVersion: this.manifest.version,
+            excludeGlobs: this.settings.excludeGlobs,
+            allowExternalEmbedding,
+            allowLexicalFallback: !allowExternalEmbedding,
+            embedChunks,
+          });
+          console.info("[knotes-mobile-publish]", result);
+          if (!result.ok) {
+            new Notice(`모바일 패키지 발행 중단: ${result.reason ?? "알 수 없는 오류"}`, 10000);
+            return;
+          }
+          const p = result.preview!;
+          const modeLabel =
+            result.vectorMode === "gemini-768"
+              ? `Gemini 768차원 하이브리드 벡터 포함 (캐시 ${result.cachedChunks} · 신규 ${result.embeddedChunks})`
+              : !hasGeminiKey
+                ? "키워드 전용 폴백 (Gemini API 키 미설정)"
+                : !this.settings.mobileExportEnabled
+                  ? "키워드 전용 폴백 (외부 임베딩 비활성화)"
+                  : `키워드 전용 폴백 (${result.reason ?? "오류"})`;
+          new Notice(
+            `발행 완료 (${result.releaseId}) · ${modeLabel} · 대상 ${p.eligibleDocs} (위키 ${p.wikiDocs} · 원본 ${p.sourceDocs}) · 벡터 청크 ${p.vectorChunks}`,
+            10000,
+          );
+        })()
           .catch((error) => {
             new Notice(`모바일 패키지 발행 실패: ${this.errorMessage(error)}`, 10000);
           })

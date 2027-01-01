@@ -9864,7 +9864,6 @@ var VaultSearchSettingTab = class extends import_obsidian12.PluginSettingTab {
         draft.prefixFallback = value;
       })
     );
-    this.renderRecencySettings(parent, draft);
   }
   renderRecencySettings(parent, draft) {
     new import_obsidian12.Setting(parent).setName("\uCD5C\uC2E0 \uBB38\uC11C \uAC00\uC911\uCE58").setDesc(
@@ -11379,7 +11378,7 @@ var VaultSearchModal = class extends import_obsidian15.Modal {
       caret,
       this.filterVocab
     );
-    this.activeSuggestionIndex = this.activeSuggestions.length > 0 ? 0 : -1;
+    this.activeSuggestionIndex = -1;
     this.renderFilterSuggestions();
   }
   renderFilterSuggestions() {
@@ -11408,22 +11407,35 @@ var VaultSearchModal = class extends import_obsidian15.Modal {
     this.session.setQuery(this.inputEl.value);
   }
   handleInputKeydown(event) {
-    if (this.activeSuggestions.length === 0) return;
+    if (event.isComposing || event.keyCode === 229 || this.activeSuggestions.length === 0) {
+      return;
+    }
     if (event.key === "ArrowDown") {
       event.preventDefault();
       this.activeSuggestionIndex = (this.activeSuggestionIndex + 1) % this.activeSuggestions.length;
       this.renderFilterSuggestions();
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
-      this.activeSuggestionIndex = (this.activeSuggestionIndex - 1 + this.activeSuggestions.length) % this.activeSuggestions.length;
+      this.activeSuggestionIndex = this.activeSuggestionIndex <= 0 ? this.activeSuggestions.length - 1 : this.activeSuggestionIndex - 1;
       this.renderFilterSuggestions();
-    } else if (event.key === "Tab" || event.key === "Enter") {
-      const picked = this.activeSuggestions[this.activeSuggestionIndex] ?? this.activeSuggestions[0];
+    } else if (event.key === "Tab") {
+      const idx = this.activeSuggestionIndex >= 0 ? this.activeSuggestionIndex : 0;
+      const picked = this.activeSuggestions[idx];
       if (picked) {
         event.preventDefault();
         this.pickSuggestion(picked);
       }
+    } else if (event.key === "Enter") {
+      if (this.activeSuggestionIndex >= 0) {
+        const picked = this.activeSuggestions[this.activeSuggestionIndex];
+        if (picked) {
+          event.preventDefault();
+          this.pickSuggestion(picked);
+        }
+      }
     } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
       this.activeSuggestions = [];
       this.activeSuggestionIndex = -1;
       this.renderFilterSuggestions();
@@ -17470,6 +17482,7 @@ function normalizeReaderPath(raw) {
 }
 function isSafeRelativePackagePath(path) {
   if (typeof path !== "string") return false;
+  if (/[\x00-\x1f\x7f]/.test(path)) return false;
   const norm = normalizeReaderPath(path);
   return isSafeVaultRelativePath(norm) && !isObsidianConfigPath(norm) && !norm.split("/").some((p) => p.startsWith(".")) && (norm.split("/")[0]?.toLowerCase() ?? "") !== "9_system";
 }
@@ -18350,6 +18363,14 @@ function chunkMarkdownForKnotesExport(path, content, maxChunkChars = MAX_CHUNK_C
     ];
   }
   const chunks = [];
+  const MAX_EMBED_TEXT_CHARS = 15e3;
+  const formatEmbedText = (heading, body) => {
+    const prefix = `${title} > ${heading}`.slice(0, 500);
+    const full = `${prefix}
+
+${body}`;
+    return full.length > MAX_EMBED_TEXT_CHARS ? full.slice(0, MAX_EMBED_TEXT_CHARS) : full;
+  };
   for (const sec of sections) {
     const secText = sec.lines.join("\n").trim();
     if (secText.length <= maxChunkChars) {
@@ -18359,9 +18380,7 @@ function chunkMarkdownForKnotesExport(path, content, maxChunkChars = MAX_CHUNK_C
         startLine: sec.startLine,
         endLine: sec.endLine,
         body: secText,
-        embeddingText: `${title} > ${sec.heading}
-
-${secText}`
+        embeddingText: formatEmbedText(sec.heading, secText)
       });
       continue;
     }
@@ -18377,14 +18396,33 @@ ${secText}`
         startLine: bufStart,
         endLine: Math.max(bufStart, endLine),
         body,
-        embeddingText: `${title} > ${sec.heading}
-
-${body}`
+        embeddingText: formatEmbedText(sec.heading, body)
       });
     };
     for (let offset = 0; offset < sec.lines.length; offset++) {
       const line = sec.lines[offset];
       const lineNo = sec.startLine + offset;
+      if (line.length > maxChunkChars) {
+        if (buf.length > 0) {
+          emitSub(lineNo - 1);
+          buf = [];
+          bufLen = 0;
+        }
+        for (let pos = 0; pos < line.length; pos += maxChunkChars) {
+          const piece = line.slice(pos, pos + maxChunkChars).trim();
+          if (!piece) continue;
+          chunks.push({
+            chunkId: `${path}:${chunks.length}`,
+            heading: sec.heading,
+            startLine: lineNo,
+            endLine: lineNo,
+            body: piece,
+            embeddingText: formatEmbedText(sec.heading, piece)
+          });
+        }
+        bufStart = lineNo + 1;
+        continue;
+      }
       if (buf.length > 0 && bufLen + line.length + 1 > maxChunkChars) {
         emitSub(lineNo - 1);
         buf = [];
@@ -18449,6 +18487,20 @@ async function publishVaultToKnotesMobile(app, options = {}) {
   const eligibleFiles = allMdFiles.filter(
     (file) => classifyExportPath(file.path, effectiveExcludes) !== "excluded"
   );
+  if (previousDocCount !== void 0 && previousDocCount >= 10 && eligibleFiles.length < previousDocCount * 0.5 && !options.forceDropOverride) {
+    const dropPct = Math.round(
+      (previousDocCount - eligibleFiles.length) / previousDocCount * 100
+    );
+    return {
+      ok: false,
+      releaseId: null,
+      vectorMode: "blocked",
+      preview: null,
+      cachedChunks: 0,
+      embeddedChunks: 0,
+      reason: `Eligible document count dropped by ${dropPct}% (${previousDocCount} -> ${eligibleFiles.length}); aborted before embedding`
+    };
+  }
   const inputDocs = [];
   const embedTargets = [];
   for (const file of eligibleFiles) {
@@ -18562,7 +18614,15 @@ async function publishVaultToKnotesMobile(app, options = {}) {
       reason: preview.warnings[0] ?? "EXPORT_BLOCKED_BY_GUARD"
     };
   }
-  const releaseId = options.releaseId ?? makeReleaseId();
+  const now = /* @__PURE__ */ new Date();
+  let releaseId = options.releaseId ?? makeReleaseId(now);
+  if (!options.releaseId && releaseId === previousReleaseId) {
+    const ms = String(now.getUTCMilliseconds()).padStart(3, "0");
+    releaseId = `${releaseId}-${ms}`;
+    if (releaseId === previousReleaseId) {
+      releaseId = `${releaseId}-2`;
+    }
+  }
   const pkg = buildKnotesMobilePackage(inputDocs, {
     releaseId,
     previousReleaseId,
@@ -20100,13 +20160,17 @@ var VaultSearchPlugin = class extends import_obsidian22.Plugin {
           };
         } : null;
         new import_obsidian22.Notice("K_Notes Mobile \uD328\uD0A4\uC9C0\uB97C \uBC1C\uD589\uD558\uB294 \uC911\u2026");
-        void publishVaultToKnotesMobile(this.app, {
-          exporterVersion: this.manifest.version,
-          excludeGlobs: this.settings.excludeGlobs,
-          allowExternalEmbedding,
-          allowLexicalFallback: true,
-          embedChunks
-        }).then((result) => {
+        void (async () => {
+          if (allowExternalEmbedding && this.desktopBackend?.status.state === "stopped") {
+            await this.startLazyBackend();
+          }
+          const result = await publishVaultToKnotesMobile(this.app, {
+            exporterVersion: this.manifest.version,
+            excludeGlobs: this.settings.excludeGlobs,
+            allowExternalEmbedding,
+            allowLexicalFallback: !allowExternalEmbedding,
+            embedChunks
+          });
           console.info("[knotes-mobile-publish]", result);
           if (!result.ok) {
             new import_obsidian22.Notice(`\uBAA8\uBC14\uC77C \uD328\uD0A4\uC9C0 \uBC1C\uD589 \uC911\uB2E8: ${result.reason ?? "\uC54C \uC218 \uC5C6\uB294 \uC624\uB958"}`, 1e4);
@@ -20118,7 +20182,7 @@ var VaultSearchPlugin = class extends import_obsidian22.Plugin {
             `\uBC1C\uD589 \uC644\uB8CC (${result.releaseId}) \xB7 ${modeLabel} \xB7 \uB300\uC0C1 ${p.eligibleDocs} (\uC704\uD0A4 ${p.wikiDocs} \xB7 \uC6D0\uBCF8 ${p.sourceDocs}) \xB7 \uBCA1\uD130 \uCCAD\uD06C ${p.vectorChunks}`,
             1e4
           );
-        }).catch((error) => {
+        })().catch((error) => {
           new import_obsidian22.Notice(`\uBAA8\uBC14\uC77C \uD328\uD0A4\uC9C0 \uBC1C\uD589 \uC2E4\uD328: ${this.errorMessage(error)}`, 1e4);
         }).finally(() => {
           this.knotesMobilePublishInFlight = false;

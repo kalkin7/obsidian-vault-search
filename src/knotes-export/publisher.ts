@@ -303,6 +303,14 @@ export function chunkMarkdownForKnotesExport(
   }
 
   const chunks: ChunkForEmbedding[] = [];
+  const MAX_EMBED_TEXT_CHARS = 15_000;
+  const formatEmbedText = (heading: string, body: string): string => {
+    const prefix = `${title} > ${heading}`.slice(0, 500);
+    const full = `${prefix}\n\n${body}`;
+    return full.length > MAX_EMBED_TEXT_CHARS
+      ? full.slice(0, MAX_EMBED_TEXT_CHARS)
+      : full;
+  };
   for (const sec of sections) {
     const secText = sec.lines.join("\n").trim();
     if (secText.length <= maxChunkChars) {
@@ -312,11 +320,11 @@ export function chunkMarkdownForKnotesExport(
         startLine: sec.startLine,
         endLine: sec.endLine,
         body: secText,
-        embeddingText: `${title} > ${sec.heading}\n\n${secText}`,
+        embeddingText: formatEmbedText(sec.heading, secText),
       });
       continue;
     }
-    // Split oversized section on line boundaries without dropping lines
+    // Split oversized section on line boundaries and slice oversized single lines
     let buf: string[] = [];
     let bufStart = sec.startLine;
     let bufLen = 0;
@@ -329,12 +337,33 @@ export function chunkMarkdownForKnotesExport(
         startLine: bufStart,
         endLine: Math.max(bufStart, endLine),
         body,
-        embeddingText: `${title} > ${sec.heading}\n\n${body}`,
+        embeddingText: formatEmbedText(sec.heading, body),
       });
     };
     for (let offset = 0; offset < sec.lines.length; offset++) {
       const line = sec.lines[offset];
       const lineNo = sec.startLine + offset;
+      if (line.length > maxChunkChars) {
+        if (buf.length > 0) {
+          emitSub(lineNo - 1);
+          buf = [];
+          bufLen = 0;
+        }
+        for (let pos = 0; pos < line.length; pos += maxChunkChars) {
+          const piece = line.slice(pos, pos + maxChunkChars).trim();
+          if (!piece) continue;
+          chunks.push({
+            chunkId: `${path}:${chunks.length}`,
+            heading: sec.heading,
+            startLine: lineNo,
+            endLine: lineNo,
+            body: piece,
+            embeddingText: formatEmbedText(sec.heading, piece),
+          });
+        }
+        bufStart = lineNo + 1;
+        continue;
+      }
       if (buf.length > 0 && bufLen + line.length + 1 > maxChunkChars) {
         emitSub(lineNo - 1);
         buf = [];
@@ -434,6 +463,27 @@ export async function publishVaultToKnotesMobile(
   const eligibleFiles = allMdFiles.filter(
     (file) => classifyExportPath(file.path, effectiveExcludes) !== "excluded",
   );
+
+  // Enforce >50% doc-drop guard BEFORE reading files or calling external Gemini API
+  if (
+    previousDocCount !== undefined &&
+    previousDocCount >= 10 &&
+    eligibleFiles.length < previousDocCount * 0.5 &&
+    !options.forceDropOverride
+  ) {
+    const dropPct = Math.round(
+      ((previousDocCount - eligibleFiles.length) / previousDocCount) * 100,
+    );
+    return {
+      ok: false,
+      releaseId: null,
+      vectorMode: "blocked",
+      preview: null,
+      cachedChunks: 0,
+      embeddedChunks: 0,
+      reason: `Eligible document count dropped by ${dropPct}% (${previousDocCount} -> ${eligibleFiles.length}); aborted before embedding`,
+    };
+  }
 
   const inputDocs: ExportInputDoc[] = [];
   const embedTargets: ChunkForEmbedding[] = [];
@@ -569,7 +619,15 @@ export async function publishVaultToKnotesMobile(
     };
   }
 
-  const releaseId = options.releaseId ?? makeReleaseId();
+  const now = new Date();
+  let releaseId = options.releaseId ?? makeReleaseId(now);
+  if (!options.releaseId && releaseId === previousReleaseId) {
+    const ms = String(now.getUTCMilliseconds()).padStart(3, "0");
+    releaseId = `${releaseId}-${ms}`;
+    if (releaseId === previousReleaseId) {
+      releaseId = `${releaseId}-2`;
+    }
+  }
   const pkg = buildKnotesMobilePackage(inputDocs, {
     releaseId,
     previousReleaseId,

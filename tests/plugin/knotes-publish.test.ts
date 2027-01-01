@@ -314,4 +314,73 @@ describe("K_Notes Mobile publisher (Gemini 768d)", () => {
     const verified = readPackageFiles(files, "rel-llm-exclude");
     expect(verified.docs.map((d) => d.path)).toEqual([normalNote]);
   });
+
+  it("slices single lines longer than 16k chars so embeddingText stays below backend limit", () => {
+    const hugeLine = "가".repeat(20_000);
+    const chunks = chunkMarkdownForKnotesExport("2_Notes/huge.md", `# 제목\n\n${hugeLine}`);
+    expect(chunks.length).toBeGreaterThan(10);
+    for (const ch of chunks) {
+      expect(ch.embeddingText.length).toBeLessThanOrEqual(15_000);
+    }
+    const sliced = chunks.filter((ch) => ch.body.includes("가"));
+    expect(sliced.length).toBeGreaterThan(10);
+    for (const ch of sliced) {
+      expect(ch.startLine).toBe(3);
+      expect(ch.endLine).toBe(3);
+    }
+  });
+
+  it("blocks >50% doc-drop guard BEFORE invoking external embedChunks", async () => {
+    const { adapter, files } = createMemoryAdapter();
+    const docMap: Record<string, string> = {
+      "2_Notes/keep_1.md": "유지 문서 1",
+      "2_Notes/keep_2.md": "유지 문서 2",
+    };
+    for (let i = 0; i < 10; i++) {
+      docMap[`2_Notes/drop/doc_${i}.md`] = `제외 대상 문서 내용 ${i}`;
+    }
+    const { app } = createMockApp(docMap, adapter);
+    const res1 = await publishVaultToKnotesMobile(app, {
+      releaseId: "rel-base-12",
+      allowLexicalFallback: true,
+    });
+    expect(res1.ok).toBe(true);
+
+    const embedSpy = vi.fn(async () => ({ cachedCount: 0, embeddedCount: 0, items: [] }));
+    const res2 = await publishVaultToKnotesMobile(app, {
+      releaseId: "rel-drop-guard",
+      excludeGlobs: ["2_Notes/drop/**"],
+      allowExternalEmbedding: true,
+      allowLexicalFallback: false,
+      embedChunks: embedSpy,
+    });
+    expect(res2.ok).toBe(false);
+    expect(res2.vectorMode).toBe("blocked");
+    expect(embedSpy).not.toHaveBeenCalled();
+    const cur = JSON.parse(new TextDecoder().decode(files.get("9_System/knotes-mobile/current.json")!));
+    expect(cur.releaseId).toBe("rel-base-12");
+  });
+
+  it("aborts without overwriting current.json when allowLexicalFallback is false and embedChunks fails", async () => {
+    const { adapter, files } = createMemoryAdapter();
+    const { app } = createMockApp({ "2_Notes/a.md": "본문 내용" }, adapter);
+    const res1 = await publishVaultToKnotesMobile(app, {
+      releaseId: "rel-keep-me",
+      allowLexicalFallback: true,
+    });
+    expect(res1.ok).toBe(true);
+
+    const res2 = await publishVaultToKnotesMobile(app, {
+      releaseId: "rel-fail-embed",
+      allowExternalEmbedding: true,
+      allowLexicalFallback: false,
+      embedChunks: async () => {
+        throw new Error("HTTP 429");
+      },
+    });
+    expect(res2.ok).toBe(false);
+    expect(res2.vectorMode).toBe("blocked");
+    const cur = JSON.parse(new TextDecoder().decode(files.get("9_System/knotes-mobile/current.json")!));
+    expect(cur.releaseId).toBe("rel-keep-me");
+  });
 });

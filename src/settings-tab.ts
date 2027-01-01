@@ -1832,7 +1832,6 @@ export class VaultSearchSettingTab extends PluginSettingTab {
           draft.prefixFallback = value;
         }),
       );
-    this.renderRecencySettings(parent, draft);
   }
 
   private renderRecencySettings(
