@@ -25,6 +25,8 @@ export type FavoriteAnswerModel = {
   model: string;
 };
 export type ChunkingStrategy = "paragraph-v1" | "markdown-v2";
+export type RecencyMode = "off" | "default" | "high";
+export type RecencyDateField = "modified" | "created";
 export type McpToolPolicy = "deny" | "ask" | "allow";
 
 /** A registered local stdio MCP server. Env VALUES live only in Obsidian
@@ -91,6 +93,9 @@ export interface VaultSearchSettings {
   maxChunksPerFile: number;
   titleRrfWeight: number;
   prefixFallback: boolean;
+  recencyMode: RecencyMode;
+  recencyDateField: RecencyDateField;
+  recencyCreatedProp: string;
   syncDebounceMs: number;
   autoSync: boolean;
   startupReconcile: boolean;

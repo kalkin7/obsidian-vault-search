@@ -15,7 +15,12 @@ import {
 } from "./agent-integration";
 import type { AgentIntegrationStatus } from "./agent-integration";
 import { validateGeminiApiKey, validateProviderApiKey } from "./llm-secrets";
-import type { BackendStatus, LLMProviderId, MobileExportStatus } from "./types";
+import type {
+  BackendStatus,
+  LLMProviderId,
+  MobileExportStatus,
+  VaultSearchSettings,
+} from "./types";
 import { chooseProviderModel } from "./model-catalog";
 import { renderApiAgentSettings } from "./api-agent-settings";
 import { renderMcpSettings } from "./mcp-settings";
@@ -1708,6 +1713,7 @@ export class VaultSearchSettingTab extends PluginSettingTab {
           draft.prefixFallback = value;
         }),
       );
+    this.renderRecencySettings(parent, draft);
     new Setting(parent).setName("동기화 debounce (ms)").addText((text) =>
       text.setValue(String(draft.syncDebounceMs)).onChange((value) => {
         draft.syncDebounceMs = this.positiveNumber(value, draft.syncDebounceMs);
@@ -1805,6 +1811,52 @@ export class VaultSearchSettingTab extends PluginSettingTab {
         toggle.setValue(draft.prefixFallback).onChange((value) => {
           draft.prefixFallback = value;
         }),
+      );
+    this.renderRecencySettings(parent, draft);
+  }
+
+  private renderRecencySettings(
+    parent: HTMLElement,
+    draft: VaultSearchSettings,
+  ): void {
+    new Setting(parent)
+      .setName("최신 문서 가중치")
+      .setDesc(
+        "재인덱싱 없이 최신 문서에 부드러운 가점을 부여합니다. 기본값은 끔입니다.",
+      )
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption("off", "끔 (기본)")
+          .addOption("default", "기본 (반감기 180일, +4%)")
+          .addOption("high", "강함 (반감기 90일, +10%)")
+          .setValue(draft.recencyMode)
+          .onChange((value) => {
+            draft.recencyMode = value as VaultSearchSettings["recencyMode"];
+          }),
+      );
+    new Setting(parent)
+      .setName("최신성 기준 날짜")
+      .setDesc("수정 시각 또는 프론트매터 생성/날짜 속성을 기준으로 계산합니다.")
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption("modified", "파일 수정 시각")
+          .addOption("created", "프론트매터 날짜 속성")
+          .setValue(draft.recencyDateField)
+          .onChange((value) => {
+            draft.recencyDateField =
+              value as VaultSearchSettings["recencyDateField"];
+          }),
+      );
+    new Setting(parent)
+      .setName("프론트매터 날짜 속성명")
+      .setDesc("기준 날짜가 프론트매터일 때 우선 참조할 속성 이름입니다 (기본: created).")
+      .addText((text) =>
+        text
+          .setPlaceholder("created")
+          .setValue(draft.recencyCreatedProp)
+          .onChange((value) => {
+            draft.recencyCreatedProp = value.trim() || "created";
+          }),
       );
   }
 

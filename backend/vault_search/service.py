@@ -2266,6 +2266,17 @@ class SearchService:
                 pass
         if "prefixFallback" in params:
             self.config.prefix_fallback = bool(params["prefixFallback"])
+        if "recencyMode" in params:
+            mode_val = str(params["recencyMode"]).strip().lower()
+            if mode_val in {"off", "default", "high"}:
+                self.config.recency_mode = mode_val
+        if "recencyDateField" in params:
+            df_val = str(params["recencyDateField"]).strip().lower()
+            if df_val in {"modified", "created"}:
+                self.config.recency_date_field = df_val
+        if "recencyCreatedProp" in params:
+            prop_val = str(params["recencyCreatedProp"]).strip()
+            self.config.recency_created_prop = prop_val or "created"
         if "includeGlobs" in params:
             self.config.include_globs = [str(value) for value in params["includeGlobs"]]
         if "excludeGlobs" in params:

@@ -408,6 +408,17 @@ export default class VaultSearchPlugin extends Plugin {
     ) {
       this.settings.mobileSearchBackend = "auto";
     }
+    if (!["off", "default", "high"].includes(String(this.settings.recencyMode))) {
+      this.settings.recencyMode = "off";
+    }
+    if (
+      !["modified", "created"].includes(String(this.settings.recencyDateField))
+    ) {
+      this.settings.recencyDateField = "modified";
+    }
+    if (typeof this.settings.recencyCreatedProp !== "string" || !this.settings.recencyCreatedProp.trim()) {
+      this.settings.recencyCreatedProp = "created";
+    }
     this.settings.answerModel = migrateModelId(
       String(this.settings.answerModel || DEFAULT_SETTINGS.answerModel),
       this.settings.answerProvider,

@@ -62,6 +62,15 @@ describe("settings impact", () => {
     expect(settingsImpact(current, cleared)).toBe("hot");
   });
 
+  it("classifies recency setting changes as hot", () => {
+    const current = cloneSettings(DEFAULT_SETTINGS);
+    const next = cloneSettings(current);
+    next.recencyMode = "default";
+    next.recencyDateField = "created";
+    next.recencyCreatedProp = "date";
+    expect(settingsImpact(current, next)).toBe("hot");
+  });
+
   it("does not alias glob arrays", () => {
     const copy = cloneSettings(DEFAULT_SETTINGS);
     copy.includeGlobs.push("extra/**");

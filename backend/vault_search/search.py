@@ -5,10 +5,12 @@ import math
 import random
 import re
 import sqlite3
+import time
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -83,6 +85,12 @@ _VECTOR_BG_SAMPLE_KEYS = 256
 _VECTOR_BG_SAMPLE_PAIRS = 1000
 _VECTOR_BG_MIN_PAIRS = 20
 _VECTOR_NOISE_Z_THRESHOLD = 1.0
+
+# Opt-in recency boost (eps, half_life_days)
+_RECENCY_PARAMS: dict[str, tuple[float, float]] = {
+    "default": (0.04, 180.0),
+    "high": (0.10, 90.0),
+}
 
 _DISPLAY_CHUNK_POOL_TOP_N = 50
 _SNIPPET_MAX_CHARS = 240
@@ -625,6 +633,30 @@ class SearchEngine:
                 if not ranked:
                     return SearchOutcome([], 0, requested, 0)
 
+            recency_cfg = _RECENCY_PARAMS.get(self.config.recency_mode)
+            if recency_cfg is not None and ranked:
+                eps, half_life = recency_cfg
+                nav_rows_recency = (
+                    nav_rows_for_filter
+                    if nav_rows_for_filter
+                    else self._load_nav_cache(connection)
+                )
+                nav_by_file = {r.file_path: r for r in nav_rows_recency}
+                now_ts = time.time()
+                decay_k = math.log(2.0) / half_life
+                recency_ranked: list[tuple[int, float]] = []
+                for cid, score in ranked:
+                    row_info = rows.get(cid)
+                    if row_info is not None:
+                        meta = nav_by_file.get(row_info[0])
+                        if meta is not None:
+                            doc_ts = self._resolve_recency_ts(meta)
+                            if doc_ts > 0.0:
+                                age_days = max(0.0, (now_ts - doc_ts) / 86400.0)
+                                score *= 1.0 + eps * math.exp(-decay_k * age_days)
+                    recency_ranked.append((cid, score))
+                ranked = sorted(recency_ranked, key=lambda item: (-item[1], item[0]))
+
             selected = select_diverse(
                 ranked, rows, requested, self.config.max_chunks_per_file
             )
@@ -844,6 +876,23 @@ class SearchEngine:
             return [(str(row[0]), float(row[1])) for row in rows]
         except sqlite3.Error:
             return []
+
+    def _resolve_recency_ts(self, meta: _NavMetaRow) -> float:
+        if self.config.recency_date_field == "created":
+            prop_key = (self.config.recency_created_prop or "created").strip().casefold()
+            for candidate in (prop_key, "created", "date"):
+                raw_date = meta.dates.get(candidate)
+                if raw_date and len(raw_date) >= 10:
+                    try:
+                        dt = datetime.strptime(raw_date[:10], "%Y-%m-%d").replace(
+                            tzinfo=timezone.utc
+                        )
+                        return dt.timestamp()
+                    except ValueError:
+                        continue
+        if meta.modified_ns > 0:
+            return meta.modified_ns / 1e9
+        return 0.0
 
     def _apply_negated_terms(
         self,

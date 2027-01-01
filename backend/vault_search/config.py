@@ -82,6 +82,9 @@ class SearchConfig:
     max_chunks_per_file: int = 1
     title_rrf_weight: float = 1.0
     prefix_fallback: bool = True
+    recency_mode: str = "off"
+    recency_date_field: str = "modified"
+    recency_created_prop: str = "created"
     embedding_batch_size_cpu: int = 32
     embedding_batch_size_gpu: int = 64
     lazy_model: bool = False
@@ -479,6 +482,14 @@ def load_config(
     if provider not in {"auto", "cuda", "tensorrt"}:
         provider = "auto"
 
+    recency_mode = str(raw.get("recencyMode", "off")).strip().lower()
+    if recency_mode not in {"off", "default", "high"}:
+        recency_mode = "off"
+    recency_date_field = str(raw.get("recencyDateField", "modified")).strip().lower()
+    if recency_date_field not in {"modified", "created"}:
+        recency_date_field = "modified"
+    recency_created_prop = str(raw.get("recencyCreatedProp", "created")).strip() or "created"
+
     cfg = SearchConfig(
         vault_path=vault,
         data_dir=data_dir,
@@ -503,6 +514,9 @@ def load_config(
         max_chunks_per_file=max(1, _as_int(raw.get("maxChunksPerFile"), 1)),
         title_rrf_weight=max(0.0, _as_float(raw.get("titleRrfWeight"), 1.0)),
         prefix_fallback=bool(raw.get("prefixFallback", True)),
+        recency_mode=recency_mode,
+        recency_date_field=recency_date_field,
+        recency_created_prop=recency_created_prop,
         embedding_batch_size_cpu=max(1, _as_int(raw.get("embeddingBatchSizeCpu"), 32)),
         embedding_batch_size_gpu=max(1, _as_int(raw.get("embeddingBatchSizeGpu"), 64)),
         lazy_model=bool(raw.get("lazyModel", raw.get("loadPolicy") == "first-search")),
