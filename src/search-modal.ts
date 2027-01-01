@@ -10,6 +10,13 @@ import {
   formatSearchResultsMarkdown,
   insertMarkdownToActiveNote,
 } from "./note-actions";
+import {
+  FILTER_HINT_CHIPS,
+  applyFilterSuggestion,
+  collectFilterVocabulary,
+  getFilterSuggestions,
+  type FilterSuggestion,
+} from "./search-filter-hints";
 
 export interface SearchModalOwner {
   app: Modal["app"];
@@ -23,12 +30,16 @@ export interface SearchModalOwner {
 
 export class VaultSearchModal extends Modal {
   private inputEl!: HTMLInputElement;
+  private suggestionsEl!: HTMLElement;
   private statusEl!: HTMLElement;
   private actionsBarEl!: HTMLElement;
   private resultsEl!: HTMLElement;
   private resultView!: SearchResultView;
   private session!: SearchSession;
   private searchApi!: SearchApi;
+  private filterVocab: { tags: string[]; folders: string[] } = { tags: [], folders: [] };
+  private activeSuggestions: FilterSuggestion[] = [];
+  private activeSuggestionIndex = -1;
 
   constructor(private readonly owner: SearchModalOwner, private readonly initialQuery = "") {
     super(owner.app);
@@ -40,8 +51,15 @@ export class VaultSearchModal extends Modal {
     this.contentEl.createEl("h2", { text: "Vault Search" });
     this.inputEl = this.contentEl.createEl("input", {
       cls: "vault-search-input",
-      attr: { type: "search", placeholder: "볼트 검색", "aria-label": "Vault Search query" }
+      attr: {
+        type: "search",
+        placeholder: "볼트 검색 (#태그, path:폴더, [속성:값], after:YYYY-MM-DD, -제외어)",
+        "aria-label": "Vault Search query",
+      },
     });
+    this.filterVocab = collectFilterVocabulary(this.owner.app);
+    this.suggestionsEl = this.contentEl.createDiv({ cls: "vault-search-filter-suggestions" });
+    this.renderFilterHintBar();
     this.statusEl = this.contentEl.createDiv({ cls: "vault-search-modal-status" });
     this.actionsBarEl = this.contentEl.createDiv({ cls: "vault-search-modal-actions" });
     this.resultsEl = this.contentEl.createDiv({ cls: "vault-search-results" });
@@ -49,12 +67,106 @@ export class VaultSearchModal extends Modal {
       location => this.owner.openSearchResult(location));
     this.searchApi = new SearchApi(this.owner);
     this.session = new SearchSession(query => this.searchApi.search(query), state => this.renderState(state));
-    this.inputEl.addEventListener("input", () => this.session.setQuery(this.inputEl.value));
+    this.inputEl.addEventListener("input", () => {
+      this.refreshFilterSuggestions();
+      this.session.setQuery(this.inputEl.value);
+    });
+    this.inputEl.addEventListener("keydown", (event) => this.handleInputKeydown(event));
     this.inputEl.value = this.initialQuery;
     this.renderBackendStatus(this.owner.backend.status);
     this.session.setQuery(this.initialQuery);
     this.inputEl.focus();
     this.inputEl.setSelectionRange(this.inputEl.value.length, this.inputEl.value.length);
+  }
+
+  private renderFilterHintBar(): void {
+    const bar = this.contentEl.createDiv({ cls: "vault-search-filter-hints" });
+    for (const chip of FILTER_HINT_CHIPS) {
+      const btn = bar.createEl("button", {
+        text: chip.label,
+        cls: "vault-search-filter-chip",
+        attr: { type: "button", title: chip.description },
+      });
+      btn.addEventListener("click", () => {
+        const cur = this.inputEl.value;
+        const spacer = cur && !cur.endsWith(" ") ? " " : "";
+        this.inputEl.value = `${cur}${spacer}${chip.insert}`;
+        const end = this.inputEl.value.length;
+        this.inputEl.focus();
+        this.inputEl.setSelectionRange(end, end);
+        this.refreshFilterSuggestions();
+        this.session.setQuery(this.inputEl.value);
+      });
+    }
+  }
+
+  private refreshFilterSuggestions(): void {
+    const caret = this.inputEl.selectionStart ?? this.inputEl.value.length;
+    this.activeSuggestions = getFilterSuggestions(
+      this.inputEl.value,
+      caret,
+      this.filterVocab,
+    );
+    this.activeSuggestionIndex = this.activeSuggestions.length > 0 ? 0 : -1;
+    this.renderFilterSuggestions();
+  }
+
+  private renderFilterSuggestions(): void {
+    this.suggestionsEl.empty();
+    if (this.activeSuggestions.length === 0) return;
+    this.activeSuggestions.forEach((suggestion, index) => {
+      const item = this.suggestionsEl.createEl("button", {
+        text: suggestion.label,
+        cls:
+          index === this.activeSuggestionIndex
+            ? "vault-search-filter-suggestion is-active"
+            : "vault-search-filter-suggestion",
+        attr: { type: "button" },
+      });
+      item.addEventListener("mousedown", (event) => {
+        event.preventDefault();
+        this.pickSuggestion(suggestion);
+      });
+    });
+  }
+
+  private pickSuggestion(suggestion: FilterSuggestion): void {
+    const next = applyFilterSuggestion(this.inputEl.value, suggestion);
+    this.inputEl.value = next.value;
+    this.inputEl.focus();
+    this.inputEl.setSelectionRange(next.caret, next.caret);
+    this.activeSuggestions = [];
+    this.activeSuggestionIndex = -1;
+    this.renderFilterSuggestions();
+    this.session.setQuery(this.inputEl.value);
+  }
+
+  private handleInputKeydown(event: KeyboardEvent): void {
+    if (this.activeSuggestions.length === 0) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      this.activeSuggestionIndex =
+        (this.activeSuggestionIndex + 1) % this.activeSuggestions.length;
+      this.renderFilterSuggestions();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      this.activeSuggestionIndex =
+        (this.activeSuggestionIndex - 1 + this.activeSuggestions.length) %
+        this.activeSuggestions.length;
+      this.renderFilterSuggestions();
+    } else if (event.key === "Tab" || event.key === "Enter") {
+      const picked =
+        this.activeSuggestions[this.activeSuggestionIndex] ??
+        this.activeSuggestions[0];
+      if (picked) {
+        event.preventDefault();
+        this.pickSuggestion(picked);
+      }
+    } else if (event.key === "Escape") {
+      this.activeSuggestions = [];
+      this.activeSuggestionIndex = -1;
+      this.renderFilterSuggestions();
+    }
   }
 
   onClose(): void {

@@ -220,6 +220,9 @@ class IndexManager:
                     nav.title_norm,
                     nav.aliases,
                     nav.properties,
+                    nav.tags,
+                    nav.dates,
+                    nav.numeric_props,
                 )
             chunk_rows = connection.execute(
                 "SELECT id, content, heading_path FROM chunks ORDER BY id"
@@ -377,6 +380,9 @@ class IndexManager:
                     nav.title_norm,
                     nav.aliases,
                     nav.properties,
+                    nav.tags,
+                    nav.dates,
+                    nav.numeric_props,
                 )
                 if number % 100 == 0:
                     connection.commit()
@@ -779,6 +785,9 @@ class IndexManager:
                         nav.title_norm,
                         nav.aliases,
                         nav.properties,
+                        nav.tags,
+                        nav.dates,
+                        nav.numeric_props,
                     )
                 connection.commit()
             finally:

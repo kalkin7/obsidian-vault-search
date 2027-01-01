@@ -50,7 +50,10 @@ def init_db(path: Path) -> sqlite3.Connection:
             stem_norm TEXT NOT NULL,
             title_norm TEXT NOT NULL,
             aliases_json TEXT NOT NULL,
-            props_json TEXT NOT NULL
+            props_json TEXT NOT NULL,
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            dates_json TEXT NOT NULL DEFAULT '{}',
+            num_props_json TEXT NOT NULL DEFAULT '{}'
         );
         CREATE VIRTUAL TABLE IF NOT EXISTS file_fields_fts USING fts5(
             basename_tokens, directory_tokens, alias_tokens, tag_tokens, property_tokens,
@@ -95,7 +98,10 @@ def ensure_lexical_schema(connection: sqlite3.Connection) -> None:
             stem_norm TEXT NOT NULL,
             title_norm TEXT NOT NULL,
             aliases_json TEXT NOT NULL,
-            props_json TEXT NOT NULL
+            props_json TEXT NOT NULL,
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            dates_json TEXT NOT NULL DEFAULT '{}',
+            num_props_json TEXT NOT NULL DEFAULT '{}'
         );
         CREATE VIRTUAL TABLE IF NOT EXISTS file_fields_fts USING fts5(
             basename_tokens, directory_tokens, alias_tokens, tag_tokens, property_tokens,
@@ -105,6 +111,21 @@ def ensure_lexical_schema(connection: sqlite3.Connection) -> None:
             heading_tokens, tokenize='ascii'
         );
     """)
+
+
+    nav_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(file_nav_meta)")}
+    if "tags_json" not in nav_columns:
+        connection.execute(
+            "ALTER TABLE file_nav_meta ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'"
+        )
+    if "dates_json" not in nav_columns:
+        connection.execute(
+            "ALTER TABLE file_nav_meta ADD COLUMN dates_json TEXT NOT NULL DEFAULT '{}'"
+        )
+    if "num_props_json" not in nav_columns:
+        connection.execute(
+            "ALTER TABLE file_nav_meta ADD COLUMN num_props_json TEXT NOT NULL DEFAULT '{}'"
+        )
 
 
 def lexical_index_problems(connection: sqlite3.Connection) -> list[str]:
@@ -261,19 +282,41 @@ def upsert_file_nav_meta(
     title_norm: str,
     aliases: list[str],
     properties: dict[str, list[str]],
+    tags: list[str] | None = None,
+    dates: dict[str, str] | None = None,
+    numeric_props: dict[str, list[float]] | None = None,
 ) -> None:
-    connection.execute(
-        "INSERT OR REPLACE INTO file_nav_meta "
-        "(file_path, stem_norm, title_norm, aliases_json, props_json) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (
-            file_path,
-            stem_norm,
-            title_norm,
-            json.dumps(aliases, ensure_ascii=False),
-            json.dumps(properties, ensure_ascii=False),
-        ),
-    )
+    nav_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(file_nav_meta)")}
+    if "tags_json" in nav_columns and "dates_json" in nav_columns and "num_props_json" in nav_columns:
+        connection.execute(
+            "INSERT OR REPLACE INTO file_nav_meta "
+            "(file_path, stem_norm, title_norm, aliases_json, props_json, "
+            "tags_json, dates_json, num_props_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                file_path,
+                stem_norm,
+                title_norm,
+                json.dumps(aliases, ensure_ascii=False),
+                json.dumps(properties, ensure_ascii=False),
+                json.dumps(tags or [], ensure_ascii=False),
+                json.dumps(dates or {}, ensure_ascii=False),
+                json.dumps(numeric_props or {}, ensure_ascii=False),
+            ),
+        )
+    else:
+        connection.execute(
+            "INSERT OR REPLACE INTO file_nav_meta "
+            "(file_path, stem_norm, title_norm, aliases_json, props_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                file_path,
+                stem_norm,
+                title_norm,
+                json.dumps(aliases, ensure_ascii=False),
+                json.dumps(properties, ensure_ascii=False),
+            ),
+        )
 
 
 def _has_table(connection: sqlite3.Connection, table_name: str) -> bool:

@@ -4,7 +4,8 @@ import json
 import logging
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date, datetime
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -37,9 +38,41 @@ class FileNavMeta:
     title_norm: str
     aliases: list[str]
     properties: dict[str, list[str]]
+    tags: list[str] = field(default_factory=list)
+    dates: dict[str, str] = field(default_factory=dict)
+    numeric_props: dict[str, list[float]] = field(default_factory=dict)
 
 
 _NAV_STRIP_RE = re.compile(r"[\s_\-]+")
+_ISO_DATE_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:[T\s].*)?$")
+_CLEAN_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+
+
+def _extract_iso_date(value: Any) -> str | None:
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d")
+    if isinstance(value, date):
+        return value.strftime("%Y-%m-%d")
+    if isinstance(value, str):
+        m = _ISO_DATE_PREFIX_RE.match(value.strip())
+        if m:
+            return m.group(1)
+    return None
+
+
+def _extract_number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        cleaned = value.strip().replace(",", "")
+        if _CLEAN_NUM_RE.match(cleaned):
+            try:
+                return float(cleaned)
+            except ValueError:
+                return None
+    return None
 
 
 def normalize_nav_key(text: str) -> str:
@@ -57,7 +90,10 @@ def extract_file_nav_meta(file_path: str, text: str) -> FileNavMeta:
 
     title_raw = ""
     raw_aliases: list[str] = []
+    raw_tags: list[str] = []
     props: dict[str, list[str]] = {}
+    dates: dict[str, str] = {}
+    num_props: dict[str, list[float]] = {}
 
     for raw_key, raw_value in metadata.items():
         key_str = str(raw_key)
@@ -70,11 +106,29 @@ def extract_file_nav_meta(file_path: str, text: str) -> FileNavMeta:
                 title_raw = vals[0]
         if lowered in {"alias", "aliases"}:
             raw_aliases.extend(_scalar_values(raw_value))
+        if lowered in {"tag", "tags"}:
+            raw_tags.extend(_scalar_values(raw_value))
         k_norm = normalize_nav_key(key_str)
         if not k_norm:
             continue
+        iso_date = _extract_iso_date(raw_value)
+        if iso_date and lowered not in dates:
+            dates[lowered] = iso_date
         norm_vals: list[str] = []
         seen_vals: set[str] = set()
+        raw_items = raw_value if isinstance(raw_value, list) else [raw_value]
+        for item in raw_items:
+            num_val = _extract_number(item)
+            if num_val is not None:
+                bucket = num_props.setdefault(k_norm, [])
+                if len(bucket) < 32 and num_val not in bucket:
+                    bucket.append(num_val)
+            if isinstance(item, (date, datetime)):
+                item_str = item.strftime("%Y-%m-%d")
+                v_norm = normalize_nav_key(item_str)
+                if v_norm and v_norm not in seen_vals:
+                    seen_vals.add(v_norm)
+                    norm_vals.append(v_norm)
         for val in _scalar_values(raw_value):
             v_norm = normalize_nav_key(val)
             if v_norm and v_norm not in seen_vals:
@@ -87,6 +141,15 @@ def extract_file_nav_meta(file_path: str, text: str) -> FileNavMeta:
             for nv in norm_vals:
                 if nv not in existing and len(existing) < 32:
                     existing.append(nv)
+
+    raw_tags.extend(match.group(1) for match in INLINE_TAG_RE.finditer(_body))
+    tags_norm: list[str] = []
+    seen_tags: set[str] = set()
+    for t in _bounded_dedupe(value.lstrip("#") for value in raw_tags if value.lstrip("#")):
+        t_low = t.casefold()
+        if t_low and t_low not in seen_tags:
+            seen_tags.add(t_low)
+            tags_norm.append(t_low)
 
     aliases_norm: list[str] = []
     seen_alias: set[str] = set()
@@ -101,6 +164,9 @@ def extract_file_nav_meta(file_path: str, text: str) -> FileNavMeta:
         title_norm=normalize_nav_key(title_raw),
         aliases=aliases_norm,
         properties=props,
+        tags=tags_norm,
+        dates=dates,
+        numeric_props=num_props,
     )
 
 

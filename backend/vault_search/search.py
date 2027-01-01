@@ -8,6 +8,7 @@ import sqlite3
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -17,8 +18,22 @@ from .config import SearchConfig
 from .document_fields import normalize_nav_key
 from .index_metadata import validate_index_files
 from .model_manager import ModelManager
+from .query_filters import matches_file_filters, parse_inline_filters
 from .tokenizer import tokenize
 from .wiki_expansion import expand_wiki_sources
+
+
+@dataclass(frozen=True, slots=True)
+class _NavMetaRow:
+    file_path: str
+    stem_norm: str
+    title_norm: str
+    aliases: tuple[str, ...]
+    props: dict[str, tuple[str, ...]]
+    tags: tuple[str, ...]
+    dates: dict[str, str]
+    num_props: dict[str, tuple[float, ...]]
+    modified_ns: int
 
 FILE_FIELD_WEIGHTS = (10.0, 7.0, 8.0, 3.0, 2.0)
 
@@ -289,7 +304,7 @@ class SearchEngine:
         self.model = model
         self.kiwi = kiwi
         self._nav_cache_key: tuple[str, int, int] | None = None
-        self._nav_cache_rows: list[tuple[str, str, str, tuple[str, ...], dict[str, tuple[str, ...]]]] = []
+        self._nav_cache_rows: list[_NavMetaRow] = []
         self._avg_stats_key: tuple[str, int, int] | None = None
         self._avg_stats: tuple[int, float, float, float, float, float, float, float] | None = None
         self._vocab_cache_key: tuple[str, int, int] | None = None
@@ -338,9 +353,46 @@ class SearchEngine:
         if problems:
             raise IndexCompatibilityError(problems)
 
-        query_tokens = tokenize(query, self.kiwi) or query.lower().split()
+        parsed_filters = parse_inline_filters(query)
+        effective_query = (
+            parsed_filters.residual_query if parsed_filters.has_filters else query
+        )
+        requested = max(1, int(top_k or self.config.final_top_k))
+        query_tokens = (
+            tokenize(effective_query, self.kiwi) or effective_query.lower().split()
+            if effective_query.strip()
+            else []
+        )
         connection = sqlite3.connect(str(self.config.db_path))
         try:
+            allowed_files: set[str] | None = None
+            nav_rows_for_filter: list[_NavMetaRow] = []
+            if parsed_filters.has_filters:
+                nav_rows_for_filter = self._load_nav_cache(connection)
+                allowed_files = {
+                    row.file_path
+                    for row in nav_rows_for_filter
+                    if matches_file_filters(
+                        parsed_filters,
+                        file_path=row.file_path,
+                        tags=row.tags,
+                        props=row.props,
+                        num_props=row.num_props,
+                        dates=row.dates,
+                        modified_ns=row.modified_ns,
+                    )
+                }
+                if parsed_filters.negated_terms and allowed_files:
+                    allowed_files = self._apply_negated_terms(
+                        connection, allowed_files, parsed_filters.negated_terms
+                    )
+                if not allowed_files:
+                    return SearchOutcome([], 0, requested, 0)
+                if not effective_query.strip():
+                    return self._pure_filter_outcome(
+                        connection, nav_rows_for_filter, allowed_files, requested
+                    )
+
             bm25_results = self._bm25(connection, query_tokens, match_mode)
             bm25_ids = [row[0] for row in bm25_results]
             effective_query_tokens = query_tokens
@@ -368,7 +420,7 @@ class SearchEngine:
 
             from usearch.index import Index
 
-            vector = self.model.encode_query(query)
+            vector = self.model.encode_query(effective_query)
             vector_index = Index.restore(str(self.config.vector_path))
             assert (
                 vector_index is not None
@@ -427,7 +479,7 @@ class SearchEngine:
             channels.append(("vector", vector_ids, 1.0))
 
             # Exact navigation match channel (title / stem / alias / Korean key:value property)
-            nav_hits = self._nav_match_files(connection, query)
+            nav_hits = self._nav_match_files(connection, effective_query)
             nav_ids = _file_candidate_ids(
                 connection,
                 [(fp, score) for fp, score, _kind in nav_hits],
@@ -527,7 +579,15 @@ class SearchEngine:
                 if filtered_ranked:
                     ranked = filtered_ranked
 
-            requested = max(1, int(top_k or self.config.final_top_k))
+            if allowed_files is not None:
+                ranked = [
+                    (cid, score)
+                    for cid, score in ranked
+                    if cid in rows and rows[cid][0] in allowed_files
+                ]
+                if not ranked:
+                    return SearchOutcome([], 0, requested, 0)
+
             selected = select_diverse(
                 ranked, rows, requested, self.config.max_chunks_per_file
             )
@@ -604,17 +664,18 @@ class SearchEngine:
                         )
                     entry["rrf_contributions"] = contributions
                 results.append(entry)
-            results = expand_wiki_sources(
-                connection,
-                self.config,
-                results,
-                query,
-                intent,
-                requested,
-                verbose,
-                query_tokens,
-                match_mode,
-            )
+            if allowed_files is None:
+                results = expand_wiki_sources(
+                    connection,
+                    self.config,
+                    results,
+                    query,
+                    intent,
+                    requested,
+                    verbose,
+                    query_tokens,
+                    match_mode,
+                )
             return SearchOutcome(results, len(candidate_ids), requested, len(results))
         finally:
             connection.close()
@@ -726,9 +787,86 @@ class SearchEngine:
         except sqlite3.Error:
             return []
 
-    def _load_nav_cache(
-        self, connection: sqlite3.Connection
-    ) -> list[tuple[str, str, str, tuple[str, ...], dict[str, tuple[str, ...]]]]:
+    def _apply_negated_terms(
+        self,
+        connection: sqlite3.Connection,
+        allowed_files: set[str],
+        negated_terms: tuple[str, ...],
+    ) -> set[str]:
+        """Exclude any note whose path or chunk text contains any negated term."""
+        low_terms = [t.casefold() for t in negated_terms if t]
+        if not low_terms:
+            return allowed_files
+        remaining = {
+            fp for fp in allowed_files
+            if not any(term in fp.casefold() for term in low_terms)
+        }
+        if not remaining:
+            return set()
+        fp_list = list(remaining)
+        excluded: set[str] = set()
+        for start in range(0, len(fp_list), 400):
+            batch = fp_list[start : start + 400]
+            ph = ",".join("?" for _ in batch)
+            for fp, content in connection.execute(
+                f"SELECT file_path, content FROM chunks WHERE file_path IN ({ph})",
+                batch,
+            ).fetchall():
+                fp_s = str(fp)
+                if fp_s in excluded:
+                    continue
+                low_body = str(content).casefold()
+                if any(term in low_body for term in low_terms):
+                    excluded.add(fp_s)
+        return remaining - excluded
+
+    def _pure_filter_outcome(
+        self,
+        connection: sqlite3.Connection,
+        nav_rows: list[_NavMetaRow],
+        allowed_files: set[str],
+        requested: int,
+    ) -> SearchOutcome:
+        """Return matching notes sorted by recency when a query consists solely of inline filters."""
+        matched_rows = [row for row in nav_rows if row.file_path in allowed_files]
+        matched_rows.sort(key=lambda r: (-r.modified_ns, r.file_path))
+        top_rows = matched_rows[:requested]
+        if not top_rows:
+            return SearchOutcome([], 0, requested, 0)
+        fps = [r.file_path for r in top_rows]
+        ph = ",".join("?" for _ in fps)
+        first_chunk_by_file: dict[str, tuple[str, list[str], int]] = {}
+        for fp, content, heading_json, start_line in connection.execute(
+            f"SELECT file_path, content, heading_path, start_line "
+            f"FROM chunks WHERE file_path IN ({ph}) ORDER BY file_path, chunk_index",
+            fps,
+        ).fetchall():
+            fp_s = str(fp)
+            if fp_s not in first_chunk_by_file:
+                try:
+                    hp = json.loads(str(heading_json))
+                    headings = [str(h) for h in hp] if isinstance(hp, list) else []
+                except ValueError:
+                    headings = []
+                first_chunk_by_file[fp_s] = (str(content), headings, int(start_line))
+        results: list[dict[str, Any]] = []
+        for idx, row in enumerate(top_rows, 1):
+            content, headings, start_line = first_chunk_by_file.get(row.file_path, ("", [], 1))
+            results.append(
+                {
+                    "rank": idx,
+                    "file_path": row.file_path,
+                    "score": 1.0,
+                    "content": content,
+                    "heading_path": headings,
+                    "start_line": start_line,
+                    "open_line": 1,
+                    "snippet": _select_semantic_snippet(content, []),
+                }
+            )
+        return SearchOutcome(results, len(matched_rows), requested, len(results))
+
+    def _load_nav_cache(self, connection: sqlite3.Connection) -> list[_NavMetaRow]:
         try:
             stat = self.config.db_path.stat()
             cache_key = (str(self.config.db_path), stat.st_size, stat.st_mtime_ns)
@@ -737,11 +875,45 @@ class SearchEngine:
         if cache_key is not None and cache_key == self._nav_cache_key:
             return self._nav_cache_rows
 
-        rows: list[tuple[str, str, str, tuple[str, ...], dict[str, tuple[str, ...]]]] = []
-        if _has_sqlite_table(connection, "file_nav_meta"):
-            for fp, stem_norm, title_norm, aliases_json, props_json in connection.execute(
-                "SELECT file_path, stem_norm, title_norm, aliases_json, props_json FROM file_nav_meta"
+        modified_by_file: dict[str, int] = {}
+        if _has_sqlite_table(connection, "file_state"):
+            for fp, mod_ns in connection.execute(
+                "SELECT file_path, modified_ns FROM file_state"
             ).fetchall():
+                modified_by_file[str(fp)] = int(mod_ns or 0)
+
+        rows: list[_NavMetaRow] = []
+        if _has_sqlite_table(connection, "file_nav_meta"):
+            nav_cols = {
+                str(r[1])
+                for r in connection.execute("PRAGMA table_info(file_nav_meta)").fetchall()
+            }
+            has_ext = (
+                "tags_json" in nav_cols
+                and "dates_json" in nav_cols
+                and "num_props_json" in nav_cols
+            )
+            fallback_tags: dict[str, tuple[str, ...]] = {}
+            if not has_ext and _has_sqlite_table(connection, "file_fields"):
+                for fp, tag_tokens in connection.execute(
+                    "SELECT file_path, tag_tokens FROM file_fields"
+                ).fetchall():
+                    toks = tuple(str(t).casefold() for t in str(tag_tokens or "").split() if t)
+                    if toks:
+                        fallback_tags[str(fp)] = toks
+
+            sql = (
+                "SELECT file_path, stem_norm, title_norm, aliases_json, props_json, "
+                "tags_json, dates_json, num_props_json FROM file_nav_meta"
+                if has_ext
+                else "SELECT file_path, stem_norm, title_norm, aliases_json, props_json FROM file_nav_meta"
+            )
+            for db_row in connection.execute(sql).fetchall():
+                fp_s = str(db_row[0])
+                stem_norm = str(db_row[1])
+                title_norm = str(db_row[2])
+                aliases_json = db_row[3]
+                props_json = db_row[4]
                 try:
                     raw_aliases = json.loads(str(aliases_json))
                     aliases = tuple(str(a) for a in raw_aliases) if isinstance(raw_aliases, list) else ()
@@ -760,11 +932,72 @@ class SearchEngine:
                     )
                 except ValueError:
                     props = {}
-                rows.append((str(fp), str(stem_norm), str(title_norm), aliases, props))
+                tags: tuple[str, ...] = ()
+                dates: dict[str, str] = {}
+                num_props: dict[str, tuple[float, ...]] = {}
+                if has_ext:
+                    try:
+                        raw_tags = json.loads(str(db_row[5]))
+                        tags = (
+                            tuple(str(t).casefold() for t in raw_tags if t)
+                            if isinstance(raw_tags, list)
+                            else ()
+                        )
+                    except ValueError:
+                        tags = ()
+                    try:
+                        raw_dates = json.loads(str(db_row[6]))
+                        dates = (
+                            {str(k).casefold(): str(v) for k, v in raw_dates.items()}
+                            if isinstance(raw_dates, dict)
+                            else {}
+                        )
+                    except ValueError:
+                        dates = {}
+                    try:
+                        raw_nums = json.loads(str(db_row[7]))
+                        num_props = (
+                            {
+                                str(k): tuple(float(x) for x in v)
+                                for k, v in raw_nums.items()
+                                if isinstance(v, list)
+                            }
+                            if isinstance(raw_nums, dict)
+                            else {}
+                        )
+                    except (ValueError, TypeError):
+                        num_props = {}
+                else:
+                    tags = fallback_tags.get(fp_s, ())
+                rows.append(
+                    _NavMetaRow(
+                        file_path=fp_s,
+                        stem_norm=stem_norm,
+                        title_norm=title_norm,
+                        aliases=aliases,
+                        props=props,
+                        tags=tags,
+                        dates=dates,
+                        num_props=num_props,
+                        modified_ns=modified_by_file.get(fp_s, 0),
+                    )
+                )
         else:
             for (fp,) in connection.execute("SELECT file_path FROM file_fields").fetchall():
                 fp_s = str(fp)
-                rows.append((fp_s, normalize_nav_key(PurePosixPath(fp_s).stem), "", (), {}))
+                rows.append(
+                    _NavMetaRow(
+                        file_path=fp_s,
+                        stem_norm=normalize_nav_key(PurePosixPath(fp_s).stem),
+                        title_norm="",
+                        aliases=(),
+                        props={},
+                        tags=(),
+                        dates={},
+                        num_props={},
+                        modified_ns=modified_by_file.get(fp_s, 0),
+                    )
+                )
 
         if cache_key is not None:
             self._nav_cache_key = cache_key
@@ -782,7 +1015,14 @@ class SearchEngine:
 
         nav_rows = self._load_nav_cache(connection)
         matches: list[tuple[str, float, str]] = []
-        for fp, stem_norm, title_norm, aliases, props in nav_rows:
+        for row in nav_rows:
+            fp, stem_norm, title_norm, aliases, props = (
+                row.file_path,
+                row.stem_norm,
+                row.title_norm,
+                row.aliases,
+                row.props,
+            )
             best_score = 0.0
             best_kind = ""
 
@@ -828,7 +1068,13 @@ class SearchEngine:
 
         if not matches and not clauses and len(q_norm) >= 5:
             # Auxiliary limited fuzzy (edit-distance-1) and unspaced substring nav matching
-            for fp, stem_norm, title_norm, aliases, _props in nav_rows:
+            for row in nav_rows:
+                fp, stem_norm, title_norm, aliases = (
+                    row.file_path,
+                    row.stem_norm,
+                    row.title_norm,
+                    row.aliases,
+                )
                 best_score = 0.0
                 best_kind = ""
                 if (
