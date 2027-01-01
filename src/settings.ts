@@ -1,3 +1,4 @@
+import { DEFAULT_MOBILE_SNAPSHOT_FOLDER } from "./constants";
 import type {
   EnginePreference,
   LoadPolicy,
@@ -231,7 +232,7 @@ export function migrateSettings(settings: VaultSearchSettings): boolean {
     // v4: mobile snapshot export fields (opt-in, off by default).
     settings.mobileExportEnabled = settings.mobileExportEnabled ?? false;
     settings.mobileSnapshotFolder =
-      settings.mobileSnapshotFolder || "AI Vault Search/mobile-index";
+      settings.mobileSnapshotFolder || DEFAULT_MOBILE_SNAPSHOT_FOLDER;
     settings.mobileEmbeddingModel =
       settings.mobileEmbeddingModel || "gemini-embedding-001";
     settings.mobileEmbeddingDim = Number(settings.mobileEmbeddingDim) || 768;

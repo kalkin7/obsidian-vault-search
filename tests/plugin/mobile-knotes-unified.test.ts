@@ -5,7 +5,19 @@ import {
   publishVaultToKnotesMobile,
   type VaultAdapterLike,
 } from "../../src/knotes-export/publisher";
-import { KNOTES_GEMINI_VECTOR_DIM } from "../../src/knotes-export/reader";
+import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
+import {
+  KNOTES_GEMINI_VECTOR_DIM,
+  KNOTES_GRANITE_VECTOR_DIM,
+  KNOTES_MOBILE_SCHEMA,
+  KNOTES_PINNED_MODEL_FILE,
+  KNOTES_PINNED_MODEL_REPO,
+  KNOTES_PINNED_MODEL_REVISION,
+  KNOTES_VECTOR_LAYOUT,
+} from "../../src/knotes-export/reader";
+import { KNOTES_TOKENIZER_VERSION } from "../../src/knotes-export/tokenizer";
+import { KnotesPackageStore } from "../../src/mobile/knotes-package-store";
 import { MobileBackendManager } from "../../src/mobile/mobile-backend";
 import { searchVerifiedKnotesPackage } from "../../src/mobile/knotes-search-engine";
 import { cloneSettings } from "../../src/settings";
@@ -192,5 +204,281 @@ describe("Unified knotes-mobile/1 Obsidian Mobile round-trip", () => {
     expect(reloaded?.releaseId).toBe("rel-unified-2");
     expect(manager.status.device).toBe("lexical-only");
     vi.restoreAllMocks();
+  });
+
+  it("rejects traversal manifestPath and disallowed/oversized manifest file entries BEFORE readBinary", async () => {
+    const readPaths: string[] = [];
+    const { adapter, files } = makeMemoryAdapter();
+    const origRead = adapter.readBinary;
+    adapter.readBinary = async (p: string) => {
+      readPaths.push(p);
+      return origRead(p);
+    };
+    const app = makeMockApp({}, adapter);
+    const store = new KnotesPackageStore(app, () => "9_System/knotes-mobile");
+    const enc = new TextEncoder();
+
+    // 1) Traversal manifestPath
+    files.set(
+      "9_System/knotes-mobile/current.json",
+      enc.encode(
+        JSON.stringify({
+          schema: KNOTES_MOBILE_SCHEMA,
+          releaseId: "rel-bad-1",
+          manifestPath: "../../secret.json",
+          manifestSha256: "a".repeat(64),
+          previousReleaseId: null,
+        }),
+      ),
+    );
+    files.set("secret.json", enc.encode("{}"));
+    await expect(store.ensureLoaded(true)).rejects.toThrow(/unsafe manifestPath/);
+    expect(readPaths).not.toContain("secret.json");
+
+    // 2) Disallowed filename inside manifest.files
+    readPaths.length = 0;
+    const badManifestBytes = enc.encode(
+      JSON.stringify({
+        schema: KNOTES_MOBILE_SCHEMA,
+        releaseId: "rel-bad-2",
+        files: [{ name: "../evil.json", bytes: 2, sha256: "a".repeat(64) }],
+      }),
+    );
+    files.set(
+      "9_System/knotes-mobile/current.json",
+      enc.encode(
+        JSON.stringify({
+          schema: KNOTES_MOBILE_SCHEMA,
+          releaseId: "rel-bad-2",
+          manifestPath: "releases/rel-bad-2/manifest.json",
+          manifestSha256: createHash("sha256").update(badManifestBytes).digest("hex"),
+          previousReleaseId: null,
+        }),
+      ),
+    );
+    files.set("9_System/knotes-mobile/releases/rel-bad-2/manifest.json", badManifestBytes);
+    await expect(store.ensureLoaded(true)).rejects.toThrow(/disallowed file name/);
+    expect(readPaths.some((p) => p.includes("evil.json"))).toBe(false);
+
+    // 3) Oversized file entry (> 64 MiB) rejected before reading
+    readPaths.length = 0;
+    const bigManifestBytes = enc.encode(
+      JSON.stringify({
+        schema: KNOTES_MOBILE_SCHEMA,
+        releaseId: "rel-bad-3",
+        files: [{ name: "docs.json.gz", bytes: 65 * 1024 * 1024, sha256: "a".repeat(64) }],
+      }),
+    );
+    files.set(
+      "9_System/knotes-mobile/current.json",
+      enc.encode(
+        JSON.stringify({
+          schema: KNOTES_MOBILE_SCHEMA,
+          releaseId: "rel-bad-3",
+          manifestPath: "releases/rel-bad-3/manifest.json",
+          manifestSha256: createHash("sha256").update(bigManifestBytes).digest("hex"),
+          previousReleaseId: null,
+        }),
+      ),
+    );
+    files.set("9_System/knotes-mobile/releases/rel-bad-3/manifest.json", bigManifestBytes);
+    files.set("9_System/knotes-mobile/releases/rel-bad-3/docs.json.gz", enc.encode("xx"));
+    await expect(store.ensureLoaded(true)).rejects.toThrow(/invalid byte length/);
+    expect(readPaths.some((p) => p.endsWith("docs.json.gz"))).toBe(false);
+  });
+
+  it("invalidates stale in-flight load via loadEpoch on clear()/ensureLoaded(true)", async () => {
+    const { adapter } = makeMemoryAdapter();
+    const app = makeMockApp(
+      { "2_Notes/doc-a.md": "첫번째 문서입니다." },
+      adapter,
+    );
+    await publishVaultToKnotesMobile(app, {
+      releaseId: "rel-epoch-1",
+      allowExternalEmbedding: false,
+      allowLexicalFallback: true,
+    });
+
+    let releaseFirstRead!: () => void;
+    const firstReadGate = new Promise<void>((r) => {
+      releaseFirstRead = r;
+    });
+    let pausedOnce = false;
+    const origRead = adapter.readBinary;
+    adapter.readBinary = async (p: string) => {
+      if (!pausedOnce && p.endsWith("current.json")) {
+        pausedOnce = true;
+        await firstReadGate;
+      }
+      return origRead(p);
+    };
+
+    const store = new KnotesPackageStore(app, () => "9_System/knotes-mobile");
+    const staleLoad = store.ensureLoaded();
+    await Promise.resolve();
+
+    // Publish newer release and forceRefresh while staleLoad is still paused
+    await publishVaultToKnotesMobile(app, {
+      releaseId: "rel-epoch-2",
+      allowExternalEmbedding: false,
+      allowLexicalFallback: true,
+    });
+    const freshLoad = await store.ensureLoaded(true);
+    expect(freshLoad?.releaseId).toBe("rel-epoch-2");
+
+    // Let staleLoad finish — it must NOT overwrite cached rel-epoch-2
+    releaseFirstRead();
+    await staleLoad;
+    const cachedAfter = await store.ensureLoaded();
+    expect(cachedAfter?.releaseId).toBe("rel-epoch-2");
+  });
+
+  it("promotes exact title match over >60 docs and expands wiki sources honoring intent and verbose channels", async () => {
+    const { adapter } = makeMemoryAdapter();
+    const docMap: Record<string, string> = {};
+    for (let i = 0; i < 65; i++) {
+      docMap[`2_Notes/comp-${i}.md`] = `타겟문서 타겟문서 타겟문서 반복 키워드 본문 ${i}`;
+    }
+    docMap["8_Wiki/issues/apt/타겟문서.md"] =
+      "---\ntitle: 타겟문서\nsources:\n  - 1_Journal/daily/2026-12-05.md\n---\n\n요약 노트";
+    docMap["1_Journal/daily/2026-12-05.md"] = "원본 일지 기록 내용";
+
+    const app = makeMockApp(docMap, adapter);
+    await publishVaultToKnotesMobile(app, {
+      releaseId: "rel-rank-1",
+      allowExternalEmbedding: false,
+      allowLexicalFallback: true,
+    });
+
+    const store = new KnotesPackageStore(app, () => "9_System/knotes-mobile");
+    const loaded = await store.ensureLoaded();
+    expect(loaded).not.toBeNull();
+
+    // Exact title match survives >60 competing BM25 docs
+    const exactHits = searchVerifiedKnotesPackage(loaded!.pkg, "타겟문서", {
+      topK: 40,
+      rrfK: 60,
+      verbose: true,
+      intent: "fact",
+    });
+    expect(exactHits[0]?.file_path).toBe("8_Wiki/issues/apt/타겟문서.md");
+    // intent: "fact" suppresses wiki source expansion
+    expect(exactHits.some((r) => r.source === "wiki_sources")).toBe(false);
+
+    // intent: "timeline" expands wiki_sources even when results.length === topK (>30)
+    const timelineHits = searchVerifiedKnotesPackage(loaded!.pkg, "타겟문서", {
+      topK: 40,
+      rrfK: 60,
+      verbose: true,
+      intent: "timeline",
+    });
+    const expanded = timelineHits.find((r) => r.file_path === "1_Journal/daily/2026-12-05.md");
+    expect(expanded).toBeDefined();
+    expect(expanded?.source).toBe("wiki_sources");
+    expect(expanded?.channels).toEqual(["wiki_sources"]);
+  });
+
+  it("reports device: lexical-only for legacy Granite knotes-mobile/1 package even with Gemini key", async () => {
+    const { adapter, files } = makeMemoryAdapter();
+    const root = "9_System/knotes-mobile";
+    const rel = "rel-granite-1";
+    const sha = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
+    const gz = (v: unknown) => new Uint8Array(gzipSync(JSON.stringify(v)));
+
+    const vecs = new Uint8Array(new Int8Array(KNOTES_GRANITE_VECTOR_DIM).buffer);
+    const scales = new Uint8Array(new Float64Array([0.01]).buffer);
+    const pkgFiles: Record<string, Uint8Array> = {
+      "docs.json.gz": gz([
+        {
+          docId: "d1",
+          path: "2_Notes/g.md",
+          title: "Granite",
+          type: "source",
+          mtime: 1,
+          size: 12,
+          contentHash: sha(new TextEncoder().encode("Granite test")),
+          excerpts: ["Granite test"],
+        },
+      ]),
+      "wiki.json.gz": gz([]),
+      "chunks.json.gz": gz([
+        {
+          chunkId: "c1",
+          docId: "d1",
+          heading: "",
+          startLine: 1,
+          endLine: 1,
+          vectorRow: 0,
+        },
+      ]),
+      "vectors.i8": vecs,
+      "scales.f64le": scales,
+      "terms.json.gz": gz({
+        tokenizerVersion: KNOTES_TOKENIZER_VERSION,
+        totalChunks: 1,
+        avgFieldLengths: { title: 1, path: 1, body: 1 },
+        fields: { body: { df: {}, postings: {}, lengths: [1] } },
+      }),
+      "links.json.gz": gz([]),
+    };
+
+    const manifestBytes = new TextEncoder().encode(
+      JSON.stringify({
+        schema: KNOTES_MOBILE_SCHEMA,
+        readerMinVersion: "1.0.0",
+        model: {
+          provider: "seek-granite",
+          repo: KNOTES_PINNED_MODEL_REPO,
+          revision: KNOTES_PINNED_MODEL_REVISION,
+          file: KNOTES_PINNED_MODEL_FILE,
+          dim: KNOTES_GRANITE_VECTOR_DIM,
+          pooling: "cls",
+          normalize: true,
+        },
+        source: { seek: "1.3.4", chunkerVersion: 1 },
+        vectorLayout: KNOTES_VECTOR_LAYOUT,
+        tokenizerVersion: KNOTES_TOKENIZER_VERSION,
+        releaseId: rel,
+        createdAt: "2026-12-31T00:00:00.000Z",
+        scopeVersion: 1,
+        counts: { wiki: 0, docs: 1, chunks: 1, vectors: 1 },
+        files: Object.entries(pkgFiles).map(([name, buf]) => ({
+          name,
+          bytes: buf.byteLength,
+          sha256: sha(buf),
+        })),
+      }),
+    );
+
+    files.set(`${root}/releases/${rel}/manifest.json`, manifestBytes);
+    for (const [name, buf] of Object.entries(pkgFiles)) {
+      files.set(`${root}/releases/${rel}/${name}`, buf);
+    }
+    files.set(
+      `${root}/current.json`,
+      new TextEncoder().encode(
+        JSON.stringify({
+          schema: KNOTES_MOBILE_SCHEMA,
+          releaseId: rel,
+          manifestPath: `releases/${rel}/manifest.json`,
+          manifestSha256: sha(manifestBytes),
+          previousReleaseId: null,
+        }),
+      ),
+    );
+
+    const app = makeMockApp({}, adapter);
+    const settings = cloneSettings(DEFAULT_SETTINGS);
+    settings.mobileSearchBackend = "snapshot";
+    const manager = new MobileBackendManager(
+      app,
+      () => settings,
+      () => "fake-gemini-key",
+      () => "",
+      () => undefined,
+    );
+    await manager.ensureStarted();
+    expect(manager.status.state).toBe("ready");
+    expect(manager.status.device).toBe("lexical-only");
   });
 });

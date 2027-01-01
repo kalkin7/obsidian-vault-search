@@ -66,6 +66,11 @@ import {
 } from "./knotes-export/exporter";
 import { publishVaultToKnotesMobile, type KnotesEmbedChunksFn } from "./knotes-export/publisher";
 import {
+  KNOTES_GEMINI_MODEL_ID,
+  KNOTES_GEMINI_VECTOR_DIM,
+  KNOTES_MOBILE_SCHEMA,
+} from "./knotes-export/reader";
+import {
   getEffectiveExcludeGlobs,
   loadLlmWikiExcludePatterns,
 } from "./dashboard/wiki-index";
@@ -429,16 +434,14 @@ export default class VaultSearchPlugin extends Plugin {
     ) {
       this.settings.mobileSearchBackend = "auto";
     }
+    let folderMigrated = false;
     const rawMobFolder = String(this.settings.mobileSnapshotFolder || "")
       .trim()
       .replace(/\\/g, "/")
       .replace(/^\/+|\/+$/g, "");
-    if (
-      !rawMobFolder ||
-      rawMobFolder === "AI Vault Search/mobile-index" ||
-      rawMobFolder === "9_System/AI Vault Search/mobile-index"
-    ) {
+    if (rawMobFolder !== KNOTES_MOBILE_PACKAGE_ROOT) {
       this.settings.mobileSnapshotFolder = KNOTES_MOBILE_PACKAGE_ROOT;
+      folderMigrated = true;
     }
     if (!["off", "default", "high"].includes(String(this.settings.recencyMode))) {
       this.settings.recencyMode = "off";
@@ -516,7 +519,8 @@ export default class VaultSearchPlugin extends Plugin {
         8000,
       );
     }
-    const migrated = migrateSettings(this.settings) || mcpMigration.changed;
+    const migrated =
+      migrateSettings(this.settings) || mcpMigration.changed || folderMigrated;
     if (loaded?.loadPolicy === undefined) {
       this.settings.loadPolicy = defaultLoadPolicy(this.settings.engine);
     }
@@ -680,7 +684,15 @@ export default class VaultSearchPlugin extends Plugin {
     if (this.knotesMobilePublishInFlight) {
       throw new Error("K_Notes Mobile 패키지 발행이 이미 진행 중입니다.");
     }
+    if (this.mobileAutoPublishTimer !== null) {
+      clearTimeout(this.mobileAutoPublishTimer);
+      this.mobileAutoPublishTimer = null;
+    }
+    const isManual = !options?.isBackground;
     this.knotesMobilePublishInFlight = true;
+    if (isManual) {
+      this.manualMobileExportInFlight = true;
+    }
     const hasGeminiKey = Boolean(getGeminiApiKey(this.app));
     const allowExternalEmbedding =
       hasGeminiKey && this.settings.mobileExportEnabled;
@@ -721,8 +733,8 @@ export default class VaultSearchPlugin extends Plugin {
         state: "exporting",
         folder: KNOTES_MOBILE_PACKAGE_ROOT,
         exported_folder: prev?.exported_folder ?? KNOTES_MOBILE_PACKAGE_ROOT,
-        embedding_model: this.settings.mobileEmbeddingModel,
-        embedding_dim: this.settings.mobileEmbeddingDim,
+        embedding_model: KNOTES_GEMINI_MODEL_ID,
+        embedding_dim: KNOTES_GEMINI_VECTOR_DIM,
         base_generation: prev?.base_generation ?? null,
         delta_generation: null,
         file_count: prev?.file_count ?? 0,
@@ -767,8 +779,8 @@ export default class VaultSearchPlugin extends Plugin {
           exported_folder:
             this.lastMobileExportStatus?.exported_folder ??
             KNOTES_MOBILE_PACKAGE_ROOT,
-          embedding_model: this.settings.mobileEmbeddingModel,
-          embedding_dim: this.settings.mobileEmbeddingDim,
+          embedding_model: KNOTES_GEMINI_MODEL_ID,
+          embedding_dim: KNOTES_GEMINI_VECTOR_DIM,
           base_generation: this.lastMobileExportStatus?.base_generation ?? null,
           delta_generation: null,
           file_count: this.lastMobileExportStatus?.file_count ?? 0,
@@ -793,8 +805,8 @@ export default class VaultSearchPlugin extends Plugin {
         state: "ready",
         folder: KNOTES_MOBILE_PACKAGE_ROOT,
         exported_folder: result.exportedFolder ?? KNOTES_MOBILE_PACKAGE_ROOT,
-        embedding_model: this.settings.mobileEmbeddingModel,
-        embedding_dim: this.settings.mobileEmbeddingDim,
+        embedding_model: KNOTES_GEMINI_MODEL_ID,
+        embedding_dim: KNOTES_GEMINI_VECTOR_DIM,
         base_generation: result.releaseId,
         delta_generation: null,
         file_count: p.eligibleDocs,
@@ -818,8 +830,8 @@ export default class VaultSearchPlugin extends Plugin {
         state: "error",
         folder: KNOTES_MOBILE_PACKAGE_ROOT,
         exported_folder: prev?.exported_folder ?? KNOTES_MOBILE_PACKAGE_ROOT,
-        embedding_model: this.settings.mobileEmbeddingModel,
-        embedding_dim: this.settings.mobileEmbeddingDim,
+        embedding_model: KNOTES_GEMINI_MODEL_ID,
+        embedding_dim: KNOTES_GEMINI_VECTOR_DIM,
         base_generation: prev?.base_generation ?? null,
         delta_generation: null,
         file_count: prev?.file_count ?? 0,
@@ -853,11 +865,21 @@ export default class VaultSearchPlugin extends Plugin {
       throw error;
     } finally {
       this.knotesMobilePublishInFlight = false;
+      if (isManual) {
+        this.manualMobileExportInFlight = false;
+      }
     }
   }
 
   async getMobileExportStatus(): Promise<MobileExportStatus> {
     const hasKey = Boolean(getGeminiApiKey(this.app));
+    if (this.lastMobileExportStatus?.state === "exporting") {
+      return {
+        ...this.lastMobileExportStatus,
+        enabled: this.settings.mobileExportEnabled,
+        has_api_key: hasKey,
+      };
+    }
     const adapter = this.app?.vault?.adapter as unknown as {
       exists?: (p: string) => Promise<boolean>;
       readBinary?: (p: string) => Promise<ArrayBuffer>;
@@ -873,9 +895,18 @@ export default class VaultSearchPlugin extends Plugin {
           new TextDecoder().decode(
             new Uint8Array(await adapter.readBinary(ptrPath)),
           ),
-        ) as { releaseId?: string; manifestPath?: string };
-        if (ptr.releaseId && ptr.manifestPath) {
-          const mPath = `${KNOTES_MOBILE_PACKAGE_ROOT}/${ptr.manifestPath}`;
+        ) as { schema?: unknown; releaseId?: unknown; manifestPath?: unknown };
+        const releaseId =
+          typeof ptr?.releaseId === "string" ? ptr.releaseId : "";
+        const expectedManifestPath = `releases/${releaseId}/manifest.json`;
+        if (
+          ptr &&
+          typeof ptr === "object" &&
+          ptr.schema === KNOTES_MOBILE_SCHEMA &&
+          /^[A-Za-z0-9_-]+$/.test(releaseId) &&
+          ptr.manifestPath === expectedManifestPath
+        ) {
+          const mPath = `${KNOTES_MOBILE_PACKAGE_ROOT}/${expectedManifestPath}`;
           if (await adapter.exists(mPath)) {
             const manifest = JSON.parse(
               new TextDecoder().decode(
@@ -896,17 +927,14 @@ export default class VaultSearchPlugin extends Plugin {
               : null;
             const liveStatus: MobileExportStatus = {
               enabled: this.settings.mobileExportEnabled,
-              state:
-                this.lastMobileExportStatus?.state === "exporting"
-                  ? "exporting"
-                  : "ready",
+              state: "ready",
               folder: KNOTES_MOBILE_PACKAGE_ROOT,
               exported_folder: KNOTES_MOBILE_PACKAGE_ROOT,
               embedding_model:
-                manifest.model?.modelId || this.settings.mobileEmbeddingModel,
+                manifest.model?.modelId || KNOTES_GEMINI_MODEL_ID,
               embedding_dim:
-                manifest.model?.dim || this.settings.mobileEmbeddingDim,
-              base_generation: ptr.releaseId,
+                manifest.model?.dim || KNOTES_GEMINI_VECTOR_DIM,
+              base_generation: releaseId,
               delta_generation: null,
               file_count: manifest.counts?.docs ?? 0,
               chunk_count: manifest.counts?.chunks ?? 0,
@@ -915,11 +943,10 @@ export default class VaultSearchPlugin extends Plugin {
               last_exported_at: Number.isFinite(parsedTs) ? parsedTs : null,
               last_error: null,
               has_api_key: hasKey,
-              progress_stage:
-                this.lastMobileExportStatus?.progress_stage ?? null,
-              progress_done: this.lastMobileExportStatus?.progress_done ?? 0,
-              progress_total: this.lastMobileExportStatus?.progress_total ?? 0,
-              cached_count: this.lastMobileExportStatus?.cached_count ?? 0,
+              progress_stage: null,
+              progress_done: 0,
+              progress_total: 0,
+              cached_count: 0,
             };
             this.lastMobileExportStatus = liveStatus;
             return liveStatus;
@@ -932,15 +959,11 @@ export default class VaultSearchPlugin extends Plugin {
     const idle: MobileExportStatus = {
       enabled: this.settings.mobileExportEnabled,
       state:
-        this.lastMobileExportStatus?.state === "exporting"
-          ? "exporting"
-          : this.lastMobileExportStatus?.state === "error"
-            ? "error"
-            : "idle",
+        this.lastMobileExportStatus?.state === "error" ? "error" : "idle",
       folder: KNOTES_MOBILE_PACKAGE_ROOT,
       exported_folder: null,
-      embedding_model: this.settings.mobileEmbeddingModel,
-      embedding_dim: this.settings.mobileEmbeddingDim,
+      embedding_model: KNOTES_GEMINI_MODEL_ID,
+      embedding_dim: KNOTES_GEMINI_VECTOR_DIM,
       base_generation: null,
       delta_generation: null,
       file_count: 0,
@@ -977,18 +1000,13 @@ export default class VaultSearchPlugin extends Plugin {
 
   async exportMobileSnapshot(_forceCompact = false): Promise<MobileExportStatus> {
     await this.applyDraftSettings();
-    this.manualMobileExportInFlight = true;
-    try {
-      const { status, result } = await this.runUnifiedMobilePublish({
-        isBackground: false,
-      });
-      if (!result.ok) {
-        throw new Error(result.reason ?? "모바일 패키지 발행 중단");
-      }
-      return status;
-    } finally {
-      this.manualMobileExportInFlight = false;
+    const { status, result } = await this.runUnifiedMobilePublish({
+      isBackground: false,
+    });
+    if (!result.ok) {
+      throw new Error(result.reason ?? "모바일 패키지 발행 중단");
     }
+    return status;
   }
 
   async reloadMobileSnapshot(): Promise<void> {
@@ -1465,10 +1483,6 @@ export default class VaultSearchPlugin extends Plugin {
   /** Debounced auto-apply for draft edits (batches text-field keystrokes). */
   scheduleDraftApply(): void {
     if (this.draftApplyTimer !== null) clearTimeout(this.draftApplyTimer);
-    if (this.mobileAutoPublishTimer !== null) {
-      clearTimeout(this.mobileAutoPublishTimer);
-      this.mobileAutoPublishTimer = null;
-    }
     this.draftApplyTimer = window.setTimeout(() => {
       this.draftApplyTimer = null;
       void this.applyDraftSettings().catch((error) => {
@@ -1556,6 +1570,14 @@ export default class VaultSearchPlugin extends Plugin {
       }
       if (!this.draftDirty) {
         this.syncDraftTo(this.settings);
+      }
+      if (previous.mobileExportEnabled && !next.mobileExportEnabled) {
+        if (this.mobileAutoPublishTimer !== null) {
+          clearTimeout(this.mobileAutoPublishTimer);
+          this.mobileAutoPublishTimer = null;
+        }
+      } else if (!previous.mobileExportEnabled && next.mobileExportEnabled) {
+        this.scheduleUnifiedMobilePublish();
       }
       if (impact === "all" || impact === "vectors" || impact === "restart") {
         new Notice(
@@ -2167,7 +2189,6 @@ export default class VaultSearchPlugin extends Plugin {
           new Notice("K_Notes Mobile 패키지 발행이 이미 진행 중입니다.");
           return;
         }
-        this.manualMobileExportInFlight = true;
         new Notice("K_Notes Mobile 패키지를 발행하는 중…");
         void this.runUnifiedMobilePublish({ isBackground: false })
           .then(({ result, hasGeminiKey }) => {
@@ -2197,9 +2218,6 @@ export default class VaultSearchPlugin extends Plugin {
               `모바일 패키지 발행 실패: ${this.errorMessage(error)}`,
               10000,
             );
-          })
-          .finally(() => {
-            this.manualMobileExportInFlight = false;
           });
       },
     });

@@ -321,16 +321,13 @@ export class VaultSearchSettingTab extends PluginSettingTab {
     new Setting(parent)
       .setName("스냅샷 폴더")
       .setDesc(
-        "데스크톱에서 내보낸 모바일 인덱스가 동기화되는 볼트 상대 경로입니다 (Remotely Save 호환, 숨김 폴더 사용 안 함).",
+        `Obsidian 모바일 앱과 knotes-dashboard PWA가 함께 읽는 통합 knotes-mobile/1 패키지 고정 경로입니다 (${DEFAULT_MOBILE_SNAPSHOT_FOLDER}).`,
       )
       .addText((text) =>
         text
           .setPlaceholder(DEFAULT_MOBILE_SNAPSHOT_FOLDER)
-          .setValue(draft.mobileSnapshotFolder)
-          .onChange((value) => {
-            draft.mobileSnapshotFolder =
-              value.trim() || DEFAULT_MOBILE_SNAPSHOT_FOLDER;
-          }),
+          .setValue(DEFAULT_MOBILE_SNAPSHOT_FOLDER)
+          .setDisabled(true),
       );
 
     new Setting(parent)
@@ -378,16 +375,13 @@ export class VaultSearchSettingTab extends PluginSettingTab {
     new Setting(parent)
       .setName("패키지 저장 폴더")
       .setDesc(
-        "Obsidian 모바일 앱과 knotes-dashboard PWA가 함께 읽는 통합 knotes-mobile/1 패키지 경로입니다 (기본: 9_System/knotes-mobile).",
+        `Obsidian 모바일 앱과 knotes-dashboard PWA가 함께 읽는 통합 knotes-mobile/1 패키지 고정 경로입니다 (${DEFAULT_MOBILE_SNAPSHOT_FOLDER}).`,
       )
       .addText((text) =>
         text
           .setPlaceholder(DEFAULT_MOBILE_SNAPSHOT_FOLDER)
-          .setValue(draft.mobileSnapshotFolder)
-          .onChange((value) => {
-            draft.mobileSnapshotFolder =
-              value.trim() || DEFAULT_MOBILE_SNAPSHOT_FOLDER;
-          }),
+          .setValue(DEFAULT_MOBILE_SNAPSHOT_FOLDER)
+          .setDisabled(true),
       );
 
     new Setting(parent)
@@ -458,10 +452,10 @@ export class VaultSearchSettingTab extends PluginSettingTab {
       this.updateMobileExportStatus({
         enabled: draft.mobileExportEnabled,
         state: "exporting",
-        folder: draft.mobileSnapshotFolder,
+        folder: DEFAULT_MOBILE_SNAPSHOT_FOLDER,
         exported_folder: base?.exported_folder ?? null,
-        embedding_model: draft.mobileEmbeddingModel,
-        embedding_dim: draft.mobileEmbeddingDim,
+        embedding_model: GEMINI_EMBEDDING_DEFAULT_MODEL,
+        embedding_dim: GEMINI_EMBEDDING_DEFAULT_DIM,
         base_generation: base?.base_generation ?? null,
         delta_generation: base?.delta_generation ?? null,
         file_count: base?.file_count ?? 0,

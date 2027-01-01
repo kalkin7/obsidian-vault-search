@@ -1740,7 +1740,7 @@ ${prompt.system}`;
 };
 
 // src/mobile/knotes-package-store.ts
-var import_obsidian3 = require("obsidian");
+var import_obsidian4 = require("obsidian");
 
 // node_modules/fflate/esm/browser.js
 var u8 = Uint8Array;
@@ -3142,11 +3142,413 @@ function verifyAndReadKnotesPackage(currentJsonBytes, manifestBytes, fileMap, op
   };
 }
 
+// src/mobile/snapshot-store.ts
+var import_obsidian3 = require("obsidian");
+
+// src/mobile/gzip.ts
+function gunzipToString(bytes) {
+  return strFromU8(gunzipSync(bytes));
+}
+function concatBytes(parts) {
+  let total = 0;
+  for (const part of parts) total += part.byteLength;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
+}
+function base64ToUint8Array(b64) {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+// src/mobile/snapshot-store.ts
+var MobileSnapshotError = class extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+};
+var VEC_MAGIC = [79, 86, 83, 86];
+function countTokens(tokens) {
+  const tf = /* @__PURE__ */ new Map();
+  for (const raw of tokens) {
+    if (!raw) continue;
+    tf.set(raw, (tf.get(raw) ?? 0) + 1);
+  }
+  return { len: tokens.length, tf };
+}
+function parseVectorBinary(raw) {
+  if (raw.byteLength < 16) {
+    throw new MobileSnapshotError(
+      "SNAPSHOT_CORRUPT",
+      "Vector binary is truncated (header < 16 bytes)"
+    );
+  }
+  for (let i = 0; i < 4; i++) {
+    if (raw[i] !== VEC_MAGIC[i]) {
+      throw new MobileSnapshotError(
+        "SNAPSHOT_CORRUPT",
+        "Vector binary magic header mismatch"
+      );
+    }
+  }
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const version = view.getUint32(4, true);
+  if (version !== 1) {
+    throw new MobileSnapshotError(
+      "SNAPSHOT_UNSUPPORTED_VERSION",
+      `Unsupported mobile vector binary version: ${version}`
+    );
+  }
+  const count = view.getUint32(8, true);
+  const dim = view.getUint32(12, true);
+  const idsBytes = count * 4;
+  const scalesBytes = count * 4;
+  const dataBytes = count * dim;
+  const expected = 16 + idsBytes + scalesBytes + dataBytes;
+  if (raw.byteLength !== expected) {
+    throw new MobileSnapshotError(
+      "SNAPSHOT_CORRUPT",
+      `Vector binary size mismatch: expected ${expected}, got ${raw.byteLength}`
+    );
+  }
+  const ids = new Uint32Array(count);
+  for (let i = 0; i < count; i++) {
+    ids[i] = view.getUint32(16 + i * 4, true);
+  }
+  const scales = new Float32Array(count);
+  const scalesOffset = 16 + idsBytes;
+  for (let i = 0; i < count; i++) {
+    scales[i] = view.getFloat32(scalesOffset + i * 4, true);
+  }
+  const dataOffset = scalesOffset + scalesBytes;
+  const data = new Int8Array(raw.buffer, raw.byteOffset + dataOffset, dataBytes).slice();
+  return { dim, count, ids, scales, data };
+}
+var CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
+var DRIVE_PREFIX_RE = /^[a-zA-Z]:/;
+function validateVaultRelativeFolder(raw) {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "";
+  if (CONTROL_CHARS_RE.test(trimmed)) {
+    throw new MobileSnapshotError(
+      "INVALID_SNAPSHOT_FOLDER",
+      "\uC2A4\uB0C5\uC0F7 \uD3F4\uB354 \uACBD\uB85C\uC5D0 \uC81C\uC5B4 \uBB38\uC790\uAC00 \uD3EC\uD568\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4."
+    );
+  }
+  const slashNorm = trimmed.replace(/\\/g, "/");
+  if (slashNorm.startsWith("/") || DRIVE_PREFIX_RE.test(slashNorm)) {
+    throw new MobileSnapshotError(
+      "INVALID_SNAPSHOT_FOLDER",
+      "\uC2A4\uB0C5\uC0F7 \uD3F4\uB354\uB294 \uBCFC\uD2B8 \uC0C1\uB300 \uACBD\uB85C\uC5EC\uC57C \uD569\uB2C8\uB2E4."
+    );
+  }
+  const stripped = slashNorm.replace(/\/+$/g, "");
+  if (!stripped) return "";
+  const parts = stripped.split("/");
+  if (parts.some((p) => p === "" || p === "." || p === "..")) {
+    throw new MobileSnapshotError(
+      "INVALID_SNAPSHOT_FOLDER",
+      `\uC2A4\uB0C5\uC0F7 \uD3F4\uB354 \uACBD\uB85C\uC5D0 \uD5C8\uC6A9\uB418\uC9C0 \uC54A\uB294 \uAD6C\uAC04\uC774 \uC788\uC2B5\uB2C8\uB2E4: ${raw}`
+    );
+  }
+  return (0, import_obsidian3.normalizePath)(stripped);
+}
+function validateSnapshotFileName(name) {
+  if (typeof name !== "string" || !name || name === "." || name === ".." || name.includes("/") || name.includes("\\") || CONTROL_CHARS_RE.test(name)) {
+    throw new MobileSnapshotError(
+      "SNAPSHOT_CORRUPT",
+      `manifest.json\uC5D0 \uC720\uD6A8\uD558\uC9C0 \uC54A\uC740 \uD30C\uC77C\uBA85\uC774 \uD3EC\uD568\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4: ${String(name)}`
+    );
+  }
+  return name;
+}
+var MobileSnapshotStore = class {
+  constructor(app, getFolder) {
+    this.app = app;
+    this.getFolder = getFolder;
+  }
+  loaded = null;
+  loadedFolder = "";
+  inflightLoad = null;
+  get current() {
+    return this.loaded;
+  }
+  clear() {
+    this.loaded = null;
+    this.loadedFolder = "";
+    this.inflightLoad = null;
+  }
+  resolvePath(folder, fileName) {
+    const safeName = validateSnapshotFileName(fileName);
+    return (0, import_obsidian3.normalizePath)(`${folder}/${safeName}`);
+  }
+  async inspectManifest() {
+    const folder = validateVaultRelativeFolder(this.getFolder());
+    if (!folder) return null;
+    const manifestPath = this.resolvePath(folder, "manifest.json");
+    const adapter = this.app.vault.adapter;
+    if (!await adapter.exists(manifestPath)) {
+      return null;
+    }
+    const text = await adapter.read(manifestPath);
+    const parsed = JSON.parse(text);
+    if (!parsed || parsed.schema_version !== 1 || !parsed.base_generation || !parsed.delta_generation || !parsed.base_files || !parsed.delta_file || !Array.isArray(parsed.base_files.chunks) || !Array.isArray(parsed.base_files.lex) || !Array.isArray(parsed.base_files.vec)) {
+      throw new MobileSnapshotError(
+        "SNAPSHOT_CORRUPT",
+        "manifest.json \uD615\uC2DD\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4."
+      );
+    }
+    validateSnapshotFileName(parsed.delta_file);
+    for (const part of [
+      ...parsed.base_files.chunks,
+      ...parsed.base_files.lex,
+      ...parsed.base_files.vec
+    ]) {
+      validateSnapshotFileName(part);
+    }
+    return parsed;
+  }
+  async ensureLoaded() {
+    if (this.inflightLoad) {
+      return this.inflightLoad;
+    }
+    const loadPromise = this.ensureLoadedInternal().finally(() => {
+      if (this.inflightLoad === loadPromise) {
+        this.inflightLoad = null;
+      }
+    });
+    this.inflightLoad = loadPromise;
+    return loadPromise;
+  }
+  async ensureLoadedInternal() {
+    const folder = validateVaultRelativeFolder(this.getFolder());
+    if (!folder) return null;
+    const manifest = await this.inspectManifest();
+    if (!manifest) {
+      this.loaded = null;
+      this.loadedFolder = "";
+      return null;
+    }
+    if (this.loaded && this.loadedFolder === folder && this.loaded.manifest.base_generation === manifest.base_generation && this.loaded.manifest.delta_generation === manifest.delta_generation) {
+      return this.loaded;
+    }
+    const adapter = this.app.vault.adapter;
+    const neededBase = !this.loaded || this.loadedFolder !== folder || this.loaded.base.generation !== manifest.base_generation;
+    const requiredFiles = [manifest.delta_file];
+    if (neededBase) {
+      requiredFiles.push(
+        ...manifest.base_files.chunks,
+        ...manifest.base_files.lex,
+        ...manifest.base_files.vec
+      );
+    }
+    for (const fileName of requiredFiles) {
+      if (!await adapter.exists(this.resolvePath(folder, fileName))) {
+        throw new MobileSnapshotError(
+          "SNAPSHOT_SYNC_INCOMPLETE",
+          `\uC2A4\uB0C5\uC0F7 \uD30C\uC77C\uC774 \uC544\uC9C1 \uB3D9\uAE30\uD654 \uC911\uC785\uB2C8\uB2E4: ${fileName}`
+        );
+      }
+    }
+    try {
+      const base = neededBase ? await this.loadBase(folder, manifest) : this.loaded.base;
+      const delta = await this.loadDelta(folder, manifest, base);
+      this.loaded = { manifest, base, delta };
+      this.loadedFolder = folder;
+      return this.loaded;
+    } catch (error) {
+      if (this.loaded) {
+        if (error instanceof MobileSnapshotError) throw error;
+        throw new MobileSnapshotError(
+          "SNAPSHOT_SYNC_INCOMPLETE",
+          error instanceof Error ? error.message : String(error)
+        );
+      }
+      throw error;
+    }
+  }
+  async readParts(folder, parts) {
+    const adapter = this.app.vault.adapter;
+    const buffers = [];
+    for (const name of parts) {
+      const raw = await adapter.readBinary(this.resolvePath(folder, name));
+      buffers.push(new Uint8Array(raw));
+    }
+    return concatBytes(buffers);
+  }
+  async loadBase(folder, manifest) {
+    const [chunksRaw, lexRaw, vecRaw] = await Promise.all([
+      this.readParts(folder, manifest.base_files.chunks),
+      this.readParts(folder, manifest.base_files.lex),
+      this.readParts(folder, manifest.base_files.vec)
+    ]);
+    const chunksJson = JSON.parse(gunzipToString(chunksRaw));
+    const lexJson = JSON.parse(gunzipToString(lexRaw));
+    const vec = parseVectorBinary(vecRaw);
+    if (vec.dim !== manifest.embedding_dim) {
+      throw new MobileSnapshotError(
+        "SNAPSHOT_CORRUPT",
+        `Vector dim mismatch: manifest=${manifest.embedding_dim}, vec=${vec.dim}`
+      );
+    }
+    const fileIdxByPath = /* @__PURE__ */ new Map();
+    for (let i = 0; i < chunksJson.files.length; i++) {
+      fileIdxByPath.set(chunksJson.files[i], i);
+    }
+    const chunksById = /* @__PURE__ */ new Map();
+    const chunkIdsByFileIdx = /* @__PURE__ */ new Map();
+    for (const row of chunksJson.chunks) {
+      const tuple = {
+        id: row[0],
+        fileIdx: row[1],
+        chunkIndex: row[2],
+        startLine: row[3],
+        headingPath: Array.isArray(row[4]) ? row[4] : [],
+        content: row[5],
+        lexicalOnly: Boolean(row[6])
+      };
+      chunksById.set(tuple.id, tuple);
+      let list = chunkIdsByFileIdx.get(tuple.fileIdx);
+      if (!list) {
+        list = [];
+        chunkIdsByFileIdx.set(tuple.fileIdx, list);
+      }
+      list.push(tuple.id);
+    }
+    return {
+      generation: manifest.base_generation,
+      files: chunksJson.files,
+      fileIdxByPath,
+      fileHashes: chunksJson.file_hashes || {},
+      wikiSources: chunksJson.wiki_sources || {},
+      chunksById,
+      chunkIdsByFileIdx,
+      bodyLex: lexJson.body,
+      headingLex: lexJson.heading,
+      fileWeights: lexJson.file.weights || [10, 7, 8, 3, 2],
+      fileFields: lexJson.file.fields,
+      vecDim: vec.dim,
+      vecCount: vec.count,
+      vecIds: vec.ids,
+      vecScales: vec.scales,
+      vecData: vec.data
+    };
+  }
+  async loadDelta(folder, manifest, base) {
+    const raw = await this.readParts(folder, [manifest.delta_file]);
+    const parsed = JSON.parse(gunzipToString(raw));
+    if (parsed.base_generation !== base.generation) {
+      throw new MobileSnapshotError(
+        "SNAPSHOT_SYNC_INCOMPLETE",
+        "delta \uD30C\uC77C\uACFC base \uC138\uB300\uAC00 \uC77C\uCE58\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4."
+      );
+    }
+    const tombstonedFiles = new Set(parsed.deleted_files || []);
+    const tombstonedFileIdxs = /* @__PURE__ */ new Set();
+    const tombstonedChunkIds = /* @__PURE__ */ new Set();
+    const upsertedFiles = /* @__PURE__ */ new Map();
+    const chunksById = /* @__PURE__ */ new Map();
+    for (const file of parsed.upserted_files || []) {
+      tombstonedFiles.add(file.file_path);
+    }
+    for (const fp of tombstonedFiles) {
+      const fidx = base.fileIdxByPath.get(fp);
+      if (fidx === void 0) continue;
+      tombstonedFileIdxs.add(fidx);
+      for (const cid of base.chunkIdsByFileIdx.get(fidx) || []) {
+        tombstonedChunkIds.add(cid);
+      }
+    }
+    let bodyLenSum = 0;
+    let headingLenSum = 0;
+    let chunkTotal = 0;
+    const fileLenSums = [0, 0, 0, 0, 0];
+    for (const file of parsed.upserted_files || []) {
+      const f0 = countTokens(file.fields?.basename || []);
+      const f1 = countTokens(file.fields?.directory || []);
+      const f2 = countTokens(file.fields?.aliases || []);
+      const f3 = countTokens(file.fields?.tags || []);
+      const f4 = countTokens(file.fields?.properties || []);
+      fileLenSums[0] += f0.len;
+      fileLenSums[1] += f1.len;
+      fileLenSums[2] += f2.len;
+      fileLenSums[3] += f3.len;
+      fileLenSums[4] += f4.len;
+      const deltaChunks = [];
+      for (const c of file.chunks || []) {
+        const bodyCount = countTokens(c.body_tokens || []);
+        const headingCount = countTokens(c.heading_tokens || []);
+        let vec = null;
+        if (c.vec_b64) {
+          const bytes = base64ToUint8Array(c.vec_b64);
+          if (bytes.byteLength === manifest.embedding_dim) {
+            vec = new Int8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+          }
+        }
+        const record = {
+          id: c.id,
+          filePath: file.file_path,
+          chunkIndex: c.chunk_index,
+          startLine: c.start_line,
+          headingPath: Array.isArray(c.heading_path) ? c.heading_path : [],
+          content: c.content,
+          lexicalOnly: Boolean(c.lexical_only),
+          bodyTokens: c.body_tokens || [],
+          bodyLen: bodyCount.len,
+          bodyTf: bodyCount.tf,
+          headingTokens: c.heading_tokens || [],
+          headingLen: headingCount.len,
+          headingTf: headingCount.tf,
+          vecScale: typeof c.vec_scale === "number" ? c.vec_scale : null,
+          vec
+        };
+        deltaChunks.push(record);
+        chunksById.set(record.id, record);
+        bodyLenSum += bodyCount.len;
+        headingLenSum += headingCount.len;
+        chunkTotal += 1;
+      }
+      upsertedFiles.set(file.file_path, {
+        filePath: file.file_path,
+        fileHash: file.file_hash,
+        wikiSources: file.wiki_sources || [],
+        fields: [f0, f1, f2, f3, f4],
+        chunks: deltaChunks
+      });
+    }
+    const fileCount = upsertedFiles.size;
+    return {
+      generation: parsed.delta_generation,
+      tombstonedFiles,
+      tombstonedFileIdxs,
+      tombstonedChunkIds,
+      upsertedFiles,
+      chunksById,
+      bodyAvgdl: chunkTotal ? bodyLenSum / chunkTotal : base.bodyLex.avgdl || 1,
+      headingAvgdl: chunkTotal ? headingLenSum / chunkTotal : base.headingLex.avgdl || 1,
+      fileFieldAvgdl: fileLenSums.map(
+        (sum, idx) => fileCount ? sum / fileCount : base.fileFields[idx]?.avgdl || 1
+      )
+    };
+  }
+};
+
 // src/mobile/knotes-package-store.ts
+var RELEASE_ID_RE2 = /^[A-Za-z0-9_-]+$/;
+var MAX_PACKAGE_FILE_BYTES = 64 * 1024 * 1024;
+var DEFAULT_KNOTES_FOLDER = "9_System/knotes-mobile";
 function normalizeFolder(raw) {
-  return (0, import_obsidian3.normalizePath)(
-    (raw || "9_System/knotes-mobile").replace(/\\/g, "/").trim().replace(/^\/+|\/+$/g, "")
-  );
+  const candidate = (raw || "").trim() || DEFAULT_KNOTES_FOLDER;
+  return validateVaultRelativeFolder(candidate);
 }
 function decodeUtf8(bytes) {
   return new TextDecoder().decode(bytes);
@@ -3158,6 +3560,7 @@ var KnotesPackageStore = class {
   }
   cached = null;
   loadingPromise = null;
+  loadEpoch = 0;
   get adapter() {
     return this.app.vault.adapter;
   }
@@ -3165,7 +3568,12 @@ var KnotesPackageStore = class {
     return normalizeFolder(this.getFolder());
   }
   async hasPackage() {
-    const folder = this.folder;
+    let folder;
+    try {
+      folder = this.folder;
+    } catch {
+      return false;
+    }
     if (!folder) return false;
     try {
       return await this.adapter.exists(`${folder}/current.json`);
@@ -3174,34 +3582,64 @@ var KnotesPackageStore = class {
     }
   }
   clear() {
+    this.loadEpoch++;
     this.cached = null;
+    this.loadingPromise = null;
   }
   async ensureLoaded(forceRefresh = false) {
-    if (this.loadingPromise) return this.loadingPromise;
-    const task = this.loadInternal(forceRefresh).finally(() => {
-      this.loadingPromise = null;
+    if (!forceRefresh && this.loadingPromise) return this.loadingPromise;
+    if (forceRefresh) {
+      this.loadEpoch++;
+    }
+    const myEpoch = this.loadEpoch;
+    const task = this.loadInternal(forceRefresh, myEpoch).finally(() => {
+      if (this.loadingPromise === task) {
+        this.loadingPromise = null;
+      }
     });
     this.loadingPromise = task;
     return task;
   }
-  async loadInternal(forceRefresh) {
+  async loadInternal(forceRefresh, myEpoch) {
     const folder = this.folder;
     if (!folder) return null;
     const pointerPath = `${folder}/current.json`;
     if (!await this.adapter.exists(pointerPath)) {
-      this.cached = null;
+      if (myEpoch === this.loadEpoch) {
+        this.cached = null;
+      }
       return null;
     }
     const pointerBuf = await this.adapter.readBinary(pointerPath);
     const currentJsonBytes = new Uint8Array(pointerBuf);
-    const pointer = JSON.parse(decodeUtf8(currentJsonBytes));
+    const parsedPointer = JSON.parse(
+      decodeUtf8(currentJsonBytes)
+    );
+    if (!parsedPointer || typeof parsedPointer !== "object") {
+      throw new Error("knotes-mobile current.json must be an object");
+    }
+    const pointer = parsedPointer;
+    if (pointer.schema !== KNOTES_MOBILE_SCHEMA) {
+      throw new Error(
+        `knotes-mobile unsupported schema: ${String(pointer.schema)}`
+      );
+    }
     const releaseId = typeof pointer.releaseId === "string" ? pointer.releaseId : "";
+    if (!RELEASE_ID_RE2.test(releaseId)) {
+      throw new Error(`knotes-mobile invalid releaseId: ${releaseId}`);
+    }
+    const expectedManifestPath = `releases/${releaseId}/manifest.json`;
     const manifestPath = typeof pointer.manifestPath === "string" ? pointer.manifestPath : "";
+    if (manifestPath !== expectedManifestPath) {
+      throw new Error(
+        `knotes-mobile unsafe manifestPath: ${manifestPath}`
+      );
+    }
     const manifestSha256 = typeof pointer.manifestSha256 === "string" ? pointer.manifestSha256 : "";
     if (!forceRefresh && this.cached && this.cached.folder === folder && this.cached.releaseId === releaseId && this.cached.manifestSha256 === manifestSha256) {
       return this.cached;
     }
-    const fullManifestPath = (0, import_obsidian3.normalizePath)(`${folder}/${manifestPath}`);
+    const fullManifestPath = (0, import_obsidian4.normalizePath)(`${folder}/${expectedManifestPath}`);
     if (!await this.adapter.exists(fullManifestPath)) {
       throw new Error(`knotes-mobile manifest missing: ${fullManifestPath}`);
     }
@@ -3209,17 +3647,35 @@ var KnotesPackageStore = class {
       await this.adapter.readBinary(fullManifestPath)
     );
     const rawManifest = JSON.parse(decodeUtf8(manifestBytes));
-    const fileList = Array.isArray(rawManifest.files) ? rawManifest.files : [];
-    const files = {};
+    if (!rawManifest || !Array.isArray(rawManifest.files)) {
+      throw new Error("knotes-mobile manifest files must be an array");
+    }
+    const files = /* @__PURE__ */ Object.create(null);
+    const seenNames = /* @__PURE__ */ new Set();
     let totalBytes = currentJsonBytes.byteLength + manifestBytes.byteLength;
-    for (const entry of fileList) {
+    for (const entry of rawManifest.files) {
       const name = typeof entry?.name === "string" ? entry.name : "";
-      if (!name) continue;
-      const fullPath = (0, import_obsidian3.normalizePath)(`${folder}/releases/${releaseId}/${name}`);
+      if (!ALLOWED_PACKAGE_FILES.has(name)) {
+        throw new Error(`knotes-mobile disallowed file name: ${name}`);
+      }
+      if (seenNames.has(name)) {
+        throw new Error(`knotes-mobile duplicate file name: ${name}`);
+      }
+      seenNames.add(name);
+      const declaredBytes = entry?.bytes;
+      if (typeof declaredBytes !== "number" || !Number.isInteger(declaredBytes) || declaredBytes < 0 || declaredBytes > MAX_PACKAGE_FILE_BYTES) {
+        throw new Error(
+          `knotes-mobile invalid byte length for ${name}: ${String(declaredBytes)}`
+        );
+      }
+      const fullPath = (0, import_obsidian4.normalizePath)(`${folder}/releases/${releaseId}/${name}`);
       if (!await this.adapter.exists(fullPath)) {
         throw new Error(`knotes-mobile file missing: ${fullPath}`);
       }
       const raw = new Uint8Array(await this.adapter.readBinary(fullPath));
+      if (raw.byteLength > MAX_PACKAGE_FILE_BYTES) {
+        throw new Error(`knotes-mobile file exceeds max size: ${name}`);
+      }
       files[name] = raw;
       totalBytes += raw.byteLength;
     }
@@ -3231,13 +3687,15 @@ var KnotesPackageStore = class {
       totalBytes,
       pkg
     };
-    this.cached = loaded;
+    if (myEpoch === this.loadEpoch) {
+      this.cached = loaded;
+    }
     return loaded;
   }
 };
 
 // src/mobile/gemini-embed.ts
-var import_obsidian4 = require("obsidian");
+var import_obsidian5 = require("obsidian");
 var GeminiEmbedError = class extends Error {
   constructor(code, message) {
     super(message);
@@ -3279,7 +3737,7 @@ async function embedMobileQuery(query, apiKey, model, dim, timeoutMs = 15e3) {
   let response;
   try {
     response = await Promise.race([
-      (0, import_obsidian4.requestUrl)({
+      (0, import_obsidian5.requestUrl)({
         url,
         method: "POST",
         contentType: "application/json",
@@ -3457,10 +3915,12 @@ function searchVerifiedKnotesPackage(pkg, rawQuery, options) {
     );
     if (titleMatch || aliasMatch) {
       exactTitleDocIds.add(doc.docId);
-      if (!lexDocScores.has(doc.docId)) {
-        const idx = pkg.chunks.findIndex((c) => c.docId === doc.docId);
-        lexDocScores.set(doc.docId, { score: 1e3, chunkIdx: idx });
-      }
+      const prev = lexDocScores.get(doc.docId);
+      const idx = prev?.chunkIdx ?? pkg.chunks.findIndex((c) => c.docId === doc.docId);
+      lexDocScores.set(doc.docId, {
+        score: Math.max(prev?.score ?? 0, 1e3),
+        chunkIdx: idx
+      });
     }
   }
   const lexRanked = [...lexDocScores.entries()].sort((a, b) => b[1].score - a[1].score || a[0].localeCompare(b[0])).slice(0, CHANNEL_TOP_K);
@@ -3556,7 +4016,8 @@ function searchVerifiedKnotesPackage(pkg, rawQuery, options) {
     }
     results.push(result);
   }
-  if (RELATION_QUERY_RE.test(query) && results.length < topK) {
+  const shouldExpand = options.intent !== void 0 ? options.intent === "timeline" : RELATION_QUERY_RE.test(query);
+  if (shouldExpand && results.length > 0 && (results.length < topK || topK > PRESERVE_RESULTS)) {
     const wikiHits = results.map((r) => ({ r, doc: docByPath.get(r.file_path) })).filter((item) => item.doc && wikiByDocId.has(item.doc.docId)).slice(0, MAX_WIKI_FILES);
     const added = [];
     for (const item of wikiHits) {
@@ -3569,7 +4030,7 @@ function searchVerifiedKnotesPackage(pkg, rawQuery, options) {
         if (!srcDoc) continue;
         seenPaths.add(srcPath);
         const content = buildContentPreview(srcDoc, wikiByDocId.get(srcDoc.docId)?.body);
-        added.push({
+        const expandedResult = {
           rank: 0,
           file_path: srcDoc.path,
           score: Number((item.r.score * 0.85).toFixed(6)),
@@ -3581,7 +4042,11 @@ function searchVerifiedKnotesPackage(pkg, rawQuery, options) {
           expanded: true,
           source: "wiki_sources",
           linked_from: item.r.file_path
-        });
+        };
+        if (options.verbose) {
+          expandedResult.channels = ["wiki_sources"];
+        }
+        added.push(expandedResult);
       }
     }
     if (added.length > 0) {
@@ -3634,7 +4099,8 @@ var KnotesMobileSearchEngine = class {
       topK,
       rrfK,
       queryVector,
-      verbose: options?.verbose
+      verbose: options?.verbose,
+      intent: options?.intent
     });
     return { results, mode, fallbackReason };
   }
@@ -4253,7 +4719,7 @@ var MobileSearchEngine = class {
 };
 
 // src/mobile/seek-bridge.ts
-var import_obsidian5 = require("obsidian");
+var import_obsidian6 = require("obsidian");
 var PRESERVE_RESULTS3 = 30;
 var MAX_WIKI_FILES3 = 5;
 var MAX_SOURCE_RESULTS3 = 5;
@@ -4350,10 +4816,10 @@ function stripFrontmatterWithLine(markdown) {
 }
 function resolveVaultSourceFile(app, rawTarget) {
   const direct = app.vault.getAbstractFileByPath(rawTarget);
-  if (direct instanceof import_obsidian5.TFile) return direct;
+  if (direct instanceof import_obsidian6.TFile) return direct;
   if (!rawTarget.toLowerCase().endsWith(".md")) {
     const withExt = app.vault.getAbstractFileByPath(`${rawTarget}.md`);
-    if (withExt instanceof import_obsidian5.TFile) return withExt;
+    if (withExt instanceof import_obsidian6.TFile) return withExt;
   }
   return null;
 }
@@ -4376,7 +4842,7 @@ async function expandSeekWikiSources(app, direct, query, wikiFolders, includeGlo
   const expanded = [];
   for (const wikiPath of wikiPaths) {
     const wikiFile = app.vault.getAbstractFileByPath(wikiPath);
-    if (!(wikiFile instanceof import_obsidian5.TFile)) continue;
+    if (!(wikiFile instanceof import_obsidian6.TFile)) continue;
     let wikiText = "";
     try {
       wikiText = await app.vault.cachedRead(wikiFile);
@@ -4547,406 +5013,6 @@ var SeekBridgeSearchEngine = class {
   }
 };
 
-// src/mobile/snapshot-store.ts
-var import_obsidian6 = require("obsidian");
-
-// src/mobile/gzip.ts
-function gunzipToString(bytes) {
-  return strFromU8(gunzipSync(bytes));
-}
-function concatBytes(parts) {
-  let total = 0;
-  for (const part of parts) total += part.byteLength;
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const part of parts) {
-    out.set(part, offset);
-    offset += part.byteLength;
-  }
-  return out;
-}
-function base64ToUint8Array(b64) {
-  const binary = atob(b64);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    out[i] = binary.charCodeAt(i);
-  }
-  return out;
-}
-
-// src/mobile/snapshot-store.ts
-var MobileSnapshotError = class extends Error {
-  constructor(code, message) {
-    super(message);
-    this.code = code;
-  }
-};
-var VEC_MAGIC = [79, 86, 83, 86];
-function countTokens(tokens) {
-  const tf = /* @__PURE__ */ new Map();
-  for (const raw of tokens) {
-    if (!raw) continue;
-    tf.set(raw, (tf.get(raw) ?? 0) + 1);
-  }
-  return { len: tokens.length, tf };
-}
-function parseVectorBinary(raw) {
-  if (raw.byteLength < 16) {
-    throw new MobileSnapshotError(
-      "SNAPSHOT_CORRUPT",
-      "Vector binary is truncated (header < 16 bytes)"
-    );
-  }
-  for (let i = 0; i < 4; i++) {
-    if (raw[i] !== VEC_MAGIC[i]) {
-      throw new MobileSnapshotError(
-        "SNAPSHOT_CORRUPT",
-        "Vector binary magic header mismatch"
-      );
-    }
-  }
-  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-  const version = view.getUint32(4, true);
-  if (version !== 1) {
-    throw new MobileSnapshotError(
-      "SNAPSHOT_UNSUPPORTED_VERSION",
-      `Unsupported mobile vector binary version: ${version}`
-    );
-  }
-  const count = view.getUint32(8, true);
-  const dim = view.getUint32(12, true);
-  const idsBytes = count * 4;
-  const scalesBytes = count * 4;
-  const dataBytes = count * dim;
-  const expected = 16 + idsBytes + scalesBytes + dataBytes;
-  if (raw.byteLength !== expected) {
-    throw new MobileSnapshotError(
-      "SNAPSHOT_CORRUPT",
-      `Vector binary size mismatch: expected ${expected}, got ${raw.byteLength}`
-    );
-  }
-  const ids = new Uint32Array(count);
-  for (let i = 0; i < count; i++) {
-    ids[i] = view.getUint32(16 + i * 4, true);
-  }
-  const scales = new Float32Array(count);
-  const scalesOffset = 16 + idsBytes;
-  for (let i = 0; i < count; i++) {
-    scales[i] = view.getFloat32(scalesOffset + i * 4, true);
-  }
-  const dataOffset = scalesOffset + scalesBytes;
-  const data = new Int8Array(raw.buffer, raw.byteOffset + dataOffset, dataBytes).slice();
-  return { dim, count, ids, scales, data };
-}
-var CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
-var DRIVE_PREFIX_RE = /^[a-zA-Z]:/;
-function validateVaultRelativeFolder(raw) {
-  const trimmed = (raw || "").trim();
-  if (!trimmed) return "";
-  if (CONTROL_CHARS_RE.test(trimmed)) {
-    throw new MobileSnapshotError(
-      "INVALID_SNAPSHOT_FOLDER",
-      "\uC2A4\uB0C5\uC0F7 \uD3F4\uB354 \uACBD\uB85C\uC5D0 \uC81C\uC5B4 \uBB38\uC790\uAC00 \uD3EC\uD568\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4."
-    );
-  }
-  const slashNorm = trimmed.replace(/\\/g, "/");
-  if (slashNorm.startsWith("/") || DRIVE_PREFIX_RE.test(slashNorm)) {
-    throw new MobileSnapshotError(
-      "INVALID_SNAPSHOT_FOLDER",
-      "\uC2A4\uB0C5\uC0F7 \uD3F4\uB354\uB294 \uBCFC\uD2B8 \uC0C1\uB300 \uACBD\uB85C\uC5EC\uC57C \uD569\uB2C8\uB2E4."
-    );
-  }
-  const stripped = slashNorm.replace(/\/+$/g, "");
-  if (!stripped) return "";
-  const parts = stripped.split("/");
-  if (parts.some((p) => p === "" || p === "." || p === "..")) {
-    throw new MobileSnapshotError(
-      "INVALID_SNAPSHOT_FOLDER",
-      `\uC2A4\uB0C5\uC0F7 \uD3F4\uB354 \uACBD\uB85C\uC5D0 \uD5C8\uC6A9\uB418\uC9C0 \uC54A\uB294 \uAD6C\uAC04\uC774 \uC788\uC2B5\uB2C8\uB2E4: ${raw}`
-    );
-  }
-  return (0, import_obsidian6.normalizePath)(stripped);
-}
-function validateSnapshotFileName(name) {
-  if (typeof name !== "string" || !name || name === "." || name === ".." || name.includes("/") || name.includes("\\") || CONTROL_CHARS_RE.test(name)) {
-    throw new MobileSnapshotError(
-      "SNAPSHOT_CORRUPT",
-      `manifest.json\uC5D0 \uC720\uD6A8\uD558\uC9C0 \uC54A\uC740 \uD30C\uC77C\uBA85\uC774 \uD3EC\uD568\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4: ${String(name)}`
-    );
-  }
-  return name;
-}
-var MobileSnapshotStore = class {
-  constructor(app, getFolder) {
-    this.app = app;
-    this.getFolder = getFolder;
-  }
-  loaded = null;
-  loadedFolder = "";
-  inflightLoad = null;
-  get current() {
-    return this.loaded;
-  }
-  clear() {
-    this.loaded = null;
-    this.loadedFolder = "";
-    this.inflightLoad = null;
-  }
-  resolvePath(folder, fileName) {
-    const safeName = validateSnapshotFileName(fileName);
-    return (0, import_obsidian6.normalizePath)(`${folder}/${safeName}`);
-  }
-  async inspectManifest() {
-    const folder = validateVaultRelativeFolder(this.getFolder());
-    if (!folder) return null;
-    const manifestPath = this.resolvePath(folder, "manifest.json");
-    const adapter = this.app.vault.adapter;
-    if (!await adapter.exists(manifestPath)) {
-      return null;
-    }
-    const text = await adapter.read(manifestPath);
-    const parsed = JSON.parse(text);
-    if (!parsed || parsed.schema_version !== 1 || !parsed.base_generation || !parsed.delta_generation || !parsed.base_files || !parsed.delta_file || !Array.isArray(parsed.base_files.chunks) || !Array.isArray(parsed.base_files.lex) || !Array.isArray(parsed.base_files.vec)) {
-      throw new MobileSnapshotError(
-        "SNAPSHOT_CORRUPT",
-        "manifest.json \uD615\uC2DD\uC774 \uC62C\uBC14\uB974\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4."
-      );
-    }
-    validateSnapshotFileName(parsed.delta_file);
-    for (const part of [
-      ...parsed.base_files.chunks,
-      ...parsed.base_files.lex,
-      ...parsed.base_files.vec
-    ]) {
-      validateSnapshotFileName(part);
-    }
-    return parsed;
-  }
-  async ensureLoaded() {
-    if (this.inflightLoad) {
-      return this.inflightLoad;
-    }
-    const loadPromise = this.ensureLoadedInternal().finally(() => {
-      if (this.inflightLoad === loadPromise) {
-        this.inflightLoad = null;
-      }
-    });
-    this.inflightLoad = loadPromise;
-    return loadPromise;
-  }
-  async ensureLoadedInternal() {
-    const folder = validateVaultRelativeFolder(this.getFolder());
-    if (!folder) return null;
-    const manifest = await this.inspectManifest();
-    if (!manifest) {
-      this.loaded = null;
-      this.loadedFolder = "";
-      return null;
-    }
-    if (this.loaded && this.loadedFolder === folder && this.loaded.manifest.base_generation === manifest.base_generation && this.loaded.manifest.delta_generation === manifest.delta_generation) {
-      return this.loaded;
-    }
-    const adapter = this.app.vault.adapter;
-    const neededBase = !this.loaded || this.loadedFolder !== folder || this.loaded.base.generation !== manifest.base_generation;
-    const requiredFiles = [manifest.delta_file];
-    if (neededBase) {
-      requiredFiles.push(
-        ...manifest.base_files.chunks,
-        ...manifest.base_files.lex,
-        ...manifest.base_files.vec
-      );
-    }
-    for (const fileName of requiredFiles) {
-      if (!await adapter.exists(this.resolvePath(folder, fileName))) {
-        throw new MobileSnapshotError(
-          "SNAPSHOT_SYNC_INCOMPLETE",
-          `\uC2A4\uB0C5\uC0F7 \uD30C\uC77C\uC774 \uC544\uC9C1 \uB3D9\uAE30\uD654 \uC911\uC785\uB2C8\uB2E4: ${fileName}`
-        );
-      }
-    }
-    try {
-      const base = neededBase ? await this.loadBase(folder, manifest) : this.loaded.base;
-      const delta = await this.loadDelta(folder, manifest, base);
-      this.loaded = { manifest, base, delta };
-      this.loadedFolder = folder;
-      return this.loaded;
-    } catch (error) {
-      if (this.loaded) {
-        if (error instanceof MobileSnapshotError) throw error;
-        throw new MobileSnapshotError(
-          "SNAPSHOT_SYNC_INCOMPLETE",
-          error instanceof Error ? error.message : String(error)
-        );
-      }
-      throw error;
-    }
-  }
-  async readParts(folder, parts) {
-    const adapter = this.app.vault.adapter;
-    const buffers = [];
-    for (const name of parts) {
-      const raw = await adapter.readBinary(this.resolvePath(folder, name));
-      buffers.push(new Uint8Array(raw));
-    }
-    return concatBytes(buffers);
-  }
-  async loadBase(folder, manifest) {
-    const [chunksRaw, lexRaw, vecRaw] = await Promise.all([
-      this.readParts(folder, manifest.base_files.chunks),
-      this.readParts(folder, manifest.base_files.lex),
-      this.readParts(folder, manifest.base_files.vec)
-    ]);
-    const chunksJson = JSON.parse(gunzipToString(chunksRaw));
-    const lexJson = JSON.parse(gunzipToString(lexRaw));
-    const vec = parseVectorBinary(vecRaw);
-    if (vec.dim !== manifest.embedding_dim) {
-      throw new MobileSnapshotError(
-        "SNAPSHOT_CORRUPT",
-        `Vector dim mismatch: manifest=${manifest.embedding_dim}, vec=${vec.dim}`
-      );
-    }
-    const fileIdxByPath = /* @__PURE__ */ new Map();
-    for (let i = 0; i < chunksJson.files.length; i++) {
-      fileIdxByPath.set(chunksJson.files[i], i);
-    }
-    const chunksById = /* @__PURE__ */ new Map();
-    const chunkIdsByFileIdx = /* @__PURE__ */ new Map();
-    for (const row of chunksJson.chunks) {
-      const tuple = {
-        id: row[0],
-        fileIdx: row[1],
-        chunkIndex: row[2],
-        startLine: row[3],
-        headingPath: Array.isArray(row[4]) ? row[4] : [],
-        content: row[5],
-        lexicalOnly: Boolean(row[6])
-      };
-      chunksById.set(tuple.id, tuple);
-      let list = chunkIdsByFileIdx.get(tuple.fileIdx);
-      if (!list) {
-        list = [];
-        chunkIdsByFileIdx.set(tuple.fileIdx, list);
-      }
-      list.push(tuple.id);
-    }
-    return {
-      generation: manifest.base_generation,
-      files: chunksJson.files,
-      fileIdxByPath,
-      fileHashes: chunksJson.file_hashes || {},
-      wikiSources: chunksJson.wiki_sources || {},
-      chunksById,
-      chunkIdsByFileIdx,
-      bodyLex: lexJson.body,
-      headingLex: lexJson.heading,
-      fileWeights: lexJson.file.weights || [10, 7, 8, 3, 2],
-      fileFields: lexJson.file.fields,
-      vecDim: vec.dim,
-      vecCount: vec.count,
-      vecIds: vec.ids,
-      vecScales: vec.scales,
-      vecData: vec.data
-    };
-  }
-  async loadDelta(folder, manifest, base) {
-    const raw = await this.readParts(folder, [manifest.delta_file]);
-    const parsed = JSON.parse(gunzipToString(raw));
-    if (parsed.base_generation !== base.generation) {
-      throw new MobileSnapshotError(
-        "SNAPSHOT_SYNC_INCOMPLETE",
-        "delta \uD30C\uC77C\uACFC base \uC138\uB300\uAC00 \uC77C\uCE58\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4."
-      );
-    }
-    const tombstonedFiles = new Set(parsed.deleted_files || []);
-    const tombstonedFileIdxs = /* @__PURE__ */ new Set();
-    const tombstonedChunkIds = /* @__PURE__ */ new Set();
-    const upsertedFiles = /* @__PURE__ */ new Map();
-    const chunksById = /* @__PURE__ */ new Map();
-    for (const file of parsed.upserted_files || []) {
-      tombstonedFiles.add(file.file_path);
-    }
-    for (const fp of tombstonedFiles) {
-      const fidx = base.fileIdxByPath.get(fp);
-      if (fidx === void 0) continue;
-      tombstonedFileIdxs.add(fidx);
-      for (const cid of base.chunkIdsByFileIdx.get(fidx) || []) {
-        tombstonedChunkIds.add(cid);
-      }
-    }
-    let bodyLenSum = 0;
-    let headingLenSum = 0;
-    let chunkTotal = 0;
-    const fileLenSums = [0, 0, 0, 0, 0];
-    for (const file of parsed.upserted_files || []) {
-      const f0 = countTokens(file.fields?.basename || []);
-      const f1 = countTokens(file.fields?.directory || []);
-      const f2 = countTokens(file.fields?.aliases || []);
-      const f3 = countTokens(file.fields?.tags || []);
-      const f4 = countTokens(file.fields?.properties || []);
-      fileLenSums[0] += f0.len;
-      fileLenSums[1] += f1.len;
-      fileLenSums[2] += f2.len;
-      fileLenSums[3] += f3.len;
-      fileLenSums[4] += f4.len;
-      const deltaChunks = [];
-      for (const c of file.chunks || []) {
-        const bodyCount = countTokens(c.body_tokens || []);
-        const headingCount = countTokens(c.heading_tokens || []);
-        let vec = null;
-        if (c.vec_b64) {
-          const bytes = base64ToUint8Array(c.vec_b64);
-          if (bytes.byteLength === manifest.embedding_dim) {
-            vec = new Int8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-          }
-        }
-        const record = {
-          id: c.id,
-          filePath: file.file_path,
-          chunkIndex: c.chunk_index,
-          startLine: c.start_line,
-          headingPath: Array.isArray(c.heading_path) ? c.heading_path : [],
-          content: c.content,
-          lexicalOnly: Boolean(c.lexical_only),
-          bodyTokens: c.body_tokens || [],
-          bodyLen: bodyCount.len,
-          bodyTf: bodyCount.tf,
-          headingTokens: c.heading_tokens || [],
-          headingLen: headingCount.len,
-          headingTf: headingCount.tf,
-          vecScale: typeof c.vec_scale === "number" ? c.vec_scale : null,
-          vec
-        };
-        deltaChunks.push(record);
-        chunksById.set(record.id, record);
-        bodyLenSum += bodyCount.len;
-        headingLenSum += headingCount.len;
-        chunkTotal += 1;
-      }
-      upsertedFiles.set(file.file_path, {
-        filePath: file.file_path,
-        fileHash: file.file_hash,
-        wikiSources: file.wiki_sources || [],
-        fields: [f0, f1, f2, f3, f4],
-        chunks: deltaChunks
-      });
-    }
-    const fileCount = upsertedFiles.size;
-    return {
-      generation: parsed.delta_generation,
-      tombstonedFiles,
-      tombstonedFileIdxs,
-      tombstonedChunkIds,
-      upsertedFiles,
-      chunksById,
-      bodyAvgdl: chunkTotal ? bodyLenSum / chunkTotal : base.bodyLex.avgdl || 1,
-      headingAvgdl: chunkTotal ? headingLenSum / chunkTotal : base.headingLex.avgdl || 1,
-      fileFieldAvgdl: fileLenSums.map(
-        (sum, idx) => fileCount ? sum / fileCount : base.fileFields[idx]?.avgdl || 1
-      )
-    };
-  }
-};
-
 // src/mobile/mobile-backend.ts
 var MobileBackendManager = class {
   constructor(app, getSettings, getGeminiApiKey2, getProviderApiKey, statusChanged) {
@@ -5010,6 +5076,9 @@ var MobileBackendManager = class {
     if (this.resolveActiveEngine() === "seek") {
       return this.seekBridge.search(query, options);
     }
+    if (!this.loadedSnapshotKind) {
+      await this.ensureStarted();
+    }
     if (this.loadedSnapshotKind === "knotes") {
       return this.knotesEngine.search(query, options);
     }
@@ -5064,6 +5133,7 @@ var MobileBackendManager = class {
           this.loadedSnapshotKind = "knotes";
           const m = loadedKnotes.pkg.manifest;
           const parsedMs = Date.parse(m.createdAt);
+          const isGeminiModel = "modelId" in m.model && m.model.provider === "gemini-api";
           this.setStatus({
             state: "ready",
             files: m.counts.docs,
@@ -5072,7 +5142,7 @@ var MobileBackendManager = class {
             count_available: true,
             model_id: "modelId" in m.model ? m.model.modelId : m.model.repo,
             dimension: m.model.dim,
-            device: this.getGeminiApiKey().trim() && m.counts.vectors > 0 ? "gemini-api" : "lexical-only"
+            device: isGeminiModel && this.getGeminiApiKey().trim() && m.counts.vectors > 0 ? "gemini-api" : "lexical-only"
           });
           return;
         }
@@ -7701,7 +7771,7 @@ function migrateSettings(settings) {
   }
   if (initialVersion < 4) {
     settings.mobileExportEnabled = settings.mobileExportEnabled ?? false;
-    settings.mobileSnapshotFolder = settings.mobileSnapshotFolder || "AI Vault Search/mobile-index";
+    settings.mobileSnapshotFolder = settings.mobileSnapshotFolder || DEFAULT_MOBILE_SNAPSHOT_FOLDER;
     settings.mobileEmbeddingModel = settings.mobileEmbeddingModel || "gemini-embedding-001";
     settings.mobileEmbeddingDim = Number(settings.mobileEmbeddingDim) || 768;
     const debounce = Number(settings.mobileExportAutoDebounceSeconds);
@@ -9545,11 +9615,9 @@ var VaultSearchSettingTab = class extends import_obsidian13.PluginSettingTab {
       hasGemini ? "Gemini API \uD0A4\uAC00 \uC124\uC815\uB418\uC5B4 \uD0A4\uC6CC\uB4DC + \uC2DC\uB9E8\uD2F1 \uD558\uC774\uBE0C\uB9AC\uB4DC \uAC80\uC0C9\uC774 \uD65C\uC131\uD654\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4." : "Gemini API \uD0A4\uAC00 \uC5C6\uC5B4 \uD0A4\uC6CC\uB4DC \uC804\uC6A9 \uBAA8\uB4DC\uB85C \uB3D9\uC791\uD569\uB2C8\uB2E4. \uD0A4\uB97C \uC785\uB825\uD558\uBA74 \uC2DC\uB9E8\uD2F1 \uAC80\uC0C9\uC774 \uCF1C\uC9D1\uB2C8\uB2E4."
     );
     new import_obsidian13.Setting(parent).setName("\uC2A4\uB0C5\uC0F7 \uD3F4\uB354").setDesc(
-      "\uB370\uC2A4\uD06C\uD1B1\uC5D0\uC11C \uB0B4\uBCF4\uB0B8 \uBAA8\uBC14\uC77C \uC778\uB371\uC2A4\uAC00 \uB3D9\uAE30\uD654\uB418\uB294 \uBCFC\uD2B8 \uC0C1\uB300 \uACBD\uB85C\uC785\uB2C8\uB2E4 (Remotely Save \uD638\uD658, \uC228\uAE40 \uD3F4\uB354 \uC0AC\uC6A9 \uC548 \uD568)."
+      `Obsidian \uBAA8\uBC14\uC77C \uC571\uACFC knotes-dashboard PWA\uAC00 \uD568\uAED8 \uC77D\uB294 \uD1B5\uD569 knotes-mobile/1 \uD328\uD0A4\uC9C0 \uACE0\uC815 \uACBD\uB85C\uC785\uB2C8\uB2E4 (${DEFAULT_MOBILE_SNAPSHOT_FOLDER}).`
     ).addText(
-      (text) => text.setPlaceholder(DEFAULT_MOBILE_SNAPSHOT_FOLDER).setValue(draft.mobileSnapshotFolder).onChange((value) => {
-        draft.mobileSnapshotFolder = value.trim() || DEFAULT_MOBILE_SNAPSHOT_FOLDER;
-      })
+      (text) => text.setPlaceholder(DEFAULT_MOBILE_SNAPSHOT_FOLDER).setValue(DEFAULT_MOBILE_SNAPSHOT_FOLDER).setDisabled(true)
     );
     new import_obsidian13.Setting(parent).setName("\uC778\uB371\uC2A4 \uC0C8\uB85C\uACE0\uCE68").setDesc("\uB3D9\uAE30\uD654\uB41C \uCD5C\uC2E0 Base/Delta \uC2A4\uB0C5\uC0F7\uC744 \uBA54\uBAA8\uB9AC\uB85C \uB2E4\uC2DC \uBD88\uB7EC\uC635\uB2C8\uB2E4.").addButton(
       (button) => button.setButtonText("\uC778\uB371\uC2A4 \uB2E4\uC2DC \uBD88\uB7EC\uC624\uAE30").setCta().onClick(async () => {
@@ -9580,11 +9648,9 @@ var VaultSearchSettingTab = class extends import_obsidian13.PluginSettingTab {
     );
     this.renderGeminiKeySetting(parent);
     new import_obsidian13.Setting(parent).setName("\uD328\uD0A4\uC9C0 \uC800\uC7A5 \uD3F4\uB354").setDesc(
-      "Obsidian \uBAA8\uBC14\uC77C \uC571\uACFC knotes-dashboard PWA\uAC00 \uD568\uAED8 \uC77D\uB294 \uD1B5\uD569 knotes-mobile/1 \uD328\uD0A4\uC9C0 \uACBD\uB85C\uC785\uB2C8\uB2E4 (\uAE30\uBCF8: 9_System/knotes-mobile)."
+      `Obsidian \uBAA8\uBC14\uC77C \uC571\uACFC knotes-dashboard PWA\uAC00 \uD568\uAED8 \uC77D\uB294 \uD1B5\uD569 knotes-mobile/1 \uD328\uD0A4\uC9C0 \uACE0\uC815 \uACBD\uB85C\uC785\uB2C8\uB2E4 (${DEFAULT_MOBILE_SNAPSHOT_FOLDER}).`
     ).addText(
-      (text) => text.setPlaceholder(DEFAULT_MOBILE_SNAPSHOT_FOLDER).setValue(draft.mobileSnapshotFolder).onChange((value) => {
-        draft.mobileSnapshotFolder = value.trim() || DEFAULT_MOBILE_SNAPSHOT_FOLDER;
-      })
+      (text) => text.setPlaceholder(DEFAULT_MOBILE_SNAPSHOT_FOLDER).setValue(DEFAULT_MOBILE_SNAPSHOT_FOLDER).setDisabled(true)
     );
     new import_obsidian13.Setting(parent).setName("\uC784\uBCA0\uB529 \uBAA8\uB378 / \uCC28\uC6D0").setDesc("\uBAA8\uBC14\uC77C \uC2DC\uB9E8\uD2F1 \uAC80\uC0C9\uACFC \uB3D9\uC77C\uD55C \uBAA8\uB378\xB7\uCC28\uC6D0\uC744 \uC0AC\uC6A9\uD569\uB2C8\uB2E4.").addText(
       (text) => text.setPlaceholder(GEMINI_EMBEDDING_DEFAULT_MODEL).setValue(draft.mobileEmbeddingModel).onChange((value) => {
@@ -9638,10 +9704,10 @@ var VaultSearchSettingTab = class extends import_obsidian13.PluginSettingTab {
       this.updateMobileExportStatus({
         enabled: draft.mobileExportEnabled,
         state: "exporting",
-        folder: draft.mobileSnapshotFolder,
+        folder: DEFAULT_MOBILE_SNAPSHOT_FOLDER,
         exported_folder: base?.exported_folder ?? null,
-        embedding_model: draft.mobileEmbeddingModel,
-        embedding_dim: draft.mobileEmbeddingDim,
+        embedding_model: GEMINI_EMBEDDING_DEFAULT_MODEL,
+        embedding_dim: GEMINI_EMBEDDING_DEFAULT_DIM,
         base_generation: base?.base_generation ?? null,
         delta_generation: base?.delta_generation ?? null,
         file_count: base?.file_count ?? 0,
@@ -19412,9 +19478,11 @@ var VaultSearchPlugin = class extends import_obsidian23.Plugin {
     )) {
       this.settings.mobileSearchBackend = "auto";
     }
+    let folderMigrated = false;
     const rawMobFolder = String(this.settings.mobileSnapshotFolder || "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-    if (!rawMobFolder || rawMobFolder === "AI Vault Search/mobile-index" || rawMobFolder === "9_System/AI Vault Search/mobile-index") {
+    if (rawMobFolder !== KNOTES_MOBILE_PACKAGE_ROOT) {
       this.settings.mobileSnapshotFolder = KNOTES_MOBILE_PACKAGE_ROOT;
+      folderMigrated = true;
     }
     if (!["off", "default", "high"].includes(String(this.settings.recencyMode))) {
       this.settings.recencyMode = "off";
@@ -19483,7 +19551,7 @@ var VaultSearchPlugin = class extends import_obsidian23.Plugin {
         8e3
       );
     }
-    const migrated = migrateSettings(this.settings) || mcpMigration.changed;
+    const migrated = migrateSettings(this.settings) || mcpMigration.changed || folderMigrated;
     if (loaded?.loadPolicy === void 0) {
       this.settings.loadPolicy = defaultLoadPolicy(this.settings.engine);
     }
@@ -19620,7 +19688,15 @@ var VaultSearchPlugin = class extends import_obsidian23.Plugin {
     if (this.knotesMobilePublishInFlight) {
       throw new Error("K_Notes Mobile \uD328\uD0A4\uC9C0 \uBC1C\uD589\uC774 \uC774\uBBF8 \uC9C4\uD589 \uC911\uC785\uB2C8\uB2E4.");
     }
+    if (this.mobileAutoPublishTimer !== null) {
+      clearTimeout(this.mobileAutoPublishTimer);
+      this.mobileAutoPublishTimer = null;
+    }
+    const isManual = !options?.isBackground;
     this.knotesMobilePublishInFlight = true;
+    if (isManual) {
+      this.manualMobileExportInFlight = true;
+    }
     const hasGeminiKey = Boolean(getGeminiApiKey(this.app));
     const allowExternalEmbedding = hasGeminiKey && this.settings.mobileExportEnabled;
     const embedChunks = allowExternalEmbedding ? async (texts, model, dim) => {
@@ -19645,8 +19721,8 @@ var VaultSearchPlugin = class extends import_obsidian23.Plugin {
         state: "exporting",
         folder: KNOTES_MOBILE_PACKAGE_ROOT,
         exported_folder: prev?.exported_folder ?? KNOTES_MOBILE_PACKAGE_ROOT,
-        embedding_model: this.settings.mobileEmbeddingModel,
-        embedding_dim: this.settings.mobileEmbeddingDim,
+        embedding_model: KNOTES_GEMINI_MODEL_ID,
+        embedding_dim: KNOTES_GEMINI_VECTOR_DIM,
         base_generation: prev?.base_generation ?? null,
         delta_generation: null,
         file_count: prev?.file_count ?? 0,
@@ -19687,8 +19763,8 @@ var VaultSearchPlugin = class extends import_obsidian23.Plugin {
           state: "error",
           folder: KNOTES_MOBILE_PACKAGE_ROOT,
           exported_folder: this.lastMobileExportStatus?.exported_folder ?? KNOTES_MOBILE_PACKAGE_ROOT,
-          embedding_model: this.settings.mobileEmbeddingModel,
-          embedding_dim: this.settings.mobileEmbeddingDim,
+          embedding_model: KNOTES_GEMINI_MODEL_ID,
+          embedding_dim: KNOTES_GEMINI_VECTOR_DIM,
           base_generation: this.lastMobileExportStatus?.base_generation ?? null,
           delta_generation: null,
           file_count: this.lastMobileExportStatus?.file_count ?? 0,
@@ -19712,8 +19788,8 @@ var VaultSearchPlugin = class extends import_obsidian23.Plugin {
         state: "ready",
         folder: KNOTES_MOBILE_PACKAGE_ROOT,
         exported_folder: result.exportedFolder ?? KNOTES_MOBILE_PACKAGE_ROOT,
-        embedding_model: this.settings.mobileEmbeddingModel,
-        embedding_dim: this.settings.mobileEmbeddingDim,
+        embedding_model: KNOTES_GEMINI_MODEL_ID,
+        embedding_dim: KNOTES_GEMINI_VECTOR_DIM,
         base_generation: result.releaseId,
         delta_generation: null,
         file_count: p.eligibleDocs,
@@ -19737,8 +19813,8 @@ var VaultSearchPlugin = class extends import_obsidian23.Plugin {
         state: "error",
         folder: KNOTES_MOBILE_PACKAGE_ROOT,
         exported_folder: prev?.exported_folder ?? KNOTES_MOBILE_PACKAGE_ROOT,
-        embedding_model: this.settings.mobileEmbeddingModel,
-        embedding_dim: this.settings.mobileEmbeddingDim,
+        embedding_model: KNOTES_GEMINI_MODEL_ID,
+        embedding_dim: KNOTES_GEMINI_VECTOR_DIM,
         base_generation: prev?.base_generation ?? null,
         delta_generation: null,
         file_count: prev?.file_count ?? 0,
@@ -19772,10 +19848,20 @@ var VaultSearchPlugin = class extends import_obsidian23.Plugin {
       throw error;
     } finally {
       this.knotesMobilePublishInFlight = false;
+      if (isManual) {
+        this.manualMobileExportInFlight = false;
+      }
     }
   }
   async getMobileExportStatus() {
     const hasKey = Boolean(getGeminiApiKey(this.app));
+    if (this.lastMobileExportStatus?.state === "exporting") {
+      return {
+        ...this.lastMobileExportStatus,
+        enabled: this.settings.mobileExportEnabled,
+        has_api_key: hasKey
+      };
+    }
     const adapter = this.app?.vault?.adapter;
     const ptrPath = `${KNOTES_MOBILE_PACKAGE_ROOT}/current.json`;
     try {
@@ -19785,8 +19871,10 @@ var VaultSearchPlugin = class extends import_obsidian23.Plugin {
             new Uint8Array(await adapter.readBinary(ptrPath))
           )
         );
-        if (ptr.releaseId && ptr.manifestPath) {
-          const mPath = `${KNOTES_MOBILE_PACKAGE_ROOT}/${ptr.manifestPath}`;
+        const releaseId = typeof ptr?.releaseId === "string" ? ptr.releaseId : "";
+        const expectedManifestPath = `releases/${releaseId}/manifest.json`;
+        if (ptr && typeof ptr === "object" && ptr.schema === KNOTES_MOBILE_SCHEMA && /^[A-Za-z0-9_-]+$/.test(releaseId) && ptr.manifestPath === expectedManifestPath) {
+          const mPath = `${KNOTES_MOBILE_PACKAGE_ROOT}/${expectedManifestPath}`;
           if (await adapter.exists(mPath)) {
             const manifest = JSON.parse(
               new TextDecoder().decode(
@@ -19800,12 +19888,12 @@ var VaultSearchPlugin = class extends import_obsidian23.Plugin {
             const parsedTs = manifest.createdAt ? Date.parse(manifest.createdAt) / 1e3 : null;
             const liveStatus = {
               enabled: this.settings.mobileExportEnabled,
-              state: this.lastMobileExportStatus?.state === "exporting" ? "exporting" : "ready",
+              state: "ready",
               folder: KNOTES_MOBILE_PACKAGE_ROOT,
               exported_folder: KNOTES_MOBILE_PACKAGE_ROOT,
-              embedding_model: manifest.model?.modelId || this.settings.mobileEmbeddingModel,
-              embedding_dim: manifest.model?.dim || this.settings.mobileEmbeddingDim,
-              base_generation: ptr.releaseId,
+              embedding_model: manifest.model?.modelId || KNOTES_GEMINI_MODEL_ID,
+              embedding_dim: manifest.model?.dim || KNOTES_GEMINI_VECTOR_DIM,
+              base_generation: releaseId,
               delta_generation: null,
               file_count: manifest.counts?.docs ?? 0,
               chunk_count: manifest.counts?.chunks ?? 0,
@@ -19814,10 +19902,10 @@ var VaultSearchPlugin = class extends import_obsidian23.Plugin {
               last_exported_at: Number.isFinite(parsedTs) ? parsedTs : null,
               last_error: null,
               has_api_key: hasKey,
-              progress_stage: this.lastMobileExportStatus?.progress_stage ?? null,
-              progress_done: this.lastMobileExportStatus?.progress_done ?? 0,
-              progress_total: this.lastMobileExportStatus?.progress_total ?? 0,
-              cached_count: this.lastMobileExportStatus?.cached_count ?? 0
+              progress_stage: null,
+              progress_done: 0,
+              progress_total: 0,
+              cached_count: 0
             };
             this.lastMobileExportStatus = liveStatus;
             return liveStatus;
@@ -19828,11 +19916,11 @@ var VaultSearchPlugin = class extends import_obsidian23.Plugin {
     }
     const idle = {
       enabled: this.settings.mobileExportEnabled,
-      state: this.lastMobileExportStatus?.state === "exporting" ? "exporting" : this.lastMobileExportStatus?.state === "error" ? "error" : "idle",
+      state: this.lastMobileExportStatus?.state === "error" ? "error" : "idle",
       folder: KNOTES_MOBILE_PACKAGE_ROOT,
       exported_folder: null,
-      embedding_model: this.settings.mobileEmbeddingModel,
-      embedding_dim: this.settings.mobileEmbeddingDim,
+      embedding_model: KNOTES_GEMINI_MODEL_ID,
+      embedding_dim: KNOTES_GEMINI_VECTOR_DIM,
       base_generation: null,
       delta_generation: null,
       file_count: 0,
@@ -19861,18 +19949,13 @@ var VaultSearchPlugin = class extends import_obsidian23.Plugin {
   }
   async exportMobileSnapshot(_forceCompact = false) {
     await this.applyDraftSettings();
-    this.manualMobileExportInFlight = true;
-    try {
-      const { status, result } = await this.runUnifiedMobilePublish({
-        isBackground: false
-      });
-      if (!result.ok) {
-        throw new Error(result.reason ?? "\uBAA8\uBC14\uC77C \uD328\uD0A4\uC9C0 \uBC1C\uD589 \uC911\uB2E8");
-      }
-      return status;
-    } finally {
-      this.manualMobileExportInFlight = false;
+    const { status, result } = await this.runUnifiedMobilePublish({
+      isBackground: false
+    });
+    if (!result.ok) {
+      throw new Error(result.reason ?? "\uBAA8\uBC14\uC77C \uD328\uD0A4\uC9C0 \uBC1C\uD589 \uC911\uB2E8");
     }
+    return status;
   }
   async reloadMobileSnapshot() {
     if (!this.mobileBackend) return;
@@ -20247,10 +20330,6 @@ var VaultSearchPlugin = class extends import_obsidian23.Plugin {
   /** Debounced auto-apply for draft edits (batches text-field keystrokes). */
   scheduleDraftApply() {
     if (this.draftApplyTimer !== null) clearTimeout(this.draftApplyTimer);
-    if (this.mobileAutoPublishTimer !== null) {
-      clearTimeout(this.mobileAutoPublishTimer);
-      this.mobileAutoPublishTimer = null;
-    }
     this.draftApplyTimer = window.setTimeout(() => {
       this.draftApplyTimer = null;
       void this.applyDraftSettings().catch((error) => {
@@ -20324,6 +20403,14 @@ var VaultSearchPlugin = class extends import_obsidian23.Plugin {
       }
       if (!this.draftDirty) {
         this.syncDraftTo(this.settings);
+      }
+      if (previous.mobileExportEnabled && !next.mobileExportEnabled) {
+        if (this.mobileAutoPublishTimer !== null) {
+          clearTimeout(this.mobileAutoPublishTimer);
+          this.mobileAutoPublishTimer = null;
+        }
+      } else if (!previous.mobileExportEnabled && next.mobileExportEnabled) {
+        this.scheduleUnifiedMobilePublish();
       }
       if (impact === "all" || impact === "vectors" || impact === "restart") {
         new import_obsidian23.Notice(
@@ -20847,7 +20934,6 @@ var VaultSearchPlugin = class extends import_obsidian23.Plugin {
           new import_obsidian23.Notice("K_Notes Mobile \uD328\uD0A4\uC9C0 \uBC1C\uD589\uC774 \uC774\uBBF8 \uC9C4\uD589 \uC911\uC785\uB2C8\uB2E4.");
           return;
         }
-        this.manualMobileExportInFlight = true;
         new import_obsidian23.Notice("K_Notes Mobile \uD328\uD0A4\uC9C0\uB97C \uBC1C\uD589\uD558\uB294 \uC911\u2026");
         void this.runUnifiedMobilePublish({ isBackground: false }).then(({ result, hasGeminiKey }) => {
           if (!result.ok) {
@@ -20868,8 +20954,6 @@ var VaultSearchPlugin = class extends import_obsidian23.Plugin {
             `\uBAA8\uBC14\uC77C \uD328\uD0A4\uC9C0 \uBC1C\uD589 \uC2E4\uD328: ${this.errorMessage(error)}`,
             1e4
           );
-        }).finally(() => {
-          this.manualMobileExportInFlight = false;
         });
       }
     });

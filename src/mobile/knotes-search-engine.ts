@@ -95,6 +95,7 @@ export function searchVerifiedKnotesPackage(
     rrfK: number;
     queryVector?: Float32Array | null;
     verbose?: boolean;
+    intent?: string;
   },
 ): SearchResult[] {
   const query = (rawQuery || "").trim();
@@ -177,10 +178,13 @@ export function searchVerifiedKnotesPackage(
     );
     if (titleMatch || aliasMatch) {
       exactTitleDocIds.add(doc.docId);
-      if (!lexDocScores.has(doc.docId)) {
-        const idx = pkg.chunks.findIndex((c) => c.docId === doc.docId);
-        lexDocScores.set(doc.docId, { score: 1000, chunkIdx: idx });
-      }
+      const prev = lexDocScores.get(doc.docId);
+      const idx =
+        prev?.chunkIdx ?? pkg.chunks.findIndex((c) => c.docId === doc.docId);
+      lexDocScores.set(doc.docId, {
+        score: Math.max(prev?.score ?? 0, 1000),
+        chunkIdx: idx,
+      });
     }
   }
 
@@ -303,7 +307,15 @@ export function searchVerifiedKnotesPackage(
   }
 
   // 4. Optional wiki source expansion for broad/relational queries
-  if (RELATION_QUERY_RE.test(query) && results.length < topK) {
+  const shouldExpand =
+    options.intent !== undefined
+      ? options.intent === "timeline"
+      : RELATION_QUERY_RE.test(query);
+  if (
+    shouldExpand &&
+    results.length > 0 &&
+    (results.length < topK || topK > PRESERVE_RESULTS)
+  ) {
     const wikiHits = results
       .map((r) => ({ r, doc: docByPath.get(r.file_path) }))
       .filter((item) => item.doc && wikiByDocId.has(item.doc.docId))
@@ -320,7 +332,7 @@ export function searchVerifiedKnotesPackage(
         if (!srcDoc) continue;
         seenPaths.add(srcPath);
         const content = buildContentPreview(srcDoc, wikiByDocId.get(srcDoc.docId)?.body);
-        added.push({
+        const expandedResult: SearchResult = {
           rank: 0,
           file_path: srcDoc.path,
           score: Number((item.r.score * 0.85).toFixed(6)),
@@ -332,7 +344,11 @@ export function searchVerifiedKnotesPackage(
           expanded: true,
           source: "wiki_sources",
           linked_from: item.r.file_path,
-        });
+        };
+        if (options.verbose) {
+          expandedResult.channels = ["wiki_sources"];
+        }
+        added.push(expandedResult);
       }
     }
     if (added.length > 0) {
@@ -400,6 +416,7 @@ export class KnotesMobileSearchEngine implements IMobileSearchEngine {
       rrfK,
       queryVector,
       verbose: options?.verbose,
+      intent: options?.intent,
     });
     return { results, mode, fallbackReason };
   }

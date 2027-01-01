@@ -512,30 +512,55 @@ describe("Mobile export live progress UI & event routing", () => {
     expect(h.notices).toHaveLength(2);
     expect(h.notices[1]).toContain("GEMINI_RATE_LIMITED");
 
-    // Manual export suppresses background Notice.
+    // Manual export suppresses background Notice (flag owned inside runUnifiedMobilePublish).
     h.notices.length = 0;
     (plugin as any).settings = cloneSettings(DEFAULT_SETTINGS);
     (plugin as any).applyDraftSettings = vi.fn(async () => undefined);
-    (plugin as any).runUnifiedMobilePublish = vi.fn(async () => {
-      (plugin as any).handleMobileExportStatus(makeStatus({ state: "exporting" }));
-      const done = makeStatus({ state: "ready" });
-      (plugin as any).handleMobileExportStatus(done);
-      return {
-        status: done,
-        result: {
-          ok: true,
-          releaseId: "rel-1",
-          vectorMode: "lexical-only",
-          preview: null,
-          cachedChunks: 0,
-          embeddedChunks: 0,
-          reason: null,
+    const files = new Map<string, Uint8Array>();
+    (plugin as any).app = {
+      vault: {
+        adapter: {
+          exists: async (p: string) => files.has(p),
+          mkdir: async () => undefined,
+          writeBinary: async (p: string, data: ArrayBuffer) => {
+            files.set(p, new Uint8Array(data));
+          },
+          readBinary: async (p: string) => {
+            const buf = files.get(p);
+            if (!buf) throw new Error(`ENOENT:${p}`);
+            return buf.slice().buffer;
+          },
+          rename: async (from: string, to: string) => {
+            const buf = files.get(from);
+            if (buf) {
+              files.set(to, buf);
+              files.delete(from);
+            }
+          },
+          list: async () => ({ files: [], folders: [] }),
+          remove: async (p: string) => {
+            files.delete(p);
+          },
+          rmdir: async () => undefined,
         },
-        hasGeminiKey: false,
+        getMarkdownFiles: () => [],
+        getConfig: () => [],
+      },
+      secretStorage: { getSecret: () => "" },
+    };
+    const origRun = (plugin as any).runUnifiedMobilePublish.bind(plugin);
+    (plugin as any).runUnifiedMobilePublish = vi.fn(async (opts?: { isBackground?: boolean }) => {
+      // Confirm real manual path sets manualMobileExportInFlight before status events.
+      const res = await origRun(opts);
+      return {
+        ...res,
+        result: { ...res.result, ok: true },
       };
     });
     await plugin.exportMobileSnapshot(false);
     expect(h.notices).toHaveLength(0);
+    expect((plugin as any).manualMobileExportInFlight).toBe(false);
+    expect((plugin as any).knotesMobilePublishInFlight).toBe(false);
     expect(tabUpdate).toHaveBeenCalled();
   });
 });

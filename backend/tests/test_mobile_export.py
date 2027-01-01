@@ -593,6 +593,7 @@ def test_service_emits_mobile_export_status_when_enabled_without_api_key(
     set_runtime_api_keys({"GEMINI_API_KEY": ""})
     cfg = _make_config(tmp_path)
     cfg.mobile_export_enabled = False
+    cfg.mobile_export_legacy_auto = True
     _seed_db(cfg, [("notes/a.md", "h1", "테스트 노트 내용", ["제목"])])
 
     events: list[tuple[str, dict[str, Any]]] = []

@@ -2413,7 +2413,7 @@ class SearchService:
             self.mobile_exporter.schedule_export(force_compact=False)
             if not self.mobile_exporter.status().get("has_api_key"):
                 self.mobile_exporter.emit_status()
-        elif mobile_config_changed:
+        elif mobile_config_changed and self.config.mobile_export_legacy_auto:
             self.mobile_exporter.emit_status()
         return {"applied": True, **self.status()}
 

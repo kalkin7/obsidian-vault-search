@@ -95,6 +95,9 @@ export class MobileBackendManager implements ISearchBackend {
     if (this.resolveActiveEngine() === "seek") {
       return this.seekBridge.search(query, options);
     }
+    if (!this.loadedSnapshotKind) {
+      await this.ensureStarted();
+    }
     if (this.loadedSnapshotKind === "knotes") {
       return this.knotesEngine.search(query, options);
     }
@@ -163,6 +166,8 @@ export class MobileBackendManager implements ISearchBackend {
           this.loadedSnapshotKind = "knotes";
           const m = loadedKnotes.pkg.manifest;
           const parsedMs = Date.parse(m.createdAt);
+          const isGeminiModel =
+            "modelId" in m.model && m.model.provider === "gemini-api";
           this.setStatus({
             state: "ready",
             files: m.counts.docs,
@@ -172,7 +177,9 @@ export class MobileBackendManager implements ISearchBackend {
             model_id: "modelId" in m.model ? m.model.modelId : m.model.repo,
             dimension: m.model.dim,
             device:
-              this.getGeminiApiKey().trim() && m.counts.vectors > 0
+              isGeminiModel &&
+              this.getGeminiApiKey().trim() &&
+              m.counts.vectors > 0
                 ? "gemini-api"
                 : "lexical-only",
           });
