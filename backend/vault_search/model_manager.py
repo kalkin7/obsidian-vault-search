@@ -78,16 +78,22 @@ class ModelManager:
             or (requested == "auto" and torch.cuda.is_available())
             else "cpu"
         )
+        extra_kwargs: dict[str, Any] = {}
+        if self.config.model_id == "jinaai/jina-embeddings-v5-text-nano-retrieval":
+            extra_kwargs["trust_remote_code"] = True
         try:
             self.model = SentenceTransformer(
                 self.config.model_id,
                 device=self.device,
                 local_files_only=True,
+                **extra_kwargs,
             )
         except OSError as exc:
             if not _is_huggingface_cache_miss(exc):
                 raise
-            self.model = SentenceTransformer(self.config.model_id, device=self.device)
+            self.model = SentenceTransformer(
+                self.config.model_id, device=self.device, **extra_kwargs
+            )
         getter = getattr(self.model, "get_embedding_dimension", None)
         dimension = (
             getter() if getter else self.model.get_sentence_embedding_dimension()
@@ -100,12 +106,12 @@ class ModelManager:
         self.dimension = int(dimension)
 
     def _load_onnx(self) -> None:
-        from .direct_onnx import DirectE5Onnx
+        from .direct_onnx import DirectE5Onnx, SUPPORTED_ONNX_MODELS
 
-        if self.config.model_id != "intfloat/multilingual-e5-base":
+        if self.config.model_id not in SUPPORTED_ONNX_MODELS:
             raise RuntimeError(
                 "engine=onnx currently supports only "
-                "intfloat/multilingual-e5-base (derived pooled graph)"
+                f"{', '.join(sorted(SUPPORTED_ONNX_MODELS))}"
             )
         if not _is_importable("onnxruntime"):
             raise RuntimeError("onnxruntime is not installed in this runtime")
@@ -137,6 +143,7 @@ class ModelManager:
                 normalize_embeddings=self.config.normalize_embeddings,
                 trt_cache_dir=self.config.data_dir / "trt-cache",
                 trt_max_batch=self.config.embedding_batch_size_gpu,
+                model_id=self.config.model_id,
             )
         except OSError:
             raise
@@ -153,6 +160,7 @@ class ModelManager:
                     normalize_embeddings=self.config.normalize_embeddings,
                     trt_cache_dir=self.config.data_dir / "trt-cache",
                     trt_max_batch=self.config.embedding_batch_size_gpu,
+                    model_id=self.config.model_id,
                 )
             except Exception:
                 raise

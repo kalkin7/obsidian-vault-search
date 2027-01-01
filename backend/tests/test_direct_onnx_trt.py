@@ -297,3 +297,34 @@ def test_cache_quota_removes_oldest_keeps_active(tmp_path: Path, monkeypatch) ->
     assert not old.exists()
     assert newer.exists()
     assert keep.exists()
+
+
+def test_jina_v5_nano_onnx_spec_and_trt_profile(monkeypatch) -> None:
+    from vault_search.direct_onnx import ONNX_MODEL_SPECS, resolve_onnx_model_spec
+
+    spec = resolve_onnx_model_spec("jinaai/jina-embeddings-v5-text-nano-retrieval")
+    assert spec == ONNX_MODEL_SPECS["jinaai/jina-embeddings-v5-text-nano-retrieval"]
+    assert spec.rel_path == "onnx/model.onnx"
+    assert spec.dim == 768
+    assert spec.max_seq_length == 1024
+    assert spec.pooling == "lasttoken"
+    assert spec.pad_id == 128004
+    assert spec.pad_token == "<|pad|>"
+    assert spec.require_sbert_config is False
+    assert spec.allow_extra_outputs is True
+
+    # Inferring from 1_Pooling/config.json selects Jina spec
+    assert resolve_onnx_model_spec(pooling_cfg={"pooling_mode_lasttoken": True}) == spec
+
+    # TRT shape profile respects max_seq=1024 and separates cache keys
+    opts = _trt_provider_options(Path("C:/cache"), max_batch=32, max_seq=1024)
+    assert opts["trt_profile_opt_shapes"] == "input_ids:32x256,attention_mask:32x256"
+    assert opts["trt_profile_max_shapes"] == "input_ids:32x1024,attention_mask:32x1024"
+
+    monkeypatch.setitem(
+        sys.modules, "onnxruntime", SimpleNamespace(__version__="1.25.1")
+    )
+    k_512 = _trt_cache_key(Path(r"C:\models\m.onnx"), 32, max_seq=512)
+    k_1024 = _trt_cache_key(Path(r"C:\models\m.onnx"), 32, max_seq=1024)
+    assert k_512 != k_1024
+    assert k_512 == _trt_cache_key(Path(r"C:\models\m.onnx"), 32)

@@ -61,6 +61,10 @@ def test_resolve_expected_device_before_load(
     assert ModelManager(cfg).device == "cpu"
 
     # auto + onnx with a CUDA-capable EP -> cuda
+    monkeypatch.setattr(
+        "vault_search.model_manager._is_importable",
+        lambda _name: True,
+    )
     monkeypatch.setitem(
         sys.modules,
         "onnxruntime",
@@ -169,6 +173,10 @@ def test_load_onnx_builds_direct_model(
         "vault_search.model_manager._is_importable",
         lambda name: name != "onnxruntime" or True,
     )
+    monkeypatch.setattr(
+        "vault_search.model_manager._is_importable",
+        lambda _name: True,
+    )
     monkeypatch.setitem(
         sys.modules,
         "onnxruntime",
@@ -182,7 +190,15 @@ def test_load_onnx_builds_direct_model(
     monkeypatch.setitem(
         sys.modules,
         "vault_search.direct_onnx",
-        SimpleNamespace(DirectE5Onnx=DirectLoader),
+        SimpleNamespace(
+            DirectE5Onnx=DirectLoader,
+            SUPPORTED_ONNX_MODELS=frozenset(
+                {
+                    "intfloat/multilingual-e5-base",
+                    "jinaai/jina-embeddings-v5-text-nano-retrieval",
+                }
+            ),
+        ),
     )
     monkeypatch.setattr(
         "vault_search.model_manager._resolve_model_dir",
@@ -230,7 +246,15 @@ def test_load_onnx_builds_cpu_model(
     monkeypatch.setitem(
         sys.modules,
         "vault_search.direct_onnx",
-        SimpleNamespace(DirectE5Onnx=DirectLoader),
+        SimpleNamespace(
+            DirectE5Onnx=DirectLoader,
+            SUPPORTED_ONNX_MODELS=frozenset(
+                {
+                    "intfloat/multilingual-e5-base",
+                    "jinaai/jina-embeddings-v5-text-nano-retrieval",
+                }
+            ),
+        ),
     )
     monkeypatch.setattr(
         "vault_search.model_manager._resolve_model_dir",
@@ -268,7 +292,15 @@ def test_load_onnx_auto_falls_back_to_cpu(
     monkeypatch.setitem(
         sys.modules,
         "vault_search.direct_onnx",
-        SimpleNamespace(DirectE5Onnx=DirectLoader),
+        SimpleNamespace(
+            DirectE5Onnx=DirectLoader,
+            SUPPORTED_ONNX_MODELS=frozenset(
+                {
+                    "intfloat/multilingual-e5-base",
+                    "jinaai/jina-embeddings-v5-text-nano-retrieval",
+                }
+            ),
+        ),
     )
     monkeypatch.setattr(
         "vault_search.model_manager._resolve_model_dir",
@@ -305,6 +337,10 @@ def test_load_onnx_auto_retries_cpu_on_session_failure(
             return np.zeros((count, 768), dtype=np.float32)
 
     monkeypatch.setattr("vault_search.model_manager._is_importable", lambda name: True)
+    monkeypatch.setattr(
+        "vault_search.model_manager._is_importable",
+        lambda _name: True,
+    )
     monkeypatch.setitem(
         sys.modules,
         "onnxruntime",
@@ -318,7 +354,15 @@ def test_load_onnx_auto_retries_cpu_on_session_failure(
     monkeypatch.setitem(
         sys.modules,
         "vault_search.direct_onnx",
-        SimpleNamespace(DirectE5Onnx=DirectLoader),
+        SimpleNamespace(
+            DirectE5Onnx=DirectLoader,
+            SUPPORTED_ONNX_MODELS=frozenset(
+                {
+                    "intfloat/multilingual-e5-base",
+                    "jinaai/jina-embeddings-v5-text-nano-retrieval",
+                }
+            ),
+        ),
     )
     monkeypatch.setattr(
         "vault_search.model_manager._resolve_model_dir",
@@ -347,6 +391,10 @@ def test_load_onnx_cuda_explicit_does_not_fall_back(
             raise RuntimeError("CUDA session creation failed")
 
     monkeypatch.setattr("vault_search.model_manager._is_importable", lambda name: True)
+    monkeypatch.setattr(
+        "vault_search.model_manager._is_importable",
+        lambda _name: True,
+    )
     monkeypatch.setitem(
         sys.modules,
         "onnxruntime",
@@ -360,7 +408,15 @@ def test_load_onnx_cuda_explicit_does_not_fall_back(
     monkeypatch.setitem(
         sys.modules,
         "vault_search.direct_onnx",
-        SimpleNamespace(DirectE5Onnx=DirectLoader),
+        SimpleNamespace(
+            DirectE5Onnx=DirectLoader,
+            SUPPORTED_ONNX_MODELS=frozenset(
+                {
+                    "intfloat/multilingual-e5-base",
+                    "jinaai/jina-embeddings-v5-text-nano-retrieval",
+                }
+            ),
+        ),
     )
     monkeypatch.setattr(
         "vault_search.model_manager._resolve_model_dir",
@@ -422,6 +478,10 @@ def test_release_unloads_onnx_model(
             released.append(True)
 
     monkeypatch.setattr("vault_search.model_manager._is_importable", lambda name: True)
+    monkeypatch.setattr(
+        "vault_search.model_manager._is_importable",
+        lambda _name: True,
+    )
     monkeypatch.setitem(
         sys.modules,
         "onnxruntime",
@@ -439,7 +499,15 @@ def test_release_unloads_onnx_model(
     monkeypatch.setitem(
         sys.modules,
         "vault_search.direct_onnx",
-        SimpleNamespace(DirectE5Onnx=DirectLoader),
+        SimpleNamespace(
+            DirectE5Onnx=DirectLoader,
+            SUPPORTED_ONNX_MODELS=frozenset(
+                {
+                    "intfloat/multilingual-e5-base",
+                    "jinaai/jina-embeddings-v5-text-nano-retrieval",
+                }
+            ),
+        ),
     )
     cfg = _config(tmp_path, model_id="intfloat/multilingual-e5-base")
     cfg.engine = "onnx"
@@ -471,3 +539,61 @@ def test_direct_onnx_rejects_non_normalized(
 
     with pytest.raises(RuntimeError, match="normalize_embeddings must be true"):
         DirectE5Onnx(snapshot, normalize_embeddings=False)
+
+
+def test_load_onnx_accepts_jina_v5_nano_and_rejects_unknown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: list[dict[str, object]] = []
+
+    class FakeDirect:
+        def __init__(self, _model_dir: Path, **kwargs: object):
+            seen.append(kwargs)
+            self.provider = "CUDAExecutionProvider"
+            self.dimension = 768
+
+    monkeypatch.setattr(
+        "vault_search.model_manager._is_importable",
+        lambda _name: True,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "onnxruntime",
+        SimpleNamespace(
+            get_available_providers=lambda: [
+                "CUDAExecutionProvider",
+                "CPUExecutionProvider",
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        "vault_search.model_manager._resolve_model_dir",
+        lambda _model_id: tmp_path / "snap",
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vault_search.direct_onnx",
+        SimpleNamespace(
+            DirectE5Onnx=FakeDirect,
+            SUPPORTED_ONNX_MODELS=frozenset(
+                {
+                    "intfloat/multilingual-e5-base",
+                    "jinaai/jina-embeddings-v5-text-nano-retrieval",
+                }
+            ),
+        ),
+    )
+
+    cfg = _config(tmp_path, model_id="jinaai/jina-embeddings-v5-text-nano-retrieval")
+    cfg.engine = "onnx"
+    cfg.device = "cuda"
+    manager = ModelManager(cfg)
+    manager.load()
+    assert manager.dimension == 768
+    assert seen[0]["model_id"] == "jinaai/jina-embeddings-v5-text-nano-retrieval"
+
+    bad_cfg = _config(tmp_path, model_id="unsupported/model")
+    bad_cfg.engine = "onnx"
+    bad_cfg.device = "cuda"
+    with pytest.raises(RuntimeError, match="engine=onnx currently supports only"):
+        ModelManager(bad_cfg).load()

@@ -362,11 +362,18 @@ var MCP_SECRET_NAME_MAX = 128;
 var MCP_SECRET_VALUE_MAX = 8 * 1024;
 var MODEL_PROFILES = {
   "multilingual-e5-base": {
-    name: "Multilingual E5 Base (\uAD8C\uC7A5, \uC800\uC790\uC6D0)",
+    name: "Multilingual E5 Base (\uAD8C\uC7A5, \uC800\uC790\uC6D0, MIT)",
     modelId: "intfloat/multilingual-e5-base",
     queryPrefix: "query: ",
     documentPrefix: "passage: ",
-    note: "\uD604\uC7AC K_Notes \uAE30\uBCF8 \uBAA8\uB378. \uC57D 1.2GB \uBA54\uBAA8\uB9AC, CPU \uAC80\uC0C9\uC774 \uBE60\uB985\uB2C8\uB2E4."
+    note: "\uD604\uC7AC K_Notes \uAE30\uBCF8 \uBAA8\uB378. \uC57D 1.2GB \uBA54\uBAA8\uB9AC, ONNX CUDA/TensorRT \uC9C0\uC6D0."
+  },
+  "jina-v5-nano": {
+    name: "Jina v5 Text Nano Retrieval (\uACE0\uC131\uB2A5\xB7\uC800VRAM, ONNX \uC9C0\uC6D0, CC BY-NC 4.0)",
+    modelId: "jinaai/jina-embeddings-v5-text-nano-retrieval",
+    queryPrefix: "Query: ",
+    documentPrefix: "Document: ",
+    note: "768\uCC28\uC6D0, \uCD5C\uB300 8,192\uD1A0\uD070(ONNX \uAE30\uBCF8 1,024). \uC57D 0.7GB VRAM, DEV72 MRR@10 0.9152. \uBE44\uC0C1\uC5C5\uC6A9(CC BY-NC 4.0) \uB77C\uC774\uC120\uC2A4."
   },
   "bge-m3": {
     name: "BGE-M3 (\uACE0\uC131\uB2A5, \uACE0\uC790\uC6D0)",
@@ -9442,7 +9449,7 @@ var VaultSearchSettingTab = class extends import_obsidian12.PluginSettingTab {
     const caps = status.capabilities;
     if (draft.engine === "onnx" && caps && caps.derived_model_available === false) {
       new import_obsidian12.Setting(parent).setName("ONNX \uD30C\uC0DD \uBAA8\uB378 \uC900\uBE44").setDesc(
-        caps.model_available === false ? "e5-base \uBAA8\uB378 \uC2A4\uB0C5\uC0F7\uC774 \uB85C\uCEEC\uC5D0 \uC5C6\uC2B5\uB2C8\uB2E4. \uBA3C\uC800 intfloat/multilingual-e5-base\uB97C \uBC1B\uC544 \uC8FC\uC138\uC694." : "\uB85C\uCEEC \uC2A4\uB0C5\uC0F7\uC5D0 \uD30C\uC0DD \uD480\uB9C1 \uADF8\uB798\uD504(onnx/model-pooled-normalized.onnx)\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4. \uC0DD\uC131\uC744 \uC2E4\uD589\uD558\uBA74 ONNX \uC5D4\uC9C4\uC744 \uC0AC\uC6A9\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4."
+        caps.model_available === false ? `${draft.modelId} \uBAA8\uB378 \uC2A4\uB0C5\uC0F7(\uB610\uB294 ONNX \uD30C\uC77C)\uC774 \uB85C\uCEEC\uC5D0 \uC5C6\uC2B5\uB2C8\uB2E4. \uBA3C\uC800 \uBAA8\uB378\uC744 \uB0B4\uB824\uBC1B\uC544 \uC8FC\uC138\uC694.` : draft.modelId === "jinaai/jina-embeddings-v5-text-nano-retrieval" ? "\uB85C\uCEEC \uC2A4\uB0C5\uC0F7\uC5D0 onnx/model.onnx\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4. \uBAA8\uB378 ONNX \uD30C\uC77C\uC744 \uB0B4\uB824\uBC1B\uC740 \uB4A4 \uB2E4\uC2DC \uD655\uC778\uD558\uC138\uC694." : "\uB85C\uCEEC \uC2A4\uB0C5\uC0F7\uC5D0 \uD30C\uC0DD \uD480\uB9C1 \uADF8\uB798\uD504(onnx/model-pooled-normalized.onnx)\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4. \uC0DD\uC131\uC744 \uC2E4\uD589\uD558\uBA74 ONNX \uC5D4\uC9C4\uC744 \uC0AC\uC6A9\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4."
       ).addButton((button) => {
         button.setButtonText("\uD30C\uC0DD \uBAA8\uB378 \uC0DD\uC131").setCta();
         if (caps.model_available === false) button.setDisabled(true);

@@ -33,11 +33,18 @@ export const MODEL_PROFILES: Record<
   }
 > = {
   "multilingual-e5-base": {
-    name: "Multilingual E5 Base (권장, 저자원)",
+    name: "Multilingual E5 Base (권장, 저자원, MIT)",
     modelId: "intfloat/multilingual-e5-base",
     queryPrefix: "query: ",
     documentPrefix: "passage: ",
-    note: "현재 K_Notes 기본 모델. 약 1.2GB 메모리, CPU 검색이 빠릅니다.",
+    note: "현재 K_Notes 기본 모델. 약 1.2GB 메모리, ONNX CUDA/TensorRT 지원.",
+  },
+  "jina-v5-nano": {
+    name: "Jina v5 Text Nano Retrieval (고성능·저VRAM, ONNX 지원, CC BY-NC 4.0)",
+    modelId: "jinaai/jina-embeddings-v5-text-nano-retrieval",
+    queryPrefix: "Query: ",
+    documentPrefix: "Document: ",
+    note: "768차원, 최대 8,192토큰(ONNX 기본 1,024). 약 0.7GB VRAM, DEV72 MRR@10 0.9152. 비상업용(CC BY-NC 4.0) 라이선스.",
   },
   "bge-m3": {
     name: "BGE-M3 (고성능, 고자원)",

@@ -64,6 +64,18 @@
 
 *(전 모델 `forbidden@20 = 0`. `e5-base` ONNX 기준 `G17`은 `38/44 (Complete 13/17)`이며 PyTorch fp32에서는 미세 부동소수점 경계 차이로 `37/44 (Complete 12/17)`였다.)*
 
+### Jina v5 nano ONNX CUDA 확장 실측 결과
+
+`backend/vault_search/direct_onnx.py`를 `OnnxModelSpec` 기반으로 일반화해 `jinaai/jina-embeddings-v5-text-nano-retrieval` 공식 ONNX 그래프(`onnx/model.onnx`, `lasttoken` 풀링·L2 정규화 내장 `sentence_embedding`, `pad_id=128004`, `max_seq=1024`)를 CUDA/TensorRT 경로에 연동했다.
+
+| 엔진 | 정밀도 / max_seq | 재색인 | 피크 RSS | DEV72 Hit@1 / 3 / 10 | DEV72 MRR@10 | nDCG@10 | `direct` / `context` / `unique` | G17 Recall@40 (Complete) | G17 MRR@40 | p50 / p95 / p99 (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Jina v5 nano PyTorch | bf16 / 1024 | **44.18s** | 2,391 MB | 61 / 70 / 72 | 0.9152 | 0.9253 | 0.9792 / 0.7872 / 0.9792 | 36/44 (11/17) | 0.7242 | 97.97 / 110.93 / 114.59 |
+| **Jina v5 nano ONNX CUDA** | **fp32 / 1024** | 52.83s | **1,940 MB** | **61 / 70 / 72** | **0.9160** | **0.9261** | **0.9792 / 0.7896 / 0.9792** | 36/44 (11/17) | 0.7279 | **81.47 / 89.32 / 93.70** |
+| E5-base ONNX CUDA (기존) | fp32 / 512 | - | - | 60 / 68 / 71 | 0.8941 | 0.9061 | 0.9722 / 0.7309 / 0.9792 | **38/44 (13/17)** | **0.7561** | 83.17 / 90.30 / 100.00 |
+
+- ONNX CUDA는 PyTorch bf16 대비 코사인 유사도 `0.9995–0.9997`로 정합하며, **`DEV72 MRR@10` (`0.9160`), `p95 지연` (`89.32 ms`), 피크 RSS (`1,940 MB`) 모두 PyTorch 및 기존 E5-base ONNX를 앞섰다.**
+
 ### 종합 분석 및 승자 권고
 
 1. **1위(종합·단일 질의·속도·메모리): `jinaai/jina-embeddings-v5-text-nano-retrieval` (768d, CC BY-NC 4.0)**

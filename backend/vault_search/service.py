@@ -326,12 +326,24 @@ class SearchService:
             except Exception:
                 model_dir = None
             if model_dir is not None:
-                base["model_available"] = (model_dir / "tokenizer.json").is_file() and (
-                    model_dir / "onnx" / "model.onnx"
-                ).is_file()
-                base["derived_model_available"] = (
-                    model_dir / "onnx" / "model-pooled-normalized.onnx"
-                ).is_file()
+                from .direct_onnx import ONNX_MODEL_SPECS
+
+                spec = ONNX_MODEL_SPECS.get(self.config.model_id)
+                has_tok = (model_dir / "tokenizer.json").is_file()
+                if spec is not None:
+                    base["model_available"] = has_tok and (
+                        model_dir / "onnx" / "model.onnx"
+                    ).is_file()
+                    base["derived_model_available"] = (
+                        model_dir / spec.rel_path
+                    ).is_file()
+                else:
+                    base["model_available"] = has_tok and (
+                        model_dir / "onnx" / "model.onnx"
+                    ).is_file()
+                    base["derived_model_available"] = (
+                        model_dir / "onnx" / "model-pooled-normalized.onnx"
+                    ).is_file()
             self._capabilities = base
         return self._capabilities
 
@@ -340,6 +352,7 @@ class SearchService:
         if self.config.engine != "onnx":
             raise ServiceError("INVALID_PARAMS", "provision_onnx requires engine=onnx")
         try:
+            from .direct_onnx import ONNX_MODEL_SPECS
             from .model_manager import _resolve_model_dir
 
             model_dir = _resolve_model_dir(self.config.model_id)
@@ -348,9 +361,22 @@ class SearchService:
         if model_dir is None:
             raise ServiceError(
                 "MODEL_NOT_FOUND",
-                "e5-base model snapshot is not in the local cache; "
-                "download intfloat/multilingual-e5-base first",
+                f"model snapshot is not in the local cache; "
+                f"download {self.config.model_id} first",
             )
+        from .direct_onnx import DERIVED_REL, ONNX_MODEL_SPECS
+
+        spec = ONNX_MODEL_SPECS.get(self.config.model_id)
+        if spec is not None and spec.rel_path != DERIVED_REL:
+            onnx_path = model_dir / spec.rel_path
+            if not onnx_path.is_file():
+                raise ServiceError(
+                    "MODEL_NOT_FOUND",
+                    f"missing {spec.rel_path} for {self.config.model_id}; "
+                    f"download ONNX files first",
+                )
+            self._capabilities = None
+            return {"provisioned": True, "path": str(onnx_path)}
         try:
             from .onnx_provision import provision
 

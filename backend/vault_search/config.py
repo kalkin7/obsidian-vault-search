@@ -456,14 +456,22 @@ def load_config(
     engine = str(raw.get("engine", "pytorch")).lower()
     if engine not in {"pytorch", "onnx"}:
         engine = "pytorch"
-    query_prefix = str(
-        raw.get("queryPrefix", "query: " if profile == "multilingual-e5-base" else "")
+    default_query_prefix = (
+        "query: "
+        if profile == "multilingual-e5-base"
+        else "Query: "
+        if profile == "jina-v5-nano"
+        else ""
     )
-    document_prefix = str(
-        raw.get(
-            "documentPrefix", "passage: " if profile == "multilingual-e5-base" else ""
-        )
+    default_document_prefix = (
+        "passage: "
+        if profile == "multilingual-e5-base"
+        else "Document: "
+        if profile == "jina-v5-nano"
+        else ""
     )
+    query_prefix = str(raw.get("queryPrefix", default_query_prefix))
+    document_prefix = str(raw.get("documentPrefix", default_document_prefix))
     device = str(raw.get("device", "auto")).lower()
     if device not in {"auto", "cpu", "cuda"}:
         device = "auto"

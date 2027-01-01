@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { migrateModelId, reasoningEffortLevels } from "../../src/constants";
+import {
+  MODEL_PROFILES,
+  migrateModelId,
+  reasoningEffortLevels,
+} from "../../src/constants";
 
 describe("reasoningEffortLevels", () => {
   it("returns curated levels for known models (official model catalogs)", () => {
@@ -66,5 +70,13 @@ describe("reasoningEffortLevels", () => {
     expect(migrateModelId("deepseek-v4-flash", "deepseek")).toBe(
       "deepseek-v4-flash",
     );
+  });
+
+  it("exposes jina-v5-nano profile with official prefixes and model ID", () => {
+    expect(MODEL_PROFILES["jina-v5-nano"]).toMatchObject({
+      modelId: "jinaai/jina-embeddings-v5-text-nano-retrieval",
+      queryPrefix: "Query: ",
+      documentPrefix: "Document: ",
+    });
   });
 });

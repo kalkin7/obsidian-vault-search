@@ -1371,8 +1371,10 @@ export class VaultSearchSettingTab extends PluginSettingTab {
         .setName("ONNX 파생 모델 준비")
         .setDesc(
           caps.model_available === false
-            ? "e5-base 모델 스냅샷이 로컬에 없습니다. 먼저 intfloat/multilingual-e5-base를 받아 주세요."
-            : "로컬 스냅샷에 파생 풀링 그래프(onnx/model-pooled-normalized.onnx)가 없습니다. 생성을 실행하면 ONNX 엔진을 사용할 수 있습니다.",
+            ? `${draft.modelId} 모델 스냅샷(또는 ONNX 파일)이 로컬에 없습니다. 먼저 모델을 내려받아 주세요.`
+            : draft.modelId === "jinaai/jina-embeddings-v5-text-nano-retrieval"
+              ? "로컬 스냅샷에 onnx/model.onnx가 없습니다. 모델 ONNX 파일을 내려받은 뒤 다시 확인하세요."
+              : "로컬 스냅샷에 파생 풀링 그래프(onnx/model-pooled-normalized.onnx)가 없습니다. 생성을 실행하면 ONNX 엔진을 사용할 수 있습니다.",
         )
         .addButton((button) => {
           button.setButtonText("파생 모델 생성").setCta();
