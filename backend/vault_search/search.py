@@ -551,7 +551,7 @@ class SearchEngine:
                     ]
                     if allowed_cids:
                         scored_allowed: list[tuple[int, float]] = []
-                        q_vec = np.asarray(vector, dtype=np.float32)
+                        q_vec = np.asarray(vector, dtype=np.float32).reshape(-1)
                         q_norm = float(np.linalg.norm(q_vec))
                         for cid_a in allowed_cids:
                             try:
@@ -560,15 +560,23 @@ class SearchEngine:
                                 continue
                             if doc_vec is None:
                                 continue
-                            dv = np.asarray(doc_vec, dtype=np.float32)
+                            dv = np.asarray(doc_vec, dtype=np.float32).reshape(-1)
+                            if dv.shape != q_vec.shape:
+                                continue
                             d_norm = float(np.linalg.norm(dv))
                             if q_norm > 0.0 and d_norm > 0.0:
                                 cos = float(np.dot(q_vec, dv) / (q_norm * d_norm))
                                 if math.isfinite(cos):
                                     scored_allowed.append((cid_a, cos))
                         if scored_allowed:
-                            scored_allowed.sort(key=lambda item: (-item[1], item[0]))
-                            top_allowed = scored_allowed[: self.config.vector_top_k]
+                            merged_cos = dict(vector_cos_by_id)
+                            for cid_a, cos in scored_allowed:
+                                prev = merged_cos.get(cid_a)
+                                if prev is None or cos > prev:
+                                    merged_cos[cid_a] = cos
+                            top_allowed = sorted(
+                                merged_cos.items(), key=lambda item: (-item[1], item[0])
+                            )[: self.config.vector_top_k]
                             vector_ids = [cid_a for cid_a, _c in top_allowed]
                             vector_cos_by_id = {cid_a: c for cid_a, c in top_allowed}
                 keys = vector_ids
@@ -632,9 +640,9 @@ class SearchEngine:
             channels.append(("vector", vector_ids, 1.0))
 
             # Exact navigation match channel (title / stem / alias / Korean key:value property)
-            nav_hits = self._nav_match_files(connection, effective_query)
-            if allowed_files is not None:
-                nav_hits = [h for h in nav_hits if h[0] in allowed_files]
+            nav_hits = self._nav_match_files(
+                connection, effective_query, allowed_files=allowed_files
+            )
             nav_ids = _file_candidate_ids(
                 connection,
                 [(fp, score) for fp, score, _kind in nav_hits],
@@ -1067,10 +1075,7 @@ class SearchEngine:
             return set()
         fp_list = list(remaining)
         excluded: set[str] = set()
-        pred_sql = " OR ".join(
-            "INSTR(LOWER(content), ?) > 0" if term.isascii() else "INSTR(content, ?) > 0"
-            for term in low_terms
-        )
+        pred_sql = " OR ".join("INSTR(LOWER(content), ?) > 0" for _ in low_terms)
         for start in range(0, len(fp_list), 400):
             batch = fp_list[start : start + 400]
             ph = ",".join("?" for _ in batch)
@@ -1285,7 +1290,10 @@ class SearchEngine:
         return rows
 
     def _nav_match_files(
-        self, connection: sqlite3.Connection, query: str
+        self,
+        connection: sqlite3.Connection,
+        query: str,
+        allowed_files: set[str] | None = None,
     ) -> list[tuple[str, float, str]]:
         """Match exact normalized stem, title, alias, and `key:value` property clauses."""
         q_norm = normalize_nav_key(query)
@@ -1296,6 +1304,8 @@ class SearchEngine:
         nav_rows = self._load_nav_cache(connection)
         matches: list[tuple[str, float, str]] = []
         for row in nav_rows:
+            if allowed_files is not None and row.file_path not in allowed_files:
+                continue
             fp, stem_norm, title_norm, aliases, props = (
                 row.file_path,
                 row.stem_norm,
@@ -1349,6 +1359,8 @@ class SearchEngine:
         if not matches and not clauses and len(q_norm) >= 5:
             # Auxiliary limited fuzzy (edit-distance-1) and unspaced substring nav matching
             for row in nav_rows:
+                if allowed_files is not None and row.file_path not in allowed_files:
+                    continue
                 fp, stem_norm, title_norm, aliases = (
                     row.file_path,
                     row.stem_norm,

@@ -210,3 +210,84 @@ def test_m4_minor_base_extractor_handles_cyclic_yaml_anchor() -> None:
     cyclic = "filters: &a\n  - *a\nviews:\n  - name: 안전 뷰\n"
     content, _ = extract_base_document("safe.base", cyclic)
     assert "안전 뷰" in content
+
+
+def test_r2_blocker_selective_vector_fallback_with_2d_model_manager(tmp_path: Path) -> None:
+    from vault_search.model_manager import ModelManager
+
+    vault = tmp_path / "vault"
+    data = tmp_path / "data"
+    (vault / "decoys").mkdir(parents=True)
+    (vault / "target").mkdir(parents=True)
+    for i in range(6):
+        (vault / "decoys" / f"d{i}.md").write_text(f"일반 메모 {i}번 내용입니다.\n", encoding="utf-8")
+    (vault / "target" / "hit.md").write_text("목표 폴더 안의 핵심 설비 점검 문서입니다.\n", encoding="utf-8")
+
+    cfg = SearchConfig(
+        vault_path=vault,
+        data_dir=data,
+        device="cpu",
+        engine="pytorch",
+        model_id="__fake__",
+        final_top_k=40,
+        vector_top_k=10,
+    )
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    model = ModelManager(cfg)
+    model.load()
+    IndexManager(cfg, model, None).rebuild_all()
+    # Real ModelManager.encode_query returns 2D (1, D); selective fallback triggers (1 < 40)
+    results = SearchEngine(cfg, model, None).search("path:target 설비", top_k=40)
+    assert [r["file_path"] for r in results] == ["target/hit.md"]
+
+
+def test_r2_major_mixed_korean_uppercase_ascii_negation(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    data = tmp_path / "data"
+    vault.mkdir()
+    (vault / "drop1.md").write_text("GPU 테스트 결과 보고서입니다.\n", encoding="utf-8")
+    (vault / "drop2.md").write_text("API회의 요약 결과입니다.\n", encoding="utf-8")
+    (vault / "keep.md").write_text("일반 성능 결과 요약 문서입니다.\n", encoding="utf-8")
+
+    cfg = SearchConfig(
+        vault_path=vault, data_dir=data, device="cpu", engine="pytorch", model_id="__fake__"
+    )
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    model = _StubModel()
+    IndexManager(cfg, model, None).rebuild_all()
+    res = SearchEngine(cfg, model, None).search('결과 -"GPU 테스트" -API회의')
+    paths = [r["file_path"] for r in res]
+    assert "drop1.md" not in paths
+    assert "drop2.md" not in paths
+    assert "keep.md" in paths
+
+
+def test_r2_minor_nav_match_filters_before_bm25_top_k_slice(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    data = tmp_path / "data"
+    (vault / "other").mkdir(parents=True)
+    (vault / "work").mkdir(parents=True)
+    for i in range(15):
+        (vault / "other" / f"a_{i:02d}.md").write_text(
+            "---\n상태: 진행중\n---\n\n기타 문서입니다.\n", encoding="utf-8"
+        )
+    (vault / "work" / "z_target.md").write_text(
+        "---\n상태: 진행중\n---\n\n업무 대상 문서입니다.\n", encoding="utf-8"
+    )
+    cfg = SearchConfig(
+        vault_path=vault,
+        data_dir=data,
+        device="cpu",
+        engine="pytorch",
+        model_id="__fake__",
+        bm25_top_k=5,
+    )
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    model = _StubModel()
+    IndexManager(cfg, model, None).rebuild_all()
+    conn = sqlite3.connect(str(cfg.db_path))
+    hits = SearchEngine(cfg, model, None)._nav_match_files(
+        conn, "상태:진행중", allowed_files={"work/z_target.md"}
+    )
+    conn.close()
+    assert [h[0] for h in hits] == ["work/z_target.md"]

@@ -1893,8 +1893,13 @@ export default class VaultSearchPlugin extends Plugin {
           : null;
         new Notice("K_Notes Mobile 패키지를 발행하는 중…");
         void (async () => {
-          if (allowExternalEmbedding && this.desktopBackend?.status.state === "stopped") {
-            await this.startLazyBackend();
+          if (allowExternalEmbedding && this.desktopBackend) {
+            const st = this.desktopBackend.status.state;
+            if (st === "stopped" || st === "error") {
+              await this.startLazyBackend();
+            } else if (st === "starting") {
+              await this.desktopBackend.waitUntilAvailable();
+            }
           }
           const result = await publishVaultToKnotesMobile(this.app, {
             exporterVersion: this.manifest.version,

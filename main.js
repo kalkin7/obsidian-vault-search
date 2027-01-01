@@ -18358,7 +18358,7 @@ function chunkMarkdownForKnotesExport(path, content, maxChunkChars = MAX_CHUNK_C
         startLine: 1,
         endLine: Math.max(1, lines.length),
         body: "",
-        embeddingText: title
+        embeddingText: title.slice(0, 15e3)
       }
     ];
   }
@@ -18408,8 +18408,17 @@ ${body}`;
           buf = [];
           bufLen = 0;
         }
-        for (let pos = 0; pos < line.length; pos += maxChunkChars) {
-          const piece = line.slice(pos, pos + maxChunkChars).trim();
+        let pos = 0;
+        while (pos < line.length) {
+          let end = Math.min(pos + maxChunkChars, line.length);
+          if (end < line.length) {
+            const code = line.charCodeAt(end - 1);
+            if (code >= 55296 && code <= 56319) {
+              end = Math.max(pos + 1, end - 1);
+            }
+          }
+          const piece = line.slice(pos, end).trim();
+          pos = end;
           if (!piece) continue;
           chunks.push({
             chunkId: `${path}:${chunks.length}`,
@@ -20161,8 +20170,13 @@ var VaultSearchPlugin = class extends import_obsidian22.Plugin {
         } : null;
         new import_obsidian22.Notice("K_Notes Mobile \uD328\uD0A4\uC9C0\uB97C \uBC1C\uD589\uD558\uB294 \uC911\u2026");
         void (async () => {
-          if (allowExternalEmbedding && this.desktopBackend?.status.state === "stopped") {
-            await this.startLazyBackend();
+          if (allowExternalEmbedding && this.desktopBackend) {
+            const st = this.desktopBackend.status.state;
+            if (st === "stopped" || st === "error") {
+              await this.startLazyBackend();
+            } else if (st === "starting") {
+              await this.desktopBackend.waitUntilAvailable();
+            }
           }
           const result = await publishVaultToKnotesMobile(this.app, {
             exporterVersion: this.manifest.version,

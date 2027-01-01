@@ -297,7 +297,7 @@ export function chunkMarkdownForKnotesExport(
         startLine: 1,
         endLine: Math.max(1, lines.length),
         body: "",
-        embeddingText: title,
+        embeddingText: title.slice(0, 15_000),
       },
     ];
   }
@@ -349,8 +349,17 @@ export function chunkMarkdownForKnotesExport(
           buf = [];
           bufLen = 0;
         }
-        for (let pos = 0; pos < line.length; pos += maxChunkChars) {
-          const piece = line.slice(pos, pos + maxChunkChars).trim();
+        let pos = 0;
+        while (pos < line.length) {
+          let end = Math.min(pos + maxChunkChars, line.length);
+          if (end < line.length) {
+            const code = line.charCodeAt(end - 1);
+            if (code >= 0xd800 && code <= 0xdbff) {
+              end = Math.max(pos + 1, end - 1);
+            }
+          }
+          const piece = line.slice(pos, end).trim();
+          pos = end;
           if (!piece) continue;
           chunks.push({
             chunkId: `${path}:${chunks.length}`,

@@ -1,4 +1,5 @@
-import { strToU8 } from "fflate";
+import { createHash } from "node:crypto";
+import { gunzipSync, gzipSync, strToU8 } from "fflate";
 import { describe, expect, it } from "vitest";
 import {
   buildKnotesMobilePackage,
@@ -329,17 +330,34 @@ describe("K_Notes Mobile exporter & reader (Gemini 768d)", () => {
     expect(postings["title"]).toBeUndefined();
   });
 
-  it("rejects control characters in manifest doc paths", () => {
+  it("rejects control characters in manifest doc paths", async () => {
     const pkg = buildKnotesMobilePackage(SAMPLE_DOCS, {
       releaseId: "rel-ctrl",
       excludeGlobs: ["Private/**"],
     });
-    const docsPath = "releases/rel-ctrl/docs.jsonl";
-    const docsText = new TextDecoder().decode(pkg.files[docsPath]!);
-    const patched = docsText.replace("2_Notes/", "2_Notes/bad\x00");
-    pkg.files[docsPath] = strToU8(patched);
+    const docsKey = "docs.json.gz";
+    const docs = JSON.parse(new TextDecoder().decode(gunzipSync(pkg.files[docsKey]!))) as Array<{ path: string }>;
+    docs[0].path = "2_Notes/bad\x00name.md";
+    const docsJsonBytes = strToU8(JSON.stringify(docs));
+    const patchedGz = gzipSync(docsJsonBytes);
+    pkg.files[docsKey] = patchedGz;
+
+    const manifest = JSON.parse(new TextDecoder().decode(pkg.manifestBytes)) as {
+      files: Array<{ name: string; bytes: number; sha256: string }>;
+    };
+    const sha256Bytes = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
+    const entry = manifest.files.find((f) => f.name === docsKey)!;
+    entry.bytes = patchedGz.byteLength;
+    entry.sha256 = sha256Bytes(patchedGz);
+    const patchedManifestBytes = strToU8(JSON.stringify(manifest));
+    const pointer = JSON.parse(new TextDecoder().decode(pkg.currentJsonBytes)) as {
+      manifestSha256: string;
+    };
+    pointer.manifestSha256 = sha256Bytes(patchedManifestBytes);
+    const patchedPointerBytes = strToU8(JSON.stringify(pointer));
+
     expect(() =>
-      verifyAndReadKnotesPackage(pkg.currentJsonBytes, pkg.manifestBytes, pkg.files),
-    ).toThrow();
+      verifyAndReadKnotesPackage(patchedPointerBytes, patchedManifestBytes, pkg.files),
+    ).toThrow(/UNSAFE_DOC_PATH/);
   });
 });
