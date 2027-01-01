@@ -2403,7 +2403,8 @@ class SearchService:
             or mobile_target_changed
         )
         if was_mobile_enabled and not self.config.mobile_export_enabled:
-            self.mobile_exporter.cancel_scheduled()
+            if self.config.mobile_export_legacy_auto:
+                self.mobile_exporter.cancel_scheduled()
         elif (
             self.config.mobile_export_enabled
             and self.config.mobile_export_legacy_auto

@@ -676,9 +676,11 @@ def test_service_default_disables_legacy_mobile_auto_export(
 ) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     cfg = _make_config(tmp_path)
+    cfg.mobile_export_enabled = True
     assert cfg.mobile_export_legacy_auto is False
     _seed_db(cfg, [("notes/a.md", "h1", "테스트 노트 내용", ["제목"])])
-    service = SearchService(cfg, lambda _event, _data: None)
+    events: list[tuple[str, dict[str, Any]]] = []
+    service = SearchService(cfg, lambda event, data: events.append((event, dict(data))))
     try:
         scheduled: list[bool] = []
         monkeypatch.setattr(
@@ -694,6 +696,8 @@ def test_service_default_disables_legacy_mobile_auto_export(
         service.index = _RealChangeIndex()  # type: ignore[assignment]
         service._sync_paths(["notes/a.md"], [])
         service.call("apply_search_config", {"mobileSnapshotFolder": "9_System/other"})
+        service.call("apply_search_config", {"mobileExportEnabled": False})
         assert scheduled == []
+        assert [data for event, data in events if event == "mobile_export"] == []
     finally:
         service.close()

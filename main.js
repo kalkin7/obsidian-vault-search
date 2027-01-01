@@ -19479,8 +19479,7 @@ var VaultSearchPlugin = class extends import_obsidian23.Plugin {
       this.settings.mobileSearchBackend = "auto";
     }
     let folderMigrated = false;
-    const rawMobFolder = String(this.settings.mobileSnapshotFolder || "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-    if (rawMobFolder !== KNOTES_MOBILE_PACKAGE_ROOT) {
+    if (this.settings.mobileSnapshotFolder !== KNOTES_MOBILE_PACKAGE_ROOT) {
       this.settings.mobileSnapshotFolder = KNOTES_MOBILE_PACKAGE_ROOT;
       folderMigrated = true;
     }
