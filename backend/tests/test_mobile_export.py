@@ -602,3 +602,66 @@ def test_service_emits_mobile_export_status_when_enabled_without_api_key(
         assert mobile_events[-1]["has_api_key"] is False
     finally:
         service.close()
+
+
+def test_embed_knotes_chunks_caches_and_returns_768d_int8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import base64
+    from vault_search.llm import set_runtime_api_keys
+    from vault_search.mobile_export import quantize_int8
+    from vault_search.protocol import ProtocolError, validate_knotes_embed_chunks_params
+
+    monkeypatch.setenv("GEMINI_API_KEY", "unit-test-secret-key")
+    set_runtime_api_keys({"GEMINI_API_KEY": "unit-test-secret-key"})
+    cfg = _make_config(tmp_path)
+
+    calls: list[list[str]] = []
+
+    class _FakeClient:
+        def __init__(self, api_key: str, model: str, dim: int):
+            assert api_key == "unit-test-secret-key"
+            assert model == "gemini-embedding-001"
+            assert dim == 768
+
+        def embed_documents(self, texts: list[str]) -> list[tuple[float, bytes]]:
+            calls.append(list(texts))
+            return [quantize_int8([float((i + 1) * 0.1)] * 768) for i in range(len(texts))]
+
+    manager = MobileExportManager(cfg, client_factory=lambda k, m, d: _FakeClient(k, m, d))
+    try:
+        # First call embeds both unique texts
+        r1 = manager.embed_knotes_chunks(["청크 A", "청크 B", "청크 A"])
+        assert r1["model"] == "gemini-embedding-001"
+        assert r1["dim"] == 768
+        assert r1["embedded_count"] == 2
+        assert r1["cached_count"] == 1
+        assert len(r1["items"]) == 3
+        raw_vec = base64.b64decode(r1["items"][0]["vector_b64"])
+        assert len(raw_vec) == 768
+        assert r1["items"][0]["scale"] > 0
+        assert r1["items"][0] == r1["items"][2]
+        assert len(calls) == 1
+
+        # Second call hits SQLite cache for existing chunks, embeds only new one
+        r2 = manager.embed_knotes_chunks(["청크 A", "청크 C"])
+        assert r2["cached_count"] == 1
+        assert r2["embedded_count"] == 1
+        assert calls[-1] == ["청크 C"]
+
+        # Missing key raises structured error on cache miss
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        set_runtime_api_keys({"GEMINI_API_KEY": ""})
+        with pytest.raises(MobileExportError) as exc_info:
+            manager.embed_knotes_chunks(["새 미캐시 청크"])
+        assert exc_info.value.code == "GEMINI_API_KEY_MISSING"
+
+        # Validation checks
+        with pytest.raises(ProtocolError):
+            validate_knotes_embed_chunks_params({"texts": ["ok"], "dim": 384})
+        with pytest.raises(ProtocolError):
+            validate_knotes_embed_chunks_params({"texts": ["ok"], "model": "other"})
+    finally:
+        manager.close()
+        set_runtime_api_keys({"GEMINI_API_KEY": ""})
+

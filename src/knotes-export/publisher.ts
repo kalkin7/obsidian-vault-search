@@ -1,5 +1,11 @@
 /** PC-side real package publisher for K_Notes Mobile (`9_System/knotes-mobile/`).
- *  - Strictly read-only against Seek store & vault notes; writes ONLY under `9_System/knotes-mobile/`.
+ *  - Decoupled from Seek; targets Gemini Embedding API (`gemini-embedding-001`, 768-dim).
+ *  - Chunks eligible markdown notes deterministically on PC and optionally requests
+ *    batched document embeddings via the Python sidecar (`x-goog-api-key` header only,
+ *    SHA-256 SQLite incremental cache outside the vault).
+ *  - Falls back safely to `vectors: 0` lexical-only (`tokenizerVersion: 2`) when
+ *    API key is missing or external embedding transfer is not approved.
+ *  - Strictly read-only against vault notes; writes ONLY under `9_System/knotes-mobile/`.
  *  - Zero Node built-in imports so mobile-bundle loading stays clean. */
 
 import type { App } from "obsidian";
@@ -17,23 +23,16 @@ import {
   type KnotesExportPreview,
   type PackageWriter,
 } from "./exporter";
-import { KNOTES_VECTOR_DIM } from "./reader";
 import {
-  captureSeekSnapshot,
-  diagnoseSeekStore,
-  extractTierChunkBody,
-  isSeekSnapshotConsistent,
-  resolveTiersByIdsMap,
-  type SeekDiagnosticReport,
-  type SeekFileRecord,
-  type SeekMetaRecord,
-  type SeekPluginDiagnosticHandle,
-} from "./seek-diagnostics";
+  KNOTES_GEMINI_MODEL_ID,
+  KNOTES_GEMINI_VECTOR_DIM,
+} from "./reader";
 
-const MIN_BATCH_SIZE = 128;
-const MAX_BATCH_SIZE = 256;
-const DEFAULT_BATCH_SIZE = 192;
 const DEFAULT_KEEP_RELEASES = 2;
+const DEFAULT_EMBED_BATCH_SIZE = 64;
+const MAX_EMBED_BATCH_CHARS = 180_000;
+const MAX_CHUNK_CHARS = 1_600;
+const DEFAULT_EXPORTER_VERSION = "0.1.77";
 
 export interface VaultAdapterLike {
   exists(normalizedPath: string): Promise<boolean>;
@@ -150,341 +149,205 @@ export class VaultPackageWriter implements PackageWriter {
   }
 }
 
-export type ExtractedChunkInput = NonNullable<ExportInputDoc["chunks"]>[number];
-
-export interface ExtractSeekOptions {
-  batchSize?: number;
-  includeGlobs?: string[];
-  excludeGlobs?: string[];
-  allowLexicalFallback?: boolean;
-  seekHandle?: SeekPluginDiagnosticHandle | null;
-  existingMarkdownPaths?: Set<string>;
+export interface ChunkForEmbedding {
+  chunkId: string;
+  heading: string;
+  startLine: number;
+  endLine: number;
+  body: string;
+  embeddingText: string;
+  vector?: Int8Array | null;
+  scale?: number | null;
 }
 
-export interface ExtractSeekResult {
-  mode: "seek-vectors" | "lexical-only" | "blocked";
-  chunksByPath: Map<string, ExtractedChunkInput[]>;
-  report: SeekDiagnosticReport;
-  reason: string | null;
+export interface EmbeddedChunkVector {
+  vector: Int8Array;
+  scale: number;
 }
 
-function getSeekPluginHandle(app: App): SeekPluginDiagnosticHandle | null {
-  const manager = (app as unknown as {
-    plugins?: {
-      enabledPlugins?: Set<string>;
-      plugins?: Record<string, unknown>;
-      getPlugin?: (id: string) => unknown;
-    };
-  }).plugins;
-  if (!manager) return null;
-  const seekIds = ["seek-knotes", "seek"];
-  const enabled = manager.enabledPlugins;
-  if (enabled instanceof Set && !seekIds.some((id) => enabled.has(id))) {
-    return null;
-  }
-  const plugin = seekIds
-    .map((id) =>
-      typeof manager.getPlugin === "function"
-        ? manager.getPlugin(id)
-        : manager.plugins?.[id],
-    )
-    .find((entry) => entry && typeof entry === "object");
-  return plugin && typeof plugin === "object"
-    ? (plugin as SeekPluginDiagnosticHandle)
-    : null;
+export interface KnotesEmbedBatchResponse {
+  items: EmbeddedChunkVector[];
+  cachedCount?: number;
+  embeddedCount?: number;
 }
 
-function clampBatchSize(raw?: number): number {
-  if (typeof raw !== "number" || !Number.isFinite(raw)) return DEFAULT_BATCH_SIZE;
-  return Math.max(MIN_BATCH_SIZE, Math.min(MAX_BATCH_SIZE, Math.round(raw)));
-}
-
-function isValidVectorPair(q: unknown, s: unknown): q is Int8Array {
-  return (
-    q instanceof Int8Array &&
-    q.length === KNOTES_VECTOR_DIM &&
-    typeof s === "number" &&
-    Number.isFinite(s) &&
-    s > 0
-  );
-}
-
-/** Extract Seek chunks in bounded 128-256 batches after passing the 100-sample gate.
- *  Falls back to `listAllEmbeddings()` once if `getTiersByIds` omits vectors. */
-export async function extractSeekChunksInBatches(
-  app: App,
-  options: ExtractSeekOptions = {},
-): Promise<ExtractSeekResult> {
-  const batchSize = clampBatchSize(options.batchSize);
-  const report = await diagnoseSeekStore(app, {
-    includeGlobs: options.includeGlobs,
-    excludeGlobs: options.excludeGlobs,
-    seekHandle: options.seekHandle,
-    existingMarkdownPaths: options.existingMarkdownPaths,
-  });
-
-  if (!report.available || !report.publishSafe) {
-    if (options.allowLexicalFallback) {
-      return {
-        mode: "lexical-only",
-        chunksByPath: new Map(),
-        report,
-        reason: report.reason,
-      };
-    }
-    return {
-      mode: "blocked",
-      chunksByPath: new Map(),
-      report,
-      reason: report.reason || "SEEK_DIAGNOSTIC_FAILED",
-    };
-  }
-
-  const handle =
-    options.seekHandle !== undefined ? options.seekHandle : getSeekPluginHandle(app);
-  const existingMd = options.existingMarkdownPaths
-    ? new Set([...options.existingMarkdownPaths].map(normRelPath))
-    : new Set((app.vault?.getMarkdownFiles?.() ?? []).map((f) => normRelPath(f.path)));
-  const excludes = options.excludeGlobs ?? [];
-
-  // Option B primary path: prefer Seek's public read-only exportIndexForCompanion API
-  if (handle && typeof handle.exportIndexForCompanion === "function") {
-    const snapshot = await handle
-      .exportIndexForCompanion({ batchSize, includeBodies: true })
-      .catch(() => null);
-    if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.chunks)) {
-      return options.allowLexicalFallback
-        ? { mode: "lexical-only", chunksByPath: new Map(), report, reason: "COMPANION_EXPORT_API_FAILED" }
-        : { mode: "blocked", chunksByPath: new Map(), report, reason: "COMPANION_EXPORT_API_FAILED" };
-    }
-    if (!snapshot.consistent) {
-      return {
-        mode: "blocked",
-        chunksByPath: new Map(),
-        report: {
-          ...report,
-          snapshotConsistent: false,
-          publishSafe: false,
-          reason: "INDEX_CHANGED_DURING_EXPORT",
-        },
-        reason: "INDEX_CHANGED_DURING_EXPORT",
-      };
-    }
-
-    const chunksByPath = new Map<string, ExtractedChunkInput[]>();
-    const seenIds = new Set<string>();
-    for (const row of snapshot.chunks) {
-      const id = typeof row?.chunk_id === "string" ? row.chunk_id.trim() : "";
-      const notePath = typeof row?.note_path === "string" ? normRelPath(row.note_path) : "";
-      if (!id || !notePath || seenIds.has(id)) continue;
-      seenIds.add(id);
-      if (!existingMd.has(notePath)) continue;
-      if (classifyExportPath(notePath, excludes) === "excluded") continue;
-
-      const heading = Array.isArray(row.heading_path) && row.heading_path.length > 0
-        ? String(row.heading_path[0])
-        : notePath.split("/").pop()?.replace(/\.md$/i, "") ?? "";
-      const startLine = Math.max(1, Math.floor(Number(row.start_line ?? 1) || 1));
-      const endLine = Math.max(startLine, Math.floor(Number(row.end_line ?? startLine) || startLine));
-      const hasValidVec = !row.lexicalOnly && isValidVectorPair(row.vector, row.scale);
-
-      const entry: ExtractedChunkInput = {
-        chunkId: id,
-        heading,
-        startLine,
-        endLine,
-        body: typeof row.content === "string" ? row.content : undefined,
-        vector: hasValidVec ? (row.vector as Int8Array) : null,
-        scale: hasValidVec ? (row.scale as number) : null,
-      };
-      const arr = chunksByPath.get(notePath) ?? [];
-      arr.push(entry);
-      chunksByPath.set(notePath, arr);
-    }
-
-    return {
-      mode: "seek-vectors",
-      chunksByPath,
-      report,
-      reason: null,
-    };
-  }
-
-  const store = handle?.store;
-  if (!handle || !store?.listAllMeta || !store.listFileRecords || !store.getTiersByIds) {
-    return options.allowLexicalFallback
-      ? { mode: "lexical-only", chunksByPath: new Map(), report, reason: "SEEK_PLUGIN_UNAVAILABLE" }
-      : { mode: "blocked", chunksByPath: new Map(), report, reason: "SEEK_PLUGIN_UNAVAILABLE" };
-  }
-
-  const statsBefore =
-    typeof handle.getIndexStats === "function"
-      ? await handle.getIndexStats().catch(() => null)
-      : null;
-  const metaBefore = store.getMeta
-    ? await Promise.resolve(store.getMeta()).catch(() => null)
-    : null;
-  const filesBefore: SeekFileRecord[] =
-    (await Promise.resolve(store.listFileRecords()).catch(() => [])) || [];
-  const filePathsBefore = filesBefore
-    .map((r) => normRelPath(String(r?.note_path ?? r?.path ?? "")))
-    .filter(Boolean);
-  const snapBefore = captureSeekSnapshot(
-    statsBefore && typeof statsBefore === "object" ? statsBefore : null,
-    metaBefore && typeof metaBefore === "object" ? metaBefore : null,
-    filePathsBefore,
-  );
-
-  const allMeta: SeekMetaRecord[] = (await Promise.resolve(store.listAllMeta())) || [];
-  const seenIds = new Set<string>();
-  const eligible: Array<{ id: string; notePath: string; meta: SeekMetaRecord }> = [];
-
-  for (const row of allMeta) {
-    const id = typeof row?.chunk_id === "string" ? row.chunk_id.trim() : "";
-    const notePath = typeof row?.note_path === "string" ? normRelPath(row.note_path) : "";
-    if (!id || !notePath || seenIds.has(id)) continue;
-    seenIds.add(id);
-    if (!existingMd.has(notePath)) continue;
-    if (classifyExportPath(notePath, excludes) === "excluded") continue;
-    eligible.push({ id, notePath, meta: row });
-  }
-
-  const chunksByPath = new Map<string, ExtractedChunkInput[]>();
-  const missingVectorIds: Array<{ item: { id: string; notePath: string; meta: SeekMetaRecord }; target: ExtractedChunkInput }> = [];
-
-  for (let i = 0; i < eligible.length; i += batchSize) {
-    const batch = eligible.slice(i, i + batchSize);
-    const batchIds = batch.map((item) => item.id);
-    const tierMap = resolveTiersByIdsMap(
-      batchIds,
-      await store.getTiersByIds(batchIds),
-    );
-
-    for (const item of batch) {
-      const tier = tierMap.get(item.id);
-      const headingRaw = item.meta.heading ?? item.meta.heading_path;
-      const heading = Array.isArray(headingRaw)
-        ? String(headingRaw[0] ?? "")
-        : typeof headingRaw === "string"
-          ? headingRaw
-          : item.notePath.split("/").pop()?.replace(/\.md$/i, "") ?? "";
-      const startLine = Math.max(1, Math.floor(Number(item.meta.start_line ?? 1) || 1));
-      const endLine = Math.max(startLine, Math.floor(Number(item.meta.end_line ?? startLine) || startLine));
-
-      const isLexicalOnly = item.meta.lexicalOnly === true || tier?.lexicalOnly === true;
-      let vector: Int8Array | null = null;
-      let scale: number | null = null;
-
-      if (!isLexicalOnly && tier && isValidVectorPair(tier.q?.q, tier.q?.s)) {
-        vector = tier.q!.q as Int8Array;
-        scale = tier.q!.s as number;
-      }
-
-      const chunkEntry: ExtractedChunkInput = {
-        chunkId: item.id,
-        heading,
-        startLine,
-        endLine,
-        body: extractTierChunkBody(tier) ?? undefined,
-        vector,
-        scale,
-      };
-      if (!isLexicalOnly && vector === null) {
-        missingVectorIds.push({ item, target: chunkEntry });
-      }
-      const arr = chunksByPath.get(item.notePath) ?? [];
-      arr.push(chunkEntry);
-      chunksByPath.set(item.notePath, arr);
-    }
-  }
-
-  // Fallback once to listAllEmbeddings if getTiersByIds left non-lexical chunks without vectors
-  if (missingVectorIds.length > 0 && typeof store.listAllEmbeddings === "function") {
-    const fallbackRaw = await store.listAllEmbeddings().catch(() => null);
-    const fallbackMap = new Map<string, { q?: unknown; s?: unknown }>();
-    if (Array.isArray(fallbackRaw)) {
-      for (const row of fallbackRaw) {
-        const key = String(row?.chunk_id ?? row?.id ?? "").trim();
-        if (key && row?.q) fallbackMap.set(key, row.q);
-      }
-    } else if (
-      fallbackRaw &&
-      typeof fallbackRaw === "object" &&
-      Array.isArray(fallbackRaw.ids) &&
-      Array.isArray(fallbackRaw.vecs)
-    ) {
-      const count = Math.min(fallbackRaw.ids.length, fallbackRaw.vecs.length);
-      for (let i = 0; i < count; i++) {
-        const key = String(fallbackRaw.ids[i] ?? "").trim();
-        const vec = fallbackRaw.vecs[i];
-        if (key && vec && typeof vec === "object") {
-          fallbackMap.set(key, vec);
-        }
-      }
-    }
-    for (const entry of missingVectorIds) {
-      const fb = fallbackMap.get(entry.item.id);
-      if (fb && isValidVectorPair(fb.q, fb.s)) {
-        entry.target.vector = fb.q;
-        entry.target.scale = fb.s as number;
-      }
-    }
-  }
-
-  // Snapshot consistency check after extraction
-  const statsAfter =
-    typeof handle.getIndexStats === "function"
-      ? await handle.getIndexStats().catch(() => null)
-      : null;
-  const metaAfter = store.getMeta
-    ? await Promise.resolve(store.getMeta()).catch(() => null)
-    : null;
-  const filesAfter: SeekFileRecord[] =
-    (await Promise.resolve(store.listFileRecords()).catch(() => [])) || [];
-  const filePathsAfter = filesAfter
-    .map((r) => normRelPath(String(r?.note_path ?? r?.path ?? "")))
-    .filter(Boolean);
-  const snapAfter = captureSeekSnapshot(
-    statsAfter && typeof statsAfter === "object" ? statsAfter : null,
-    metaAfter && typeof metaAfter === "object" ? metaAfter : null,
-    filePathsAfter,
-  );
-
-  if (!isSeekSnapshotConsistent(snapBefore, snapAfter)) {
-    return {
-      mode: "blocked",
-      chunksByPath: new Map(),
-      report: { ...report, snapshotConsistent: false, publishSafe: false, reason: "INDEX_CHANGED_DURING_EXPORT" },
-      reason: "INDEX_CHANGED_DURING_EXPORT",
-    };
-  }
-
-  return {
-    mode: "seek-vectors",
-    chunksByPath,
-    report,
-    reason: null,
-  };
-}
+export type KnotesEmbedChunksFn = (
+  texts: string[],
+  model: string,
+  dim: number,
+) => Promise<KnotesEmbedBatchResponse>;
 
 export interface PublishKnotesOptions {
   releaseId?: string;
+  exporterVersion?: string;
   excludeGlobs?: string[];
   mobileExcludeGlobs?: string[];
   batchSize?: number;
+  allowExternalEmbedding?: boolean;
   allowLexicalFallback?: boolean;
   forceDropOverride?: boolean;
   keepReleases?: number;
-  seekHandle?: SeekPluginDiagnosticHandle | null;
+  embedChunks?: KnotesEmbedChunksFn | null;
   writer?: PackageWriter;
 }
 
 export interface PublishKnotesResult {
   ok: boolean;
   releaseId: string | null;
-  vectorMode: "seek-vectors" | "lexical-only" | "blocked";
+  vectorMode: "gemini-768" | "lexical-only" | "blocked";
   preview: KnotesExportPreview | null;
+  cachedChunks: number;
+  embeddedChunks: number;
   reason: string | null;
+}
+
+function fileStem(path: string): string {
+  const base = path.split("/").pop() ?? path;
+  return base.replace(/\.md$/i, "");
+}
+
+function extractTitle(path: string, content: string): string {
+  const normalized = content.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  const fmMatch = /^---\n([\s\S]*?)\n---\n?/.exec(normalized);
+  if (fmMatch) {
+    for (const line of fmMatch[1].split("\n")) {
+      const m = /^(?:title|name):\s*(.+)$/.exec(line);
+      if (m) {
+        const val = m[1].trim().replace(/^['"]|['"]$/g, "");
+        if (val) return val;
+      }
+    }
+  }
+  return fileStem(path);
+}
+
+/** Deterministic heading/paragraph markdown chunker for knotes-mobile/1 publishing.
+ *  Preserves 1-based line ranges and builds `${title} > ${heading}\n\n${body}` for Gemini embedding. */
+export function chunkMarkdownForKnotesExport(
+  path: string,
+  content: string,
+  maxChunkChars = MAX_CHUNK_CHARS,
+): ChunkForEmbedding[] {
+  const normalized = content.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  const title = extractTitle(path, normalized);
+
+  let startIdx = 0;
+  if (lines[0]?.trim() === "---") {
+    const closeIdx = lines.findIndex(
+      (line, idx) => idx > 0 && (line.trim() === "---" || line.trim() === "..."),
+    );
+    if (closeIdx > 0) startIdx = closeIdx + 1;
+  }
+
+  interface Section {
+    heading: string;
+    startLine: number;
+    endLine: number;
+    lines: string[];
+  }
+
+  const sections: Section[] = [];
+  let current: Section | null = null;
+  let activeHeading = title;
+
+  const flush = () => {
+    if (!current) return;
+    const text = current.lines.join("\n").trim();
+    if (text) {
+      sections.push(current);
+    }
+    current = null;
+  };
+
+  for (let i = startIdx; i < lines.length; i++) {
+    const line = lines[i];
+    const hMatch = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
+    if (hMatch) {
+      flush();
+      activeHeading = hMatch[2].trim() || title;
+      current = {
+        heading: activeHeading,
+        startLine: i + 1,
+        endLine: i + 1,
+        lines: [line],
+      };
+      continue;
+    }
+    if (!current) {
+      if (!line.trim()) continue;
+      current = {
+        heading: activeHeading,
+        startLine: i + 1,
+        endLine: i + 1,
+        lines: [line],
+      };
+    } else {
+      current.lines.push(line);
+      current.endLine = i + 1;
+    }
+  }
+  flush();
+
+  if (sections.length === 0) {
+    return [
+      {
+        chunkId: `${path}:0`,
+        heading: title,
+        startLine: 1,
+        endLine: Math.max(1, lines.length),
+        body: "",
+        embeddingText: title,
+      },
+    ];
+  }
+
+  const chunks: ChunkForEmbedding[] = [];
+  for (const sec of sections) {
+    const secText = sec.lines.join("\n").trim();
+    if (secText.length <= maxChunkChars) {
+      chunks.push({
+        chunkId: `${path}:${chunks.length}`,
+        heading: sec.heading,
+        startLine: sec.startLine,
+        endLine: sec.endLine,
+        body: secText,
+        embeddingText: `${title} > ${sec.heading}\n\n${secText}`,
+      });
+      continue;
+    }
+    // Split oversized section on line boundaries without dropping lines
+    let buf: string[] = [];
+    let bufStart = sec.startLine;
+    let bufLen = 0;
+    const emitSub = (endLine: number) => {
+      const body = buf.join("\n").trim();
+      if (!body) return;
+      chunks.push({
+        chunkId: `${path}:${chunks.length}`,
+        heading: sec.heading,
+        startLine: bufStart,
+        endLine: Math.max(bufStart, endLine),
+        body,
+        embeddingText: `${title} > ${sec.heading}\n\n${body}`,
+      });
+    };
+    for (let offset = 0; offset < sec.lines.length; offset++) {
+      const line = sec.lines[offset];
+      const lineNo = sec.startLine + offset;
+      if (buf.length > 0 && bufLen + line.length + 1 > maxChunkChars) {
+        emitSub(lineNo - 1);
+        buf = [];
+        bufStart = lineNo;
+        bufLen = 0;
+      }
+      buf.push(line);
+      bufLen += line.length + 1;
+    }
+    if (buf.length > 0) emitSub(sec.endLine);
+  }
+
+  return chunks;
 }
 
 function makeReleaseId(now = new Date()): string {
@@ -499,7 +362,25 @@ function decodeUtf8Bytes(bytes: Uint8Array): string {
   return new TextDecoder().decode(bytes);
 }
 
-/** Build, verify, and atomically publish `9_System/knotes-mobile/` release.
+function isKeyMissingError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = (err as { code?: unknown }).code;
+  const message = err instanceof Error ? err.message : String(err);
+  return code === "GEMINI_API_KEY_MISSING" || message.includes("GEMINI_API_KEY_MISSING");
+}
+
+function isValidGeminiVector(vec: unknown, scale: unknown): vec is Int8Array {
+  return (
+    vec instanceof Int8Array &&
+    vec.length === KNOTES_GEMINI_VECTOR_DIM &&
+    typeof scale === "number" &&
+    Number.isFinite(scale) &&
+    scale > 0
+  );
+}
+
+/** Build, verify, and atomically publish `9_System/knotes-mobile/` release
+ *  targeting Gemini Embedding API (`gemini-embedding-001`, 768-dim).
  *  Never touches excluded notes or legacy `9_System/AI Vault Search/mobile-index/`. */
 export async function publishVaultToKnotesMobile(
   app: App,
@@ -512,6 +393,7 @@ export async function publishVaultToKnotesMobile(
     ...getEffectiveExcludeGlobs(app, options.excludeGlobs ?? []),
     ...(options.mobileExcludeGlobs ?? []),
   ];
+  const allowLexicalFallback = options.allowLexicalFallback ?? true;
 
   // Read previous pointer/manifest if present (for rollback metadata & drop guard)
   let previousReleaseId: string | null = null;
@@ -552,38 +434,122 @@ export async function publishVaultToKnotesMobile(
   const eligibleFiles = allMdFiles.filter(
     (file) => classifyExportPath(file.path, effectiveExcludes) !== "excluded",
   );
-  const eligiblePathSet = new Set(eligibleFiles.map((f) => normRelPath(f.path)));
-
-  const seekResult = await extractSeekChunksInBatches(app, {
-    batchSize: options.batchSize,
-    excludeGlobs: effectiveExcludes,
-    allowLexicalFallback: options.allowLexicalFallback ?? true,
-    seekHandle: options.seekHandle,
-    existingMarkdownPaths: eligiblePathSet,
-  });
-
-  if (seekResult.mode === "blocked") {
-    return {
-      ok: false,
-      releaseId: null,
-      vectorMode: "blocked",
-      preview: null,
-      reason: seekResult.reason ?? "SEEK_EXTRACTION_BLOCKED",
-    };
-  }
 
   const inputDocs: ExportInputDoc[] = [];
+  const embedTargets: ChunkForEmbedding[] = [];
   for (const file of eligibleFiles) {
     const content = await app.vault.read(file);
     const norm = normRelPath(file.path);
-    const extracted = seekResult.chunksByPath.get(norm);
+    const chunks = chunkMarkdownForKnotesExport(norm, content);
+    for (const chunk of chunks) {
+      if (chunk.embeddingText.trim()) {
+        embedTargets.push(chunk);
+      }
+    }
     inputDocs.push({
       path: norm,
       content,
       mtime: file.stat?.mtime ?? 0,
       size: file.stat?.size ?? content.length,
-      chunks: extracted && extracted.length > 0 ? extracted : undefined,
+      chunks,
     });
+  }
+
+  // Optional Gemini 768-dim embedding pass (strictly gated by consent & callback)
+  let vectorMode: PublishKnotesResult["vectorMode"] = "lexical-only";
+  let cachedChunks = 0;
+  let embeddedChunks = 0;
+  let fallbackReason: string | null = null;
+
+  const canEmbed =
+    Boolean(options.allowExternalEmbedding) &&
+    typeof options.embedChunks === "function" &&
+    embedTargets.length > 0;
+
+  if (canEmbed) {
+    const batchSize = Math.max(
+      1,
+      Math.min(100, Math.round(options.batchSize ?? DEFAULT_EMBED_BATCH_SIZE)),
+    );
+    const embedFn = options.embedChunks!;
+    try {
+      let idx = 0;
+      while (idx < embedTargets.length) {
+        const batch: ChunkForEmbedding[] = [];
+        let batchChars = 0;
+        while (idx < embedTargets.length && batch.length < batchSize) {
+          const next = embedTargets[idx];
+          const textLen = next.embeddingText.length;
+          if (batch.length > 0 && batchChars + textLen > MAX_EMBED_BATCH_CHARS) {
+            break;
+          }
+          batch.push(next);
+          batchChars += textLen;
+          idx++;
+        }
+        const resp = await embedFn(
+          batch.map((c) => c.embeddingText),
+          KNOTES_GEMINI_MODEL_ID,
+          KNOTES_GEMINI_VECTOR_DIM,
+        );
+        if (!resp || !Array.isArray(resp.items) || resp.items.length !== batch.length) {
+          throw new Error("GEMINI_EMBED_COUNT_MISMATCH");
+        }
+        for (let i = 0; i < batch.length; i++) {
+          const entry = resp.items[i];
+          if (!isValidGeminiVector(entry?.vector, entry?.scale)) {
+            throw new Error("GEMINI_EMBED_INVALID_VECTOR");
+          }
+          batch[i].vector = entry.vector;
+          batch[i].scale = entry.scale;
+        }
+        cachedChunks += Number(resp.cachedCount ?? 0) || 0;
+        embeddedChunks += Number(resp.embeddedCount ?? 0) || 0;
+      }
+      vectorMode = "gemini-768";
+    } catch (err) {
+      // Clear any partial vectors before falling back or aborting
+      for (const target of embedTargets) {
+        target.vector = null;
+        target.scale = null;
+      }
+      cachedChunks = 0;
+      embeddedChunks = 0;
+      if (allowLexicalFallback) {
+        vectorMode = "lexical-only";
+        fallbackReason = isKeyMissingError(err)
+          ? "GEMINI_API_KEY_MISSING"
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      } else {
+        return {
+          ok: false,
+          releaseId: null,
+          vectorMode: "blocked",
+          preview: null,
+          cachedChunks: 0,
+          embeddedChunks: 0,
+          reason: isKeyMissingError(err)
+            ? "GEMINI_API_KEY_MISSING"
+            : err instanceof Error
+              ? err.message
+              : String(err),
+        };
+      }
+    }
+  } else if (!allowLexicalFallback && embedTargets.length > 0) {
+    return {
+      ok: false,
+      releaseId: null,
+      vectorMode: "blocked",
+      preview: null,
+      cachedChunks: 0,
+      embeddedChunks: 0,
+      reason: options.allowExternalEmbedding
+        ? "GEMINI_EMBEDDER_UNAVAILABLE"
+        : "EXTERNAL_EMBEDDING_NOT_APPROVED",
+    };
   }
 
   const preview = previewKnotesExport(inputDocs, {
@@ -595,8 +561,10 @@ export async function publishVaultToKnotesMobile(
     return {
       ok: false,
       releaseId: null,
-      vectorMode: seekResult.mode,
+      vectorMode,
       preview,
+      cachedChunks,
+      embeddedChunks,
       reason: preview.warnings[0] ?? "EXPORT_BLOCKED_BY_GUARD",
     };
   }
@@ -605,7 +573,7 @@ export async function publishVaultToKnotesMobile(
   const pkg = buildKnotesMobilePackage(inputDocs, {
     releaseId,
     previousReleaseId,
-    seekVersion: seekResult.report.seekVersion ?? "unavailable",
+    exporterVersion: options.exporterVersion ?? DEFAULT_EXPORTER_VERSION,
     excludeGlobs: effectiveExcludes,
     previousDocCount,
   });
@@ -631,8 +599,10 @@ export async function publishVaultToKnotesMobile(
   return {
     ok: true,
     releaseId,
-    vectorMode: seekResult.mode,
+    vectorMode,
     preview,
-    reason: null,
+    cachedChunks,
+    embeddedChunks,
+    reason: fallbackReason,
   };
 }

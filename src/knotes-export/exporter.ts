@@ -1,5 +1,6 @@
 /** Read-only K_Notes Mobile package exporter (`9_System/knotes-mobile/`).
- *  Strictly separated from legacy Gemini `mobile_export.py`.
+ *  Targets Gemini Embedding API (`gemini-embedding-001`, 768-dim) contract,
+ *  strictly separated from legacy `mobile_export.py` snapshot folder.
  *  Zero Node built-in imports so mobile bundle loading stays clean. */
 
 import { gzipSync, strToU8 } from "fflate";
@@ -7,11 +8,12 @@ import { sha256BytesHex, sha256Hex } from "../sha256";
 import { isObsidianConfigPath, isPathInScope, isSafeVaultRelativePath } from "../mobile/scope";
 import { KNOTES_TOKENIZER_VERSION, tokenizeKnotesText } from "./tokenizer";
 import {
+  KNOTES_GEMINI_MODEL_ID,
+  KNOTES_GEMINI_MODEL_PROVIDER,
+  KNOTES_GEMINI_TASK_DOCUMENT,
+  KNOTES_GEMINI_TASK_QUERY,
+  KNOTES_GEMINI_VECTOR_DIM,
   KNOTES_MOBILE_SCHEMA,
-  KNOTES_PINNED_MODEL_FILE,
-  KNOTES_PINNED_MODEL_REPO,
-  KNOTES_PINNED_MODEL_REVISION,
-  KNOTES_VECTOR_DIM,
   KNOTES_VECTOR_LAYOUT,
   verifyAndReadKnotesPackage,
   type KnotesChunkRecord,
@@ -23,6 +25,9 @@ import {
   type KnotesTermIndex,
   type KnotesWikiRecord,
 } from "./reader";
+
+export const KNOTES_EXPORTER_ID = "vault-search-gemini";
+export const KNOTES_DEFAULT_CHUNKER_VERSION = 1;
 
 export const KNOTES_MOBILE_PACKAGE_ROOT = "9_System/knotes-mobile";
 export const KNOTES_ALLOWED_WIKI_PREFIXES = [
@@ -48,7 +53,7 @@ export interface ExportInputDoc {
   content: string;
   mtime: number;
   size: number;
-  /** Optional pre-extracted 384-dim Int8 vector + scale per document chunk. */
+  /** Optional pre-computed 768-dim Int8 vector + scale per document chunk. */
   chunks?: Array<{
     chunkId?: string;
     heading: string;
@@ -64,7 +69,7 @@ export interface KnotesExportOptions {
   releaseId: string;
   previousReleaseId?: string | null;
   createdAt?: string;
-  seekVersion?: string;
+  exporterVersion?: string;
   chunkerVersion?: number;
   excludeGlobs?: string[];
   mobileExcludeGlobs?: string[];
@@ -275,9 +280,15 @@ export function previewKnotesExport(
       ? doc.chunks
       : [{ heading: fileStem(p), startLine: 1, endLine: 1 }];
     for (const c of chunks) {
-      if (c.vector instanceof Int8Array && c.vector.length === KNOTES_VECTOR_DIM && typeof c.scale === "number" && Number.isFinite(c.scale) && c.scale > 0) {
+      if (
+        c.vector instanceof Int8Array &&
+        c.vector.length === KNOTES_GEMINI_VECTOR_DIM &&
+        typeof c.scale === "number" &&
+        Number.isFinite(c.scale) &&
+        c.scale > 0
+      ) {
         vectorChunks++;
-        estimatedBytes += KNOTES_VECTOR_DIM + 8;
+        estimatedBytes += KNOTES_GEMINI_VECTOR_DIM + 8;
       } else {
         lexicalOnlyChunks++;
       }
@@ -440,7 +451,7 @@ export function buildKnotesMobilePackage(
       let vectorRow: number | null = null;
       if (
         c.vector instanceof Int8Array &&
-        c.vector.length === KNOTES_VECTOR_DIM &&
+        c.vector.length === KNOTES_GEMINI_VECTOR_DIM &&
         typeof c.scale === "number" &&
         Number.isFinite(c.scale) &&
         c.scale > 0
@@ -498,9 +509,16 @@ export function buildKnotesMobilePackage(
     },
   };
 
-  const vecFlat = new Uint8Array(vectorRows.length * KNOTES_VECTOR_DIM);
+  const vecFlat = new Uint8Array(vectorRows.length * KNOTES_GEMINI_VECTOR_DIM);
   for (let i = 0; i < vectorRows.length; i++) {
-    vecFlat.set(new Uint8Array(vectorRows[i].buffer, vectorRows[i].byteOffset, KNOTES_VECTOR_DIM), i * KNOTES_VECTOR_DIM);
+    vecFlat.set(
+      new Uint8Array(
+        vectorRows[i].buffer,
+        vectorRows[i].byteOffset,
+        KNOTES_GEMINI_VECTOR_DIM,
+      ),
+      i * KNOTES_GEMINI_VECTOR_DIM,
+    );
   }
   const scaleFlat = new Uint8Array(scaleValues.length * 8);
   const scaleView = new DataView(scaleFlat.buffer);
@@ -528,16 +546,17 @@ export function buildKnotesMobilePackage(
     schema: KNOTES_MOBILE_SCHEMA,
     readerMinVersion: "0.1.0",
     model: {
-      repo: KNOTES_PINNED_MODEL_REPO,
-      revision: KNOTES_PINNED_MODEL_REVISION,
-      file: KNOTES_PINNED_MODEL_FILE,
-      dim: KNOTES_VECTOR_DIM,
-      pooling: "cls",
+      provider: KNOTES_GEMINI_MODEL_PROVIDER,
+      modelId: KNOTES_GEMINI_MODEL_ID,
+      dim: KNOTES_GEMINI_VECTOR_DIM,
+      taskTypeQuery: KNOTES_GEMINI_TASK_QUERY,
+      taskTypeDocument: KNOTES_GEMINI_TASK_DOCUMENT,
       normalize: true,
     },
     source: {
-      seek: options.seekVersion ?? "1.3.4",
-      chunkerVersion: options.chunkerVersion ?? 12,
+      exporter: KNOTES_EXPORTER_ID,
+      version: options.exporterVersion ?? "0.1.77",
+      chunkerVersion: options.chunkerVersion ?? KNOTES_DEFAULT_CHUNKER_VERSION,
     },
     vectorLayout: KNOTES_VECTOR_LAYOUT,
     tokenizerVersion: KNOTES_TOKENIZER_VERSION,

@@ -6,14 +6,27 @@
 import { Gunzip, strFromU8 } from "fflate";
 import { sha256BytesHex } from "../sha256";
 import { isObsidianConfigPath, isSafeVaultRelativePath } from "../mobile/scope";
+import { KNOTES_TOKENIZER_VERSION } from "./tokenizer";
 
 export const KNOTES_MOBILE_SCHEMA = "knotes-mobile/1";
+
+/** Primary Gemini Embedding API profile (decoupled from Seek). */
+export const KNOTES_GEMINI_MODEL_PROVIDER = "gemini-api";
+export const KNOTES_GEMINI_MODEL_ID = "gemini-embedding-001";
+export const KNOTES_GEMINI_VECTOR_DIM = 768;
+export const KNOTES_GEMINI_TASK_QUERY = "RETRIEVAL_QUERY";
+export const KNOTES_GEMINI_TASK_DOCUMENT = "RETRIEVAL_DOCUMENT";
+
+/** Legacy Granite 97M Seek 1.3.4 profile (retained for backward-compatible read). */
 export const KNOTES_PINNED_MODEL_REPO =
   "tooape/granite-embedding-97m-multilingual-r2-GBQ4-ONNX";
 export const KNOTES_PINNED_MODEL_REVISION =
   "54db88c5667bd79b4aea24ea6027a7ef45a7bbb5";
 export const KNOTES_PINNED_MODEL_FILE = "onnx/model_q4.onnx";
-export const KNOTES_VECTOR_DIM = 384;
+export const KNOTES_GRANITE_VECTOR_DIM = 384;
+
+/** Default vector dimension for new packages (Gemini 768-dim). */
+export const KNOTES_VECTOR_DIM = KNOTES_GEMINI_VECTOR_DIM;
 export const KNOTES_VECTOR_LAYOUT = "i8-row-major+f64le-scale";
 
 export const ALLOWED_PACKAGE_FILES = new Set([
@@ -49,21 +62,55 @@ export interface KnotesManifestFileEntry {
   sha256: string;
 }
 
+export interface KnotesGeminiManifestModel {
+  provider: typeof KNOTES_GEMINI_MODEL_PROVIDER;
+  modelId: typeof KNOTES_GEMINI_MODEL_ID;
+  dim: typeof KNOTES_GEMINI_VECTOR_DIM;
+  taskTypeQuery?: typeof KNOTES_GEMINI_TASK_QUERY;
+  taskTypeDocument?: typeof KNOTES_GEMINI_TASK_DOCUMENT;
+  normalize: true;
+}
+
+export interface KnotesLegacyGraniteManifestModel {
+  provider?: "seek-granite";
+  repo: string;
+  revision: string;
+  file: string;
+  dim: typeof KNOTES_GRANITE_VECTOR_DIM;
+  pooling: "cls";
+  normalize: true;
+}
+
+export type KnotesManifestModel =
+  | KnotesGeminiManifestModel
+  | KnotesLegacyGraniteManifestModel;
+
+export type KnotesManifestModelProfile =
+  | {
+      kind: "gemini-api";
+      dim: typeof KNOTES_GEMINI_VECTOR_DIM;
+      modelId: typeof KNOTES_GEMINI_MODEL_ID;
+    }
+  | {
+      kind: "legacy-granite";
+      dim: typeof KNOTES_GRANITE_VECTOR_DIM;
+      repo: string;
+    };
+
 export interface KnotesManifest {
   schema: "knotes-mobile/1";
   readerMinVersion: string;
-  model: {
-    repo: string;
-    revision: string;
-    file: string;
-    dim: number;
-    pooling: string;
-    normalize: boolean;
-  };
-  source: {
-    seek: string;
-    chunkerVersion: number;
-  };
+  model: KnotesManifestModel;
+  source:
+    | {
+        exporter: string;
+        version?: string;
+        chunkerVersion: number;
+      }
+    | {
+        seek: string;
+        chunkerVersion: number;
+      };
   vectorLayout: string;
   tokenizerVersion: number;
   releaseId: string;
@@ -76,6 +123,61 @@ export interface KnotesManifest {
     vectors: number;
   };
   files: KnotesManifestFileEntry[];
+}
+
+/** Fail-closed manifest model validator supporting primary Gemini API (768d)
+ *  and legacy Seek 1.3.4 Granite 97M (384d) packages. */
+export function resolveManifestModelProfile(
+  model: unknown,
+): KnotesManifestModelProfile | null {
+  if (!model || typeof model !== "object") return null;
+  const m = model as Record<string, unknown>;
+
+  if (m.provider === KNOTES_GEMINI_MODEL_PROVIDER) {
+    if (
+      m.modelId !== KNOTES_GEMINI_MODEL_ID ||
+      m.dim !== KNOTES_GEMINI_VECTOR_DIM ||
+      m.normalize !== true
+    ) {
+      return null;
+    }
+    if (
+      m.taskTypeQuery !== undefined &&
+      m.taskTypeQuery !== KNOTES_GEMINI_TASK_QUERY
+    ) {
+      return null;
+    }
+    if (
+      m.taskTypeDocument !== undefined &&
+      m.taskTypeDocument !== KNOTES_GEMINI_TASK_DOCUMENT
+    ) {
+      return null;
+    }
+    return {
+      kind: "gemini-api",
+      dim: KNOTES_GEMINI_VECTOR_DIM,
+      modelId: KNOTES_GEMINI_MODEL_ID,
+    };
+  }
+
+  if (m.provider !== undefined && m.provider !== "seek-granite") {
+    return null;
+  }
+  if (
+    m.repo === KNOTES_PINNED_MODEL_REPO &&
+    m.revision === KNOTES_PINNED_MODEL_REVISION &&
+    m.file === KNOTES_PINNED_MODEL_FILE &&
+    m.dim === KNOTES_GRANITE_VECTOR_DIM &&
+    m.pooling === "cls" &&
+    m.normalize === true
+  ) {
+    return {
+      kind: "legacy-granite",
+      dim: KNOTES_GRANITE_VECTOR_DIM,
+      repo: KNOTES_PINNED_MODEL_REPO,
+    };
+  }
+  return null;
 }
 
 export interface KnotesWikiRecord {
@@ -152,6 +254,7 @@ export interface VerifyPackageOptions {
   maxCompressedBytes?: number;
   maxUncompressedBytes?: number;
   excludePrefixes?: string[];
+  allowedTokenizerVersions?: number[];
 }
 
 function normalizeReaderPath(raw: string): string {
@@ -235,6 +338,10 @@ export function verifyAndReadKnotesPackage(
   const excludePrefixes = (options.excludePrefixes ?? ["private/", ".obsidian/", "9_system/"]).map(
     (p) => p.toLowerCase(),
   );
+  const allowedTokenizerVersions = options.allowedTokenizerVersions ?? [
+    1,
+    KNOTES_TOKENIZER_VERSION,
+  ];
 
   const pointer = parseJsonBytes<KnotesCurrentPointer>(currentJsonBytes, "current.json");
   if (!pointer || pointer.schema !== KNOTES_MOBILE_SCHEMA) {
@@ -263,15 +370,8 @@ export function verifyAndReadKnotesPackage(
   if (manifest.releaseId !== pointer.releaseId) {
     throw new Error("MANIFEST_RELEASE_ID_MISMATCH");
   }
-  if (
-    manifest.model?.repo !== KNOTES_PINNED_MODEL_REPO ||
-    manifest.model?.revision !== KNOTES_PINNED_MODEL_REVISION ||
-    manifest.model?.file !== KNOTES_PINNED_MODEL_FILE ||
-    manifest.model?.dim !== KNOTES_VECTOR_DIM ||
-    manifest.model?.pooling !== "cls" ||
-    manifest.model?.normalize !== true ||
-    manifest.vectorLayout !== KNOTES_VECTOR_LAYOUT
-  ) {
+  const modelProfile = resolveManifestModelProfile(manifest.model);
+  if (!modelProfile || manifest.vectorLayout !== KNOTES_VECTOR_LAYOUT) {
     throw new Error("UNSUPPORTED_MODEL_OR_LAYOUT");
   }
 
@@ -351,7 +451,7 @@ export function verifyAndReadKnotesPackage(
   if (!Number.isInteger(vecCount) || vecCount < 0) {
     throw new Error("INVALID_VECTOR_COUNT");
   }
-  if (vecBytes.byteLength !== KNOTES_VECTOR_DIM * vecCount) {
+  if (vecBytes.byteLength !== modelProfile.dim * vecCount) {
     throw new Error("VECTOR_BYTE_LENGTH_MISMATCH");
   }
   if (scaleBytes.byteLength !== 8 * vecCount) {
@@ -432,7 +532,11 @@ export function verifyAndReadKnotesPackage(
     }
   }
 
-  if (!Number.isInteger(manifest.tokenizerVersion) || terms?.tokenizerVersion !== manifest.tokenizerVersion) {
+  if (
+    !Number.isInteger(manifest.tokenizerVersion) ||
+    terms?.tokenizerVersion !== manifest.tokenizerVersion ||
+    !allowedTokenizerVersions.includes(manifest.tokenizerVersion)
+  ) {
     throw new Error("TOKENIZER_VERSION_MISMATCH");
   }
 

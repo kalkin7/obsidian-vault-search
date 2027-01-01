@@ -1277,3 +1277,79 @@ class MobileExportManager:
             }
         )
         return self.status()
+
+    def embed_knotes_chunks(
+        self,
+        texts: list[str],
+        *,
+        model: str = "gemini-embedding-001",
+        dim: int = 768,
+    ) -> dict[str, Any]:
+        """Embed knotes-mobile/1 chunks via Gemini API with SHA-256 SQLite cache.
+
+        Reuses the local cache outside the vault (`mobile-embed-cache.db`) so only
+        changed chunks call `batchEmbedContents` with `taskType=RETRIEVAL_DOCUMENT`.
+        Transmits `GEMINI_API_KEY` via `x-goog-api-key` header only; never logs keys
+        or text content. Does not touch the legacy `mobile-index` snapshot folder.
+        """
+        if not texts:
+            return {
+                "model": model,
+                "dim": dim,
+                "has_api_key": bool(self._api_key()),
+                "cached_count": 0,
+                "embedded_count": 0,
+                "items": [],
+            }
+
+        hashes = [self._cache.hash_key(model, dim, text) for text in texts]
+        cached = self._cache.get_many(model, dim, hashes)
+        misses: list[tuple[str, str]] = []
+        seen_miss: set[str] = set()
+        for h, text in zip(hashes, texts):
+            if h not in cached and h not in seen_miss:
+                seen_miss.add(h)
+                misses.append((h, text))
+
+        embedded_count = 0
+        if misses:
+            api_key = self._api_key()
+            if not api_key:
+                raise MobileExportError(
+                    "GEMINI_API_KEY_MISSING",
+                    "GEMINI_API_KEY is not configured in Obsidian secret storage",
+                )
+            client = self._client_factory(api_key, model, dim)
+            to_store: list[tuple[str, float, bytes]] = []
+            for start in range(0, len(misses), GEMINI_BATCH_LIMIT):
+                batch = misses[start : start + GEMINI_BATCH_LIMIT]
+                batch_vectors = client.embed_documents([text for _h, text in batch])
+                for (h, _text), (scale, vec_bytes) in zip(batch, batch_vectors):
+                    cached[h] = (scale, vec_bytes)
+                    to_store.append((h, scale, vec_bytes))
+                embedded_count += len(batch)
+            self._cache.put_many(model, dim, to_store)
+
+        items: list[dict[str, Any]] = []
+        for h in hashes:
+            scale, vec_bytes = cached[h]
+            if len(vec_bytes) != dim or not math.isfinite(scale) or scale <= 0.0:
+                raise MobileExportError(
+                    "INVALID_CACHED_VECTOR",
+                    "Embedded chunk vector failed dimension or scale validation",
+                )
+            items.append(
+                {
+                    "scale": float(scale),
+                    "vector_b64": base64.b64encode(vec_bytes).decode("ascii"),
+                }
+            )
+
+        return {
+            "model": model,
+            "dim": dim,
+            "has_api_key": bool(self._api_key()),
+            "cached_count": len(texts) - embedded_count,
+            "embedded_count": embedded_count,
+            "items": items,
+        }

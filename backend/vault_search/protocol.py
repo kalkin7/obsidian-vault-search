@@ -323,6 +323,41 @@ class ProtocolError(RuntimeError):
     pass
 
 
+MAX_KNOTES_EMBED_BATCH_TEXTS = 100
+MAX_KNOTES_EMBED_TEXT_CHARS = 16_000
+MAX_KNOTES_EMBED_TOTAL_CHARS = 256_000
+
+
+def validate_knotes_embed_chunks_params(params: dict[str, Any]) -> dict[str, Any]:
+    """Validate bounded `knotes_embed_chunks` RPC requests."""
+    raw_texts = params.get("texts")
+    if not isinstance(raw_texts, list) or len(raw_texts) > MAX_KNOTES_EMBED_BATCH_TEXTS:
+        raise ProtocolError(
+            f"texts must be a list of at most {MAX_KNOTES_EMBED_BATCH_TEXTS} strings"
+        )
+    texts: list[str] = []
+    total_chars = 0
+    for idx, item in enumerate(raw_texts):
+        if not isinstance(item, str):
+            raise ProtocolError(f"texts[{idx}] must be a string")
+        if len(item) > MAX_KNOTES_EMBED_TEXT_CHARS:
+            raise ProtocolError(
+                f"texts[{idx}] exceeds {MAX_KNOTES_EMBED_TEXT_CHARS} characters"
+            )
+        total_chars += len(item)
+        if total_chars > MAX_KNOTES_EMBED_TOTAL_CHARS:
+            raise ProtocolError("texts total length exceeds maximum batch limit")
+        texts.append(item)
+
+    model = params.get("model", "gemini-embedding-001")
+    if model != "gemini-embedding-001":
+        raise ProtocolError("model must be 'gemini-embedding-001'")
+    dim = params.get("dim", 768)
+    if isinstance(dim, bool) or dim != 768:
+        raise ProtocolError("dim must be 768")
+    return {"texts": texts, "model": "gemini-embedding-001", "dim": 768}
+
+
 def validate_answer_params(params: dict[str, Any]) -> dict[str, Any]:
     """Validate and normalize the additive ``answer`` request contract."""
     query = params.get("query")

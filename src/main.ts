@@ -58,13 +58,12 @@ import {
   WikiDashboardView,
   type AiStatusViewSubscriber,
 } from "./dashboard/dashboard-view";
-import { diagnoseSeekStore } from "./knotes-export/seek-diagnostics";
 import {
   KNOTES_MOBILE_PACKAGE_ROOT,
   classifyExportPath,
   previewKnotesExport,
 } from "./knotes-export/exporter";
-import { publishVaultToKnotesMobile } from "./knotes-export/publisher";
+import { publishVaultToKnotesMobile, type KnotesEmbedChunksFn } from "./knotes-export/publisher";
 import {
   getEffectiveExcludeGlobs,
   loadLlmWikiExcludePatterns,
@@ -1791,31 +1790,6 @@ export default class VaultSearchPlugin extends Plugin {
       callback: () => void this.openWikiDashboard(),
     });
     this.addCommand({
-      id: "knotes-diagnose-seek",
-      name: "K_Notes Mobile: Seek 인덱스 진단 (100개 샘플)",
-      callback: () => {
-        if (this.isMobileMode) {
-          new Notice("이 명령은 PC 데스크톱에서만 실행할 수 있습니다.");
-          return;
-        }
-        void (async () => {
-          await loadLlmWikiExcludePatterns(this.app, true);
-          const report = await diagnoseSeekStore(this.app, {
-            includeGlobs: this.settings.includeGlobs,
-            excludeGlobs: getEffectiveExcludeGlobs(
-              this.app,
-              this.settings.excludeGlobs || [],
-            ),
-          });
-          console.info("[knotes-seek-diagnostic]", report);
-          const msg = report.available
-            ? `Seek 진단: 샘플 ${report.sampledCount} · 정상 벡터 ${report.validVectorCount} · 키워드만 ${report.lexicalOnlyCount} · 누락/null ${report.unexplainedNullCount} · 오류 ${report.invalidRecordCount} · 발행 가능: ${report.publishSafe ? "예" : `아니오(${report.reason})`}`
-            : "Seek 플러그인을 사용할 수 없습니다.";
-          new Notice(msg, 10000);
-        })();
-      },
-    });
-    this.addCommand({
       id: "knotes-export-mobile-preview",
       name: "K_Notes Mobile: 패키지 내보내기 미리보기",
       callback: () => {
@@ -1854,7 +1828,7 @@ export default class VaultSearchPlugin extends Plugin {
     });
     this.addCommand({
       id: "knotes-export-mobile-publish",
-      name: "K_Notes Mobile: 패키지 발행 (9_System/knotes-mobile)",
+      name: "K_Notes Mobile: 패키지 발행 (Gemini 768d · 9_System/knotes-mobile)",
       callback: () => {
         if (this.isMobileMode) {
           new Notice("이 명령은 PC 데스크톱에서만 실행할 수 있습니다.");
@@ -1865,10 +1839,36 @@ export default class VaultSearchPlugin extends Plugin {
           return;
         }
         this.knotesMobilePublishInFlight = true;
+        const hasGeminiKey = Boolean(getGeminiApiKey(this.app));
+        const allowExternalEmbedding = hasGeminiKey && this.settings.mobileExportEnabled;
+        const embedChunks: KnotesEmbedChunksFn | null = allowExternalEmbedding
+          ? async (texts, model, dim) => {
+              const resp = await this.requireDesktop().call<{
+                cached_count: number;
+                embedded_count: number;
+                items: Array<{ scale: number; vector_b64: string }>;
+              }>("knotes_embed_chunks", { texts, model, dim }, 120_000);
+              return {
+                cachedCount: resp.cached_count,
+                embeddedCount: resp.embedded_count,
+                items: resp.items.map((item) => {
+                  const raw = atob(item.vector_b64);
+                  const bytes = new Int8Array(raw.length);
+                  for (let i = 0; i < raw.length; i++) {
+                    bytes[i] = raw.charCodeAt(i) > 127 ? raw.charCodeAt(i) - 256 : raw.charCodeAt(i);
+                  }
+                  return { vector: bytes, scale: item.scale };
+                }),
+              };
+            }
+          : null;
         new Notice("K_Notes Mobile 패키지를 발행하는 중…");
         void publishVaultToKnotesMobile(this.app, {
+          exporterVersion: this.manifest.version,
           excludeGlobs: this.settings.excludeGlobs,
+          allowExternalEmbedding,
           allowLexicalFallback: true,
+          embedChunks,
         })
           .then((result) => {
             console.info("[knotes-mobile-publish]", result);
@@ -1878,7 +1878,13 @@ export default class VaultSearchPlugin extends Plugin {
             }
             const p = result.preview!;
             const modeLabel =
-              result.vectorMode === "seek-vectors" ? "하이브리드 벡터 포함" : "키워드 전용 폴백";
+              result.vectorMode === "gemini-768"
+                ? `Gemini 768차원 하이브리드 벡터 포함 (캐시 ${result.cachedChunks} · 신규 ${result.embeddedChunks})`
+                : !hasGeminiKey
+                  ? "키워드 전용 폴백 (Gemini API 키 미설정)"
+                  : !this.settings.mobileExportEnabled
+                    ? "키워드 전용 폴백 (외부 임베딩 비활성화)"
+                    : `키워드 전용 폴백 (${result.reason ?? "오류"})`;
             new Notice(
               `발행 완료 (${result.releaseId}) · ${modeLabel} · 대상 ${p.eligibleDocs} (위키 ${p.wikiDocs} · 원본 ${p.sourceDocs}) · 벡터 청크 ${p.vectorChunks}`,
               10000,

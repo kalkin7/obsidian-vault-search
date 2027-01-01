@@ -63,6 +63,7 @@ from .protocol import (
     validate_answer_start_params,
     validate_answer_status_params,
     validate_answer_params,
+    validate_knotes_embed_chunks_params,
     validate_llm_secrets_params,
     validate_mcp_secrets_params,
 )
@@ -422,6 +423,19 @@ class SearchService:
             return self._call_extension_method(method, params)
         if method == "mobile_export_status":
             return self.mobile_exporter.status()
+        if method == "knotes_embed_chunks":
+            try:
+                validated = validate_knotes_embed_chunks_params(params)
+            except ProtocolError as exc:
+                raise ServiceError("ANSWER_INVALID_PARAMS", str(exc)) from exc
+            try:
+                return self.mobile_exporter.embed_knotes_chunks(
+                    validated["texts"],
+                    model=validated["model"],
+                    dim=validated["dim"],
+                )
+            except MobileExportError as exc:
+                raise ServiceError(exc.code, exc.message) from exc
         if method == "export_mobile_snapshot":
             # Runs outside operation_lock so desktop search stays responsive
             # while Gemini embedding HTTP batches are in flight.

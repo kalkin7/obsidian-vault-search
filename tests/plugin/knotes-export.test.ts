@@ -7,11 +7,23 @@ import {
   type ExportInputDoc,
   type PackageWriter,
 } from "../../src/knotes-export/exporter";
-import { verifyAndReadKnotesPackage } from "../../src/knotes-export/reader";
+import {
+  KNOTES_GEMINI_MODEL_ID,
+  KNOTES_GEMINI_MODEL_PROVIDER,
+  KNOTES_GEMINI_TASK_DOCUMENT,
+  KNOTES_GEMINI_TASK_QUERY,
+  KNOTES_GEMINI_VECTOR_DIM,
+  KNOTES_GRANITE_VECTOR_DIM,
+  KNOTES_PINNED_MODEL_FILE,
+  KNOTES_PINNED_MODEL_REPO,
+  KNOTES_PINNED_MODEL_REVISION,
+  resolveManifestModelProfile,
+  verifyAndReadKnotesPackage,
+} from "../../src/knotes-export/reader";
 
-function makeVec(seed: number): Int8Array {
-  const arr = new Int8Array(384);
-  for (let i = 0; i < 384; i++) arr[i] = ((i * 7 + seed) % 100) - 50;
+function makeVec(seed: number, dim = KNOTES_GEMINI_VECTOR_DIM): Int8Array {
+  const arr = new Int8Array(dim);
+  for (let i = 0; i < dim; i++) arr[i] = ((i * 7 + seed) % 100) - 50;
   return arr;
 }
 
@@ -69,10 +81,11 @@ const SAMPLE_DOCS: ExportInputDoc[] = [
   },
 ];
 
-describe("K_Notes Mobile exporter & reader (MOB-02)", () => {
-  it("builds a verified knotes-mobile/1 package minimizing source excerpts and hiding excluded links", () => {
+describe("K_Notes Mobile exporter & reader (Gemini 768d)", () => {
+  it("builds a verified Gemini 768d knotes-mobile/1 package minimizing source excerpts and hiding excluded links", () => {
     const pkg = buildKnotesMobilePackage(SAMPLE_DOCS, {
       releaseId: "rel-001",
+      exporterVersion: "0.1.77",
       excludeGlobs: ["Private/**"],
     });
     const verified = verifyAndReadKnotesPackage(
@@ -80,9 +93,25 @@ describe("K_Notes Mobile exporter & reader (MOB-02)", () => {
       pkg.manifestBytes,
       pkg.files,
     );
+    expect(verified.manifest.model).toEqual({
+      provider: KNOTES_GEMINI_MODEL_PROVIDER,
+      modelId: KNOTES_GEMINI_MODEL_ID,
+      dim: KNOTES_GEMINI_VECTOR_DIM,
+      taskTypeQuery: KNOTES_GEMINI_TASK_QUERY,
+      taskTypeDocument: KNOTES_GEMINI_TASK_DOCUMENT,
+      normalize: true,
+    });
+    expect(verified.manifest.source).toEqual({
+      exporter: "vault-search-gemini",
+      version: "0.1.77",
+      chunkerVersion: 1,
+    });
+    expect(verified.manifest.tokenizerVersion).toBe(2);
     expect(verified.manifest.counts.wiki).toBe(1);
     expect(verified.manifest.counts.docs).toBe(3); // Private excluded
     expect(verified.manifest.counts.vectors).toBe(2);
+    expect(verified.vectors.length).toBe(2 * KNOTES_GEMINI_VECTOR_DIM);
+    expect(verified.scales.length).toBe(2);
     expect(verified.docs.some((d) => d.path.includes("Private"))).toBe(false);
     for (const d of verified.docs) {
       expect("body" in d).toBe(false);
@@ -95,6 +124,86 @@ describe("K_Notes Mobile exporter & reader (MOB-02)", () => {
     expect(verified.links.some((l) => l.status === "excluded" && l.targetDocId === null)).toBe(true);
     // Short memo yields no excerpt (title only)
     expect(buildMinimizedExcerpts("짧은 메모")).toEqual([]);
+  });
+
+  it("supports legacy Granite 384d profile lookup and fails closed on mismatched profiles", () => {
+    expect(
+      resolveManifestModelProfile({
+        provider: KNOTES_GEMINI_MODEL_PROVIDER,
+        modelId: KNOTES_GEMINI_MODEL_ID,
+        dim: KNOTES_GEMINI_VECTOR_DIM,
+        taskTypeQuery: KNOTES_GEMINI_TASK_QUERY,
+        taskTypeDocument: KNOTES_GEMINI_TASK_DOCUMENT,
+        normalize: true,
+      }),
+    ).toEqual({
+      kind: "gemini-api",
+      dim: 768,
+      modelId: "gemini-embedding-001",
+    });
+
+    expect(
+      resolveManifestModelProfile({
+        repo: KNOTES_PINNED_MODEL_REPO,
+        revision: KNOTES_PINNED_MODEL_REVISION,
+        file: KNOTES_PINNED_MODEL_FILE,
+        dim: KNOTES_GRANITE_VECTOR_DIM,
+        pooling: "cls",
+        normalize: true,
+      }),
+    ).toEqual({
+      kind: "legacy-granite",
+      dim: 384,
+      repo: KNOTES_PINNED_MODEL_REPO,
+    });
+
+    // Fail-closed rejections
+    expect(
+      resolveManifestModelProfile({
+        provider: "gemini-api",
+        modelId: "gemini-embedding-001",
+        dim: 384,
+        normalize: true,
+      }),
+    ).toBeNull();
+    expect(
+      resolveManifestModelProfile({
+        provider: "gemini-api",
+        modelId: "other-model",
+        dim: 768,
+        normalize: true,
+      }),
+    ).toBeNull();
+    expect(
+      resolveManifestModelProfile({
+        provider: "unknown",
+        modelId: "gemini-embedding-001",
+        dim: 768,
+        normalize: true,
+      }),
+    ).toBeNull();
+  });
+
+  it("ignores wrong-dimension chunk vectors when building Gemini 768d packages", () => {
+    const pkg = buildKnotesMobilePackage(
+      [
+        {
+          path: "2_Notes/wrong-dim.md",
+          mtime: 1000,
+          size: 50,
+          content: "잘못된 차원 벡터 무시 테스트",
+          chunks: [{ heading: "본문", startLine: 1, endLine: 1, vector: makeVec(1, 384), scale: 0.01 }],
+        },
+      ],
+      { releaseId: "rel-wrong-dim" },
+    );
+    const verified = verifyAndReadKnotesPackage(
+      pkg.currentJsonBytes,
+      pkg.manifestBytes,
+      pkg.files,
+    );
+    expect(verified.manifest.counts.vectors).toBe(0);
+    expect(verified.chunks[0].vectorRow).toBeNull();
   });
 
   it("rejects mock all-zero SHA-256 manifests and bad releaseIds", () => {
