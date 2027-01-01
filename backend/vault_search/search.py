@@ -1,18 +1,91 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 import sqlite3
-from collections import defaultdict
+import unicodedata
+from collections import Counter, defaultdict
 from collections.abc import Mapping
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .config import SearchConfig
+from .document_fields import normalize_nav_key
 from .index_metadata import validate_index_files
 from .model_manager import ModelManager
 from .tokenizer import tokenize
 from .wiki_expansion import expand_wiki_sources
 
 FILE_FIELD_WEIGHTS = (10.0, 7.0, 8.0, 3.0, 2.0)
+
+# Structured key:value query clause (supports Korean keys, hyphenated IDs, quoted values)
+_FIELD_CLAUSE_RE = re.compile(
+    r"([0-9A-Za-z가-힣_-]+)\s*:\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s]+))"
+)
+
+# BM25F unified lexical parameters (field weights + length normalization)
+_BM25F_K1 = 1.2
+_BM25F_RRF_WEIGHT = 2.0
+_BM25F_FIELD_WEIGHTS: dict[str, float] = {
+    "basename": 5.5,
+    "alias": 5.0,
+    "heading": 3.0,
+    "property": 2.5,
+    "directory": 1.2,
+    "tag": 1.2,
+    "body": 1.0,
+}
+_BM25F_FIELD_B: dict[str, float] = {
+    "basename": 0.4,
+    "alias": 0.4,
+    "heading": 0.5,
+    "property": 0.3,
+    "directory": 0.5,
+    "tag": 0.3,
+    "body": 0.75,
+}
+
+# Navigation exact-match RRF boost (high precision: exact title, alias, or key:value property)
+_NAV_RRF_WEIGHT = 4.0
+_NAV_EXACT_SCORE_BONUS = 0.08
+_NAV_PROPERTY_EXACT_BONUS = 0.06
+_NAV_PROPERTY_PARTIAL_BONUS = 0.03
+
+
+def parse_query_field_clauses(query: str) -> list[tuple[str, str]]:
+    """Extract normalized `(key, value)` pairs from `key:value` query expressions."""
+    clauses: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(raw_k: str, raw_v: str) -> None:
+        k = normalize_nav_key(raw_k)
+        v = normalize_nav_key(raw_v)
+        if k and v and (k, v) not in seen:
+            seen.add((k, v))
+            clauses.append((k, v))
+
+    stripped = query.strip()
+    if ":" not in stripped:
+        return []
+    # Full single-colon form handles multi-word Korean property values (e.g. `업체: 가람 산업`)
+    if stripped.count(":") == 1:
+        left, right = stripped.split(":", 1)
+        left = left.strip()
+        right = right.strip().strip("\"'")
+        if left and right and len(left) <= 32 and " " not in left:
+            _add(left, right)
+    for match in _FIELD_CLAUSE_RE.finditer(stripped):
+        val = match.group(2) or match.group(3) or match.group(4) or ""
+        _add(match.group(1), val)
+    return clauses
+
+
+def _has_sqlite_table(connection: sqlite3.Connection, table_name: str) -> bool:
+    row = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table_name,)
+    ).fetchone()
+    return row is not None
 
 
 def weighted_rrf(
@@ -89,6 +162,10 @@ class SearchEngine:
         self.config = config
         self.model = model
         self.kiwi = kiwi
+        self._nav_cache_key: tuple[str, int, int] | None = None
+        self._nav_cache_rows: list[tuple[str, str, str, tuple[str, ...], dict[str, tuple[str, ...]]]] = []
+        self._avg_stats_key: tuple[str, int, int] | None = None
+        self._avg_stats: tuple[int, float, float, float, float, float, float, float] | None = None
 
     def search(
         self,
@@ -163,21 +240,66 @@ class SearchEngine:
                 keys = keys[0]
             vector_ids = [int(key) for key in keys]
 
-            channels: list[tuple[str, list[int], float]] = [
-                ("body", bm25_ids, 1.0),
-                ("heading", heading_ids, 1.0),
-            ]
             if self.config.title_rrf_weight > 0:
                 vector_ids = _coalesce_file_candidates(connection, file_ids, vector_ids)
-                channels.append(("file", file_ids, self.config.title_rrf_weight))
             vector_rank = {
                 chunk_id: rank
                 for rank, chunk_id in enumerate(dict.fromkeys(vector_ids), 1)
             }
+
+            bm25f_candidates = list(
+                dict.fromkeys([*bm25_ids, *heading_ids, *file_ids, *vector_ids])
+            )
+            bm25f_ids = self._bm25f_rank(connection, query_tokens, bm25f_candidates)
+            bm25f_rank = {chunk_id: rank for rank, chunk_id in enumerate(bm25f_ids, 1)}
+
+            channels: list[tuple[str, list[int], float]] = []
+            if bm25f_ids:
+                channels.append(("bm25f", bm25f_ids, _BM25F_RRF_WEIGHT))
+            else:
+                channels.append(("body", bm25_ids, 1.0))
+                channels.append(("heading", heading_ids, 1.0))
+                if self.config.title_rrf_weight > 0:
+                    channels.append(("file", file_ids, self.config.title_rrf_weight))
             channels.append(("vector", vector_ids, 1.0))
+
+            # Exact navigation match channel (title / stem / alias / Korean key:value property)
+            nav_hits = self._nav_match_files(connection, query)
+            nav_ids = _file_candidate_ids(
+                connection,
+                [(fp, score) for fp, score, _kind in nav_hits],
+                [*bm25_ids, *heading_ids],
+            )
+            nav_kind_by_chunk: dict[int, str] = {}
+            if nav_ids:
+                nav_kind_by_file = {fp: kind for fp, _score, kind in nav_hits}
+                placeholders = ",".join("?" for _ in nav_ids)
+                for cid, fp in connection.execute(
+                    f"SELECT id, file_path FROM chunks WHERE id IN ({placeholders})",
+                    nav_ids,
+                ).fetchall():
+                    kind = nav_kind_by_file.get(str(fp))
+                    if kind:
+                        nav_kind_by_chunk[int(cid)] = kind
+                channels.append(("nav", nav_ids, _NAV_RRF_WEIGHT))
+
             ranked, sources = weighted_rrf(channels, self.config.rrf_k)
             if not ranked:
                 return SearchOutcome([], 0, int(top_k or self.config.final_top_k), 0)
+
+            # Apply calibrated bonus for unambiguous exact stem/title/alias/property hits
+            if nav_kind_by_chunk:
+                boosted: list[tuple[int, float]] = []
+                for cid, score in ranked:
+                    kind = nav_kind_by_chunk.get(cid)
+                    if kind == "exact":
+                        score += _NAV_EXACT_SCORE_BONUS
+                    elif kind == "prop_exact":
+                        score += _NAV_PROPERTY_EXACT_BONUS
+                    elif kind == "prop_partial":
+                        score += _NAV_PROPERTY_PARTIAL_BONUS
+                    boosted.append((cid, score))
+                ranked = sorted(boosted, key=lambda item: (-item[1], item[0]))
 
             candidate_ids = [chunk_id for chunk_id, _score in ranked]
             placeholders = ",".join("?" for _ in candidate_ids)
@@ -212,18 +334,29 @@ class SearchEngine:
                 }
                 if verbose:
                     result_channels = set(sources.get(chunk_id, set()))
+                    if chunk_id in bm25_rank:
+                        result_channels.add("body")
+                    if chunk_id in heading_rank:
+                        result_channels.add("heading")
+                    if chunk_id in file_rank and self.config.title_rrf_weight > 0:
+                        result_channels.add("file")
                     if "file" in result_channels:
                         result_channels.add("title")
                     entry["channels"] = sorted(result_channels)
                     entry["query_tokens"] = query_tokens
                     entry["match_mode"] = match_mode
                     entry["bm25_rank"] = bm25_rank.get(chunk_id, -1)
+                    entry["bm25f_rank"] = bm25f_rank.get(chunk_id, -1)
                     entry["body_rank"] = bm25_rank.get(chunk_id, -1)
                     entry["heading_rank"] = heading_rank.get(chunk_id, -1)
                     entry["file_rank"] = file_rank.get(chunk_id, -1)
                     entry["vector_rank"] = vector_rank.get(chunk_id, -1)
                     entry["title_rank"] = file_rank.get(chunk_id, -1)
                     contributions: dict[str, float] = {}
+                    if chunk_id in bm25f_rank:
+                        contributions["bm25f"] = round(
+                            _BM25F_RRF_WEIGHT / (self.config.rrf_k + bm25f_rank[chunk_id]), 6
+                        )
                     if chunk_id in bm25_rank:
                         contributions["body"] = round(
                             1.0 / (self.config.rrf_k + bm25_rank[chunk_id]), 6
@@ -367,6 +500,257 @@ class SearchEngine:
             return [(str(row[0]), float(row[1])) for row in rows]
         except sqlite3.Error:
             return []
+
+    def _load_nav_cache(
+        self, connection: sqlite3.Connection
+    ) -> list[tuple[str, str, str, tuple[str, ...], dict[str, tuple[str, ...]]]]:
+        try:
+            stat = self.config.db_path.stat()
+            cache_key = (str(self.config.db_path), stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            cache_key = None
+        if cache_key is not None and cache_key == self._nav_cache_key:
+            return self._nav_cache_rows
+
+        rows: list[tuple[str, str, str, tuple[str, ...], dict[str, tuple[str, ...]]]] = []
+        if _has_sqlite_table(connection, "file_nav_meta"):
+            for fp, stem_norm, title_norm, aliases_json, props_json in connection.execute(
+                "SELECT file_path, stem_norm, title_norm, aliases_json, props_json FROM file_nav_meta"
+            ).fetchall():
+                try:
+                    raw_aliases = json.loads(str(aliases_json))
+                    aliases = tuple(str(a) for a in raw_aliases) if isinstance(raw_aliases, list) else ()
+                except ValueError:
+                    aliases = ()
+                try:
+                    raw_props = json.loads(str(props_json))
+                    props = (
+                        {
+                            str(k): tuple(str(x) for x in v)
+                            for k, v in raw_props.items()
+                            if isinstance(v, list)
+                        }
+                        if isinstance(raw_props, dict)
+                        else {}
+                    )
+                except ValueError:
+                    props = {}
+                rows.append((str(fp), str(stem_norm), str(title_norm), aliases, props))
+        else:
+            for (fp,) in connection.execute("SELECT file_path FROM file_fields").fetchall():
+                fp_s = str(fp)
+                rows.append((fp_s, normalize_nav_key(PurePosixPath(fp_s).stem), "", (), {}))
+
+        if cache_key is not None:
+            self._nav_cache_key = cache_key
+            self._nav_cache_rows = rows
+        return rows
+
+    def _nav_match_files(
+        self, connection: sqlite3.Connection, query: str
+    ) -> list[tuple[str, float, str]]:
+        """Match exact normalized stem, title, alias, and `key:value` property clauses."""
+        q_norm = normalize_nav_key(query)
+        clauses = parse_query_field_clauses(query)
+        if not q_norm and not clauses:
+            return []
+
+        nav_rows = self._load_nav_cache(connection)
+        matches: list[tuple[str, float, str]] = []
+        for fp, stem_norm, title_norm, aliases, props in nav_rows:
+            best_score = 0.0
+            best_kind = ""
+
+            if len(q_norm) >= 2:
+                if stem_norm and stem_norm == q_norm:
+                    best_score = 2.0
+                    best_kind = "exact"
+                elif title_norm and title_norm == q_norm:
+                    best_score = 1.95
+                    best_kind = "exact"
+                elif any(a == q_norm for a in aliases):
+                    best_score = 1.90
+                    best_kind = "exact"
+
+            if clauses and props:
+                all_exact = True
+                all_hit = True
+                clause_score = 0.0
+                for k_norm, v_norm in clauses:
+                    vals = props.get(k_norm)
+                    if not vals:
+                        all_exact = False
+                        all_hit = False
+                        break
+                    if any(v == v_norm for v in vals):
+                        clause_score += 2.0
+                    elif len(v_norm) >= 2 and any(v_norm in v for v in vals):
+                        all_exact = False
+                        clause_score += 1.4
+                    else:
+                        all_exact = False
+                        all_hit = False
+                        break
+                if all_hit:
+                    prop_kind = "prop_exact" if all_exact else "prop_partial"
+                    prop_score = clause_score / len(clauses)
+                    if prop_score > best_score:
+                        best_score = prop_score
+                        best_kind = prop_kind
+
+            if best_score > 0.0:
+                matches.append((fp, best_score, best_kind))
+
+        matches.sort(key=lambda item: (-item[1], item[0]))
+        return matches[: self.config.bm25_top_k]
+
+    def _get_bm25f_avg_stats(
+        self, connection: sqlite3.Connection
+    ) -> tuple[int, float, float, float, float, float, float, float]:
+        try:
+            stat = self.config.db_path.stat()
+            cache_key = (str(self.config.db_path), stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            cache_key = None
+        if cache_key is not None and cache_key == self._avg_stats_key and self._avg_stats is not None:
+            return self._avg_stats
+
+        n_chunks = int(connection.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]) or 1
+        avg_body = float(connection.execute("SELECT AVG(LENGTH(tokens)) FROM chunks_fts").fetchone()[0] or 100.0)
+        avg_head = float(connection.execute("SELECT AVG(LENGTH(heading_tokens)) FROM chunk_headings_fts").fetchone()[0] or 20.0)
+        avg_base = float(connection.execute("SELECT AVG(LENGTH(basename_tokens)) FROM file_fields").fetchone()[0] or 20.0)
+        avg_dir = float(connection.execute("SELECT AVG(LENGTH(directory_tokens)) FROM file_fields").fetchone()[0] or 20.0)
+        avg_alias = float(connection.execute("SELECT AVG(LENGTH(alias_tokens)) FROM file_fields").fetchone()[0] or 5.0)
+        avg_tag = float(connection.execute("SELECT AVG(LENGTH(tag_tokens)) FROM file_fields").fetchone()[0] or 5.0)
+        avg_prop = float(connection.execute("SELECT AVG(LENGTH(property_tokens)) FROM file_fields").fetchone()[0] or 20.0)
+        stats = (n_chunks, avg_body, avg_head, avg_base, avg_dir, avg_alias, avg_tag, avg_prop)
+        if cache_key is not None:
+            self._avg_stats_key = cache_key
+            self._avg_stats = stats
+        return stats
+
+    def _bm25f_rank(
+        self,
+        connection: sqlite3.Connection,
+        query_tokens: list[str],
+        candidate_ids: list[int],
+    ) -> list[int]:
+        """Unified BM25F scoring: combines length-normalized weighted field TFs, then saturates once per IDF."""
+        if not candidate_ids or not query_tokens:
+            return []
+        q_terms = list(dict.fromkeys(query_tokens))
+        (
+            n_chunks,
+            avg_body,
+            avg_head,
+            avg_base,
+            avg_dir,
+            avg_alias,
+            avg_tag,
+            avg_prop,
+        ) = self._get_bm25f_avg_stats(connection)
+
+        placeholders = ",".join("?" for _ in candidate_ids)
+        rows = connection.execute(
+            f"SELECT c.id, c.file_path, f.tokens, h.heading_tokens "
+            f"FROM chunks c "
+            f"LEFT JOIN chunks_fts f ON f.rowid = c.id "
+            f"LEFT JOIN chunk_headings_fts h ON h.rowid = c.id "
+            f"WHERE c.id IN ({placeholders})",
+            candidate_ids,
+        ).fetchall()
+        if not rows:
+            return []
+
+        file_paths = list({str(r[1]) for r in rows})
+        f_placeholders = ",".join("?" for _ in file_paths)
+        field_map: dict[str, tuple[str, str, str, str, str]] = {}
+        for fp, bt, dt, at, tt, pt in connection.execute(
+            f"SELECT file_path, basename_tokens, directory_tokens, alias_tokens, "
+            f"tag_tokens, property_tokens FROM file_fields "
+            f"WHERE file_path IN ({f_placeholders})",
+            file_paths,
+        ).fetchall():
+            field_map[str(fp)] = (str(bt), str(dt), str(at), str(tt), str(pt))
+
+        df_map: dict[str, int] = {}
+        for term in q_terms:
+            esc = term.replace('"', '""')
+            try:
+                df = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM chunks_fts WHERE tokens MATCH ?",
+                        (f'"{esc}"',),
+                    ).fetchone()[0]
+                )
+            except sqlite3.Error:
+                df = 0
+            df_map[term] = df
+
+        w_body = _BM25F_FIELD_WEIGHTS["body"]
+        w_head = _BM25F_FIELD_WEIGHTS["heading"]
+        w_base = _BM25F_FIELD_WEIGHTS["basename"]
+        w_dir = _BM25F_FIELD_WEIGHTS["directory"]
+        w_alias = _BM25F_FIELD_WEIGHTS["alias"]
+        w_tag = _BM25F_FIELD_WEIGHTS["tag"]
+        w_prop = _BM25F_FIELD_WEIGHTS["property"]
+        # Honor title_rrf_weight=0 when callers explicitly disable file-level weighting
+        if self.config.title_rrf_weight <= 0:
+            w_base = w_dir = w_alias = w_tag = w_prop = 0.0
+
+        b_body = _BM25F_FIELD_B["body"]
+        b_head = _BM25F_FIELD_B["heading"]
+        b_base = _BM25F_FIELD_B["basename"]
+        b_dir = _BM25F_FIELD_B["directory"]
+        b_alias = _BM25F_FIELD_B["alias"]
+        b_tag = _BM25F_FIELD_B["tag"]
+        b_prop = _BM25F_FIELD_B["property"]
+
+        def _norm(raw_len: int, avg_len: float, b: float) -> float:
+            return 1.0 - b + b * (raw_len / max(avg_len, 1.0))
+
+        scored: list[tuple[int, float]] = []
+        for cid, fp, body_raw, head_raw in rows:
+            bt, dt, at, tt, pt = field_map.get(str(fp), ("", "", "", "", ""))
+            body_s = str(body_raw or "")
+            head_s = str(head_raw or "")
+
+            c_body = Counter(body_s.split())
+            c_head = Counter(head_s.split())
+            c_base = Counter(bt.split()) if w_base else Counter()
+            c_dir = Counter(dt.split()) if w_dir else Counter()
+            c_alias = Counter(at.split()) if w_alias else Counter()
+            c_tag = Counter(tt.split()) if w_tag else Counter()
+            c_prop = Counter(pt.split()) if w_prop else Counter()
+
+            n_body = _norm(len(body_s), avg_body, b_body)
+            n_head = _norm(len(head_s), avg_head, b_head)
+            n_base = _norm(len(bt), avg_base, b_base)
+            n_dir = _norm(len(dt), avg_dir, b_dir)
+            n_alias = _norm(len(at), avg_alias, b_alias)
+            n_tag = _norm(len(tt), avg_tag, b_tag)
+            n_prop = _norm(len(pt), avg_prop, b_prop)
+
+            total = 0.0
+            for term in q_terms:
+                tf = (
+                    w_body * c_body[term] / n_body
+                    + w_head * c_head[term] / n_head
+                    + (w_base * c_base[term] / n_base if w_base else 0.0)
+                    + (w_dir * c_dir[term] / n_dir if w_dir else 0.0)
+                    + (w_alias * c_alias[term] / n_alias if w_alias else 0.0)
+                    + (w_tag * c_tag[term] / n_tag if w_tag else 0.0)
+                    + (w_prop * c_prop[term] / n_prop if w_prop else 0.0)
+                )
+                if tf > 0.0:
+                    df = df_map[term]
+                    idf = math.log((n_chunks - df + 0.5) / (df + 0.5) + 1.0)
+                    total += idf * (tf / (_BM25F_K1 + tf))
+            if total > 0.0:
+                scored.append((int(cid), total))
+
+        scored.sort(key=lambda item: (-item[1], item[0]))
+        return [cid for cid, _score in scored]
 
 
 def _file_candidate_ids(

@@ -29,10 +29,11 @@ from .database import (
     read_index_metadata,
     state_schema_problems,
     upsert_file_fields,
+    upsert_file_nav_meta,
     upsert_file_state,
     write_index_metadata,
 )
-from .document_fields import extract_file_fields, heading_tokens
+from .document_fields import extract_file_fields, extract_file_nav_meta, heading_tokens
 from .errors import (
     ServiceError,  # pyright: ignore[reportMissingImports] — resolves fine (verified via basedpyright CLI); stale LSP module map
 )
@@ -192,6 +193,7 @@ class IndexManager:
             ensure_lexical_schema(connection)
             _ = connection.execute("DELETE FROM file_fields_fts")
             _ = connection.execute("DELETE FROM file_fields")
+            _ = connection.execute("DELETE FROM file_nav_meta")
             _ = connection.execute("DELETE FROM chunk_headings_fts")
             for relative in rows:
                 target = resolve_inside_vault(self.config.vault_path, relative)
@@ -209,6 +211,15 @@ class IndexManager:
                     fields.aliases,
                     fields.tags,
                     fields.properties,
+                )
+                nav = extract_file_nav_meta(relative, text)
+                upsert_file_nav_meta(
+                    connection,
+                    relative,
+                    nav.stem_norm,
+                    nav.title_norm,
+                    nav.aliases,
+                    nav.properties,
                 )
             chunk_rows = connection.execute(
                 "SELECT id, content, heading_path FROM chunks ORDER BY id"
@@ -357,6 +368,15 @@ class IndexManager:
                     fields.aliases,
                     fields.tags,
                     fields.properties,
+                )
+                nav = extract_file_nav_meta(relative, text)
+                upsert_file_nav_meta(
+                    connection,
+                    relative,
+                    nav.stem_norm,
+                    nav.title_norm,
+                    nav.aliases,
+                    nav.properties,
                 )
                 if number % 100 == 0:
                     connection.commit()
@@ -750,6 +770,15 @@ class IndexManager:
                         fields.aliases,
                         fields.tags,
                         fields.properties,
+                    )
+                    nav = extract_file_nav_meta(relative, text)
+                    upsert_file_nav_meta(
+                        connection,
+                        relative,
+                        nav.stem_norm,
+                        nav.title_norm,
+                        nav.aliases,
+                        nav.properties,
                     )
                 connection.commit()
             finally:

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
@@ -27,6 +29,79 @@ class FileFields:
     aliases: list[str]
     tags: list[str]
     properties: list[str]
+
+
+@dataclass(frozen=True, slots=True)
+class FileNavMeta:
+    stem_norm: str
+    title_norm: str
+    aliases: list[str]
+    properties: dict[str, list[str]]
+
+
+_NAV_STRIP_RE = re.compile(r"[\s_\-]+")
+
+
+def normalize_nav_key(text: str) -> str:
+    """Normalize text for exact/unspaced navigation matching (NFC, casefold, no separators)."""
+    if not text:
+        return ""
+    return _NAV_STRIP_RE.sub("", unicodedata.normalize("NFC", str(text)).casefold())
+
+
+def extract_file_nav_meta(file_path: str, text: str) -> FileNavMeta:
+    """Extract normalized exact-match metadata (stem, title, aliases, key:value properties)."""
+    path = PurePosixPath(file_path)
+    stem_norm = normalize_nav_key(path.stem)
+    metadata, _body = _frontmatter(file_path, text)
+
+    title_raw = ""
+    raw_aliases: list[str] = []
+    props: dict[str, list[str]] = {}
+
+    for raw_key, raw_value in metadata.items():
+        key_str = str(raw_key)
+        lowered = key_str.casefold()
+        if lowered in MACHINERY_KEYS:
+            continue
+        if lowered in {"title", "name"} and not title_raw:
+            vals = _scalar_values(raw_value)
+            if vals:
+                title_raw = vals[0]
+        if lowered in {"alias", "aliases"}:
+            raw_aliases.extend(_scalar_values(raw_value))
+        k_norm = normalize_nav_key(key_str)
+        if not k_norm:
+            continue
+        norm_vals: list[str] = []
+        seen_vals: set[str] = set()
+        for val in _scalar_values(raw_value):
+            v_norm = normalize_nav_key(val)
+            if v_norm and v_norm not in seen_vals:
+                seen_vals.add(v_norm)
+                norm_vals.append(v_norm)
+                if len(norm_vals) >= 32:
+                    break
+        if norm_vals:
+            existing = props.setdefault(k_norm, [])
+            for nv in norm_vals:
+                if nv not in existing and len(existing) < 32:
+                    existing.append(nv)
+
+    aliases_norm: list[str] = []
+    seen_alias: set[str] = set()
+    for a in _bounded_dedupe(raw_aliases):
+        a_norm = normalize_nav_key(a)
+        if a_norm and a_norm not in seen_alias:
+            seen_alias.add(a_norm)
+            aliases_norm.append(a_norm)
+
+    return FileNavMeta(
+        stem_norm=stem_norm,
+        title_norm=normalize_nav_key(title_raw),
+        aliases=aliases_norm,
+        properties=props,
+    )
 
 
 def extract_file_fields(file_path: str, text: str, kiwi: Any) -> FileFields:

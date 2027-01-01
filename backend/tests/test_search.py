@@ -249,6 +249,101 @@ def test_file_fields_extract_path_alias_tags_and_properties():
     assert "secret" not in fields.properties and "style" not in fields.properties
 
 
+def test_exact_nav_title_alias_and_korean_property_matching(tmp_path: Path):
+    from vault_search.database import upsert_file_nav_meta
+    from vault_search.document_fields import extract_file_nav_meta
+    from vault_search.search import parse_query_field_clauses
+
+    assert parse_query_field_clauses("접수번호: 2026-104") == [("접수번호", "2026104")]
+    assert parse_query_field_clauses("업체: 가람 산업") == [("업체", "가람산업"), ("업체", "가람")]
+
+    cfg = config(tmp_path, vector_top_k=5, bm25_top_k=30, final_top_k=10)
+    connection = init_db(cfg.db_path)
+    try:
+        id_wiki = insert_chunk(connection, "8_Wiki/summary.md", 0, "민원 처리 절차 안내 접수번호 요약", ["민원", "처리", "절차", "접수번호"])
+        id_alias = insert_chunk(connection, "8_Wiki/entity.md", 0, "업체 설명 본문", ["업체", "설명"])
+        id_prop = insert_chunk(connection, "2_Notes/case.md", 0, "현장 점검 메모", ["현장", "점검"])
+        for fp, txt in [
+            ("8_Wiki/summary.md", "---\ntitle: 민원 처리 절차 안내\n---\n본문"),
+            ("8_Wiki/entity.md", "---\naliases: [한글별칭]\n---\n본문"),
+            ("2_Notes/case.md", "---\n접수번호: 2026-104\n업체: 가람 산업\n---\n현장 점검 메모"),
+        ]:
+            nav = extract_file_nav_meta(fp, txt)
+            upsert_file_nav_meta(connection, fp, nav.stem_norm, nav.title_norm, nav.aliases, nav.properties)
+            upsert_file_fields(connection, fp, [], [], [], [], [])
+            upsert_file_state(connection, fp, "h", 1, 0, 0)
+        connection.commit()
+    finally:
+        connection.close()
+
+    model = ModelManager(cfg)
+    model.load()
+    vector_index = _build_usearch(
+        cfg, model, [id_wiki, id_alias, id_prop],
+        ["민원 처리 절차 안내", "업체 설명 본문", "현장 점검 메모"],
+    )
+    metadata = build_metadata(cfg, model.dimension, cfg.vector_path, len(vector_index), None)
+    write_metadata(cfg.metadata_path, metadata)
+    connection = sqlite3.connect(str(cfg.db_path))
+    try:
+        write_index_metadata(connection, metadata)
+        connection.commit()
+    finally:
+        connection.close()
+
+    engine = SearchEngine(cfg, model, None)  # type: ignore[arg-type]
+
+    # Exact Korean alias match surfaces rank 1
+    res_alias = engine.search("한글별칭", top_k=5)
+    assert res_alias[0]["file_path"] == "8_Wiki/entity.md"
+
+    # Unspaced exact title match surfaces rank 1
+    res_title = engine.search("민원처리절차안내", top_k=5)
+    assert res_title[0]["file_path"] == "8_Wiki/summary.md"
+
+    # Korean key:value property match surfaces rank 1
+    res_prop = engine.search("접수번호: 2026-104", top_k=5)
+    assert res_prop[0]["file_path"] == "2_Notes/case.md"
+
+
+def test_bm25f_ranks_multi_term_match_above_partial_match(tmp_path: Path):
+    cfg = config(tmp_path, vector_top_k=5, bm25_top_k=30, final_top_k=10)
+    connection = init_db(cfg.db_path)
+    try:
+        id_partial = insert_chunk(connection, "partial.md", 0, "법령 기준 확인", ["법령", "기준"])
+        id_full = insert_chunk(
+            connection, "full.md", 0, "법령 기준 과태료 납부 기한 산정",
+            ["법령", "기준", "과태료", "납부", "기한", "산정"],
+        )
+        upsert_file_fields(connection, "partial.md", ["partial"], [], [], [], [])
+        upsert_file_fields(connection, "full.md", ["full"], [], [], [], [])
+        upsert_file_state(connection, "partial.md", "h1", 1, 0, 0)
+        upsert_file_state(connection, "full.md", "h2", 1, 0, 0)
+        connection.commit()
+    finally:
+        connection.close()
+
+    model = ModelManager(cfg)
+    model.load()
+    vector_index = _build_usearch(
+        cfg, model, [id_partial, id_full],
+        ["법령 기준 확인", "법령 기준 과태료 납부 기한 산정"],
+    )
+    metadata = build_metadata(cfg, model.dimension, cfg.vector_path, len(vector_index), None)
+    write_metadata(cfg.metadata_path, metadata)
+    connection = sqlite3.connect(str(cfg.db_path))
+    try:
+        write_index_metadata(connection, metadata)
+        connection.commit()
+    finally:
+        connection.close()
+
+    engine = SearchEngine(cfg, model, None)  # type: ignore[arg-type]
+    results = engine.search("법령 기준 과태료 납부 기한 산정", top_k=5, verbose=True)
+    assert results[0]["file_path"] == "full.md"
+    assert results[0]["bm25f_rank"] == 1
+
+
 def test_title_channel_can_add_file_outside_body_vector(tmp_path: Path):
     cfg = config(tmp_path, vector_top_k=1, bm25_top_k=30, final_top_k=10)
     connection = init_db(cfg.db_path)
@@ -290,7 +385,9 @@ def test_title_channel_can_add_file_outside_body_vector(tmp_path: Path):
     paths = [item["file_path"] for item in results_on]
     assert "title-only.md" in paths
     entry = next(item for item in results_on if item["file_path"] == "title-only.md")
-    assert entry["channels"] == ["file", "title"]
+    assert "file" in entry["channels"]
+    assert "title" in entry["channels"]
+    assert "bm25f" in entry["channels"]
     assert entry["file_rank"] >= 1
     assert entry["query_tokens"] == ["타이틀검색어"]
     assert entry["match_mode"] == "any"

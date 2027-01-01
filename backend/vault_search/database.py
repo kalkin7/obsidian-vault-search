@@ -45,6 +45,13 @@ def init_db(path: Path) -> sqlite3.Connection:
             tag_tokens TEXT NOT NULL,
             property_tokens TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS file_nav_meta (
+            file_path TEXT PRIMARY KEY,
+            stem_norm TEXT NOT NULL,
+            title_norm TEXT NOT NULL,
+            aliases_json TEXT NOT NULL,
+            props_json TEXT NOT NULL
+        );
         CREATE VIRTUAL TABLE IF NOT EXISTS file_fields_fts USING fts5(
             basename_tokens, directory_tokens, alias_tokens, tag_tokens, property_tokens,
             tokenize='ascii'
@@ -82,6 +89,13 @@ def ensure_lexical_schema(connection: sqlite3.Connection) -> None:
             alias_tokens TEXT NOT NULL,
             tag_tokens TEXT NOT NULL,
             property_tokens TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS file_nav_meta (
+            file_path TEXT PRIMARY KEY,
+            stem_norm TEXT NOT NULL,
+            title_norm TEXT NOT NULL,
+            aliases_json TEXT NOT NULL,
+            props_json TEXT NOT NULL
         );
         CREATE VIRTUAL TABLE IF NOT EXISTS file_fields_fts USING fts5(
             basename_tokens, directory_tokens, alias_tokens, tag_tokens, property_tokens,
@@ -240,6 +254,35 @@ def upsert_file_fields(connection: sqlite3.Connection, file_path: str,
         " tag_tokens, property_tokens) VALUES (?, ?, ?, ?, ?, ?)", (row_id, *values))
 
 
+def upsert_file_nav_meta(
+    connection: sqlite3.Connection,
+    file_path: str,
+    stem_norm: str,
+    title_norm: str,
+    aliases: list[str],
+    properties: dict[str, list[str]],
+) -> None:
+    connection.execute(
+        "INSERT OR REPLACE INTO file_nav_meta "
+        "(file_path, stem_norm, title_norm, aliases_json, props_json) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (
+            file_path,
+            stem_norm,
+            title_norm,
+            json.dumps(aliases, ensure_ascii=False),
+            json.dumps(properties, ensure_ascii=False),
+        ),
+    )
+
+
+def _has_table(connection: sqlite3.Connection, table_name: str) -> bool:
+    row = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table_name,)
+    ).fetchone()
+    return row is not None
+
+
 _SQLITE_IN_CHUNK = 500
 
 
@@ -284,11 +327,16 @@ def delete_files(connection: sqlite3.Connection, file_paths: list[str]) -> list[
         connection.execute(
             f"DELETE FROM file_fields_fts WHERE rowid IN ({ids})", batch
         )
+    has_nav = _has_table(connection, "file_nav_meta")
     for batch in _chunks(file_paths):
         placeholders = ",".join("?" for _ in batch)
         connection.execute(
             f"DELETE FROM file_fields WHERE file_path IN ({placeholders})", batch
         )
+        if has_nav:
+            connection.execute(
+                f"DELETE FROM file_nav_meta WHERE file_path IN ({placeholders})", batch
+            )
         connection.execute(
             f"DELETE FROM file_state WHERE file_path IN ({placeholders})", batch
         )
