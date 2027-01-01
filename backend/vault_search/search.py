@@ -50,7 +50,36 @@ _BM25F_FIELD_B: dict[str, float] = {
 _NAV_RRF_WEIGHT = 4.0
 _NAV_EXACT_SCORE_BONUS = 0.08
 _NAV_PROPERTY_EXACT_BONUS = 0.06
+_NAV_FUZZY_EXACT_BONUS = 0.045
+_NAV_SUBSTRING_BONUS = 0.025
 _NAV_PROPERTY_PARTIAL_BONUS = 0.03
+
+
+def _is_edit_distance_one(a: str, b: str) -> bool:
+    """Return True iff Levenshtein distance between `a` and `b` is exactly 1."""
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1 or a == b:
+        return False
+    if la == lb:
+        diffs = 0
+        for ca, cb in zip(a, b):
+            if ca != cb:
+                diffs += 1
+                if diffs > 1:
+                    return False
+        return diffs == 1
+    short, long = (a, b) if la < lb else (b, a)
+    i = j = diffs = 0
+    while i < len(short) and j < len(long):
+        if short[i] == long[j]:
+            i += 1
+            j += 1
+        else:
+            diffs += 1
+            j += 1
+            if diffs > 1:
+                return False
+    return True
 
 
 def parse_query_field_clauses(query: str) -> list[tuple[str, str]]:
@@ -166,6 +195,8 @@ class SearchEngine:
         self._nav_cache_rows: list[tuple[str, str, str, tuple[str, ...], dict[str, tuple[str, ...]]]] = []
         self._avg_stats_key: tuple[str, int, int] | None = None
         self._avg_stats: tuple[int, float, float, float, float, float, float, float] | None = None
+        self._vocab_cache_key: tuple[str, int, int] | None = None
+        self._vocab_cache: tuple[str, ...] = ()
 
     def search(
         self,
@@ -213,15 +244,24 @@ class SearchEngine:
         try:
             bm25_results = self._bm25(connection, query_tokens, match_mode)
             bm25_ids = [row[0] for row in bm25_results]
+            effective_query_tokens = query_tokens
+            if not bm25_ids and match_mode != "phrase":
+                rescued_tokens = self._fuzzy_expand_tokens(connection, query_tokens)
+                if rescued_tokens != query_tokens:
+                    rescued_results = self._bm25(connection, rescued_tokens, "any")
+                    if rescued_results:
+                        bm25_results = rescued_results
+                        bm25_ids = [row[0] for row in bm25_results]
+                        effective_query_tokens = rescued_tokens
             bm25_rank = {chunk_id: rank for rank, chunk_id in enumerate(bm25_ids, 1)}
 
-            heading_results = self._heading_rows(connection, query_tokens, match_mode)
+            heading_results = self._heading_rows(connection, effective_query_tokens, match_mode)
             heading_ids = [row[0] for row in heading_results]
             heading_rank = {
                 chunk_id: rank for rank, chunk_id in enumerate(heading_ids, 1)
             }
 
-            file_rows = self._file_rows(connection, query_tokens, match_mode)
+            file_rows = self._file_rows(connection, effective_query_tokens, match_mode)
             file_ids = _file_candidate_ids(
                 connection, file_rows, [*bm25_ids, *heading_ids]
             )
@@ -250,7 +290,7 @@ class SearchEngine:
             bm25f_candidates = list(
                 dict.fromkeys([*bm25_ids, *heading_ids, *file_ids, *vector_ids])
             )
-            bm25f_ids = self._bm25f_rank(connection, query_tokens, bm25f_candidates)
+            bm25f_ids = self._bm25f_rank(connection, effective_query_tokens, bm25f_candidates)
             bm25f_rank = {chunk_id: rank for rank, chunk_id in enumerate(bm25f_ids, 1)}
 
             channels: list[tuple[str, list[int], float]] = []
@@ -296,8 +336,12 @@ class SearchEngine:
                         score += _NAV_EXACT_SCORE_BONUS
                     elif kind == "prop_exact":
                         score += _NAV_PROPERTY_EXACT_BONUS
+                    elif kind == "fuzzy_exact":
+                        score += _NAV_FUZZY_EXACT_BONUS
                     elif kind == "prop_partial":
                         score += _NAV_PROPERTY_PARTIAL_BONUS
+                    elif kind == "nav_sub":
+                        score += _NAV_SUBSTRING_BONUS
                     boosted.append((cid, score))
                 ranked = sorted(boosted, key=lambda item: (-item[1], item[0]))
 
@@ -601,8 +645,88 @@ class SearchEngine:
             if best_score > 0.0:
                 matches.append((fp, best_score, best_kind))
 
+        if not matches and not clauses and len(q_norm) >= 5:
+            # Auxiliary limited fuzzy (edit-distance-1) and unspaced substring nav matching
+            for fp, stem_norm, title_norm, aliases, _props in nav_rows:
+                best_score = 0.0
+                best_kind = ""
+                if (
+                    (stem_norm and _is_edit_distance_one(q_norm, stem_norm))
+                    or (title_norm and _is_edit_distance_one(q_norm, title_norm))
+                    or any(_is_edit_distance_one(q_norm, a) for a in aliases)
+                ):
+                    best_score = 1.6
+                    best_kind = "fuzzy_exact"
+                elif (
+                    stem_norm
+                    and q_norm in stem_norm
+                    and len(q_norm) / max(len(stem_norm), 1) >= 0.55
+                ) or (
+                    title_norm
+                    and q_norm in title_norm
+                    and len(q_norm) / max(len(title_norm), 1) >= 0.55
+                ):
+                    best_score = 1.2
+                    best_kind = "nav_sub"
+                if best_score > 0.0:
+                    matches.append((fp, best_score, best_kind))
+
         matches.sort(key=lambda item: (-item[1], item[0]))
         return matches[: self.config.bm25_top_k]
+
+    def _load_nav_vocab(self, connection: sqlite3.Connection) -> tuple[str, ...]:
+        try:
+            stat = self.config.db_path.stat()
+            cache_key = (str(self.config.db_path), stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            cache_key = None
+        if cache_key is not None and cache_key == self._vocab_cache_key:
+            return self._vocab_cache
+        terms: set[str] = set()
+        for bt, at, tt in connection.execute(
+            "SELECT basename_tokens, alias_tokens, tag_tokens FROM file_fields"
+        ).fetchall():
+            for raw in (bt, at, tt):
+                for tok in str(raw or "").split():
+                    if len(tok) >= 3:
+                        terms.add(tok)
+        vocab = tuple(sorted(terms))
+        if cache_key is not None:
+            self._vocab_cache_key = cache_key
+            self._vocab_cache = vocab
+        return vocab
+
+    def _fuzzy_expand_tokens(
+        self, connection: sqlite3.Connection, query_tokens: list[str]
+    ) -> list[str]:
+        """Expand sparse/zero-hit query tokens via bounded edit-distance-1 lookup over file vocabulary."""
+        vocab = self._load_nav_vocab(connection)
+        if not vocab:
+            return query_tokens
+        expanded = list(query_tokens)
+        seen = set(expanded)
+        for token in query_tokens:
+            if len(token) < 3:
+                continue
+            esc = token.replace('"', '""')
+            try:
+                hit = connection.execute(
+                    "SELECT 1 FROM chunks_fts WHERE tokens MATCH ? LIMIT 1",
+                    (f'"{esc}"',),
+                ).fetchone()
+            except sqlite3.Error:
+                continue
+            if hit is not None:
+                continue
+            added = 0
+            for candidate in vocab:
+                if _is_edit_distance_one(token, candidate) and candidate not in seen:
+                    seen.add(candidate)
+                    expanded.append(candidate)
+                    added += 1
+                    if added >= 3:
+                        break
+        return expanded
 
     def _get_bm25f_avg_stats(
         self, connection: sqlite3.Connection

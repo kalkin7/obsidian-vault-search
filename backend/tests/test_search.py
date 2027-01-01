@@ -344,6 +344,50 @@ def test_bm25f_ranks_multi_term_match_above_partial_match(tmp_path: Path):
     assert results[0]["bm25f_rank"] == 1
 
 
+def test_limited_fuzzy_ed1_and_unspaced_prefix_navigation(tmp_path: Path):
+    from vault_search.database import upsert_file_nav_meta
+    from vault_search.document_fields import extract_file_nav_meta
+
+    cfg = config(tmp_path, vector_top_k=5, bm25_top_k=30, final_top_k=10)
+    connection = init_db(cfg.db_path)
+    try:
+        id_a = insert_chunk(connection, "2_Notes/전기차충전기설치공사.md", 0, "공사 개요", ["공사", "개요"])
+        id_b = insert_chunk(connection, "2_Notes/지하주차장도색계획.md", 0, "도색 계획", ["도색", "계획"])
+        for fp, toks in [
+            ("2_Notes/전기차충전기설치공사.md", ["전기차", "충전기", "설치", "공사"]),
+            ("2_Notes/지하주차장도색계획.md", ["지하", "주차장", "도색", "계획"]),
+        ]:
+            nav = extract_file_nav_meta(fp, "본문")
+            upsert_file_nav_meta(connection, fp, nav.stem_norm, nav.title_norm, nav.aliases, nav.properties)
+            upsert_file_fields(connection, fp, toks, [], [], [], [])
+            upsert_file_state(connection, fp, "h", 1, 0, 0)
+        connection.commit()
+    finally:
+        connection.close()
+
+    model = ModelManager(cfg)
+    model.load()
+    vector_index = _build_usearch(cfg, model, [id_a, id_b], ["공사 개요", "도색 계획"])
+    metadata = build_metadata(cfg, model.dimension, cfg.vector_path, len(vector_index), None)
+    write_metadata(cfg.metadata_path, metadata)
+    connection = sqlite3.connect(str(cfg.db_path))
+    try:
+        write_index_metadata(connection, metadata)
+        connection.commit()
+    finally:
+        connection.close()
+
+    engine = SearchEngine(cfg, model, None)  # type: ignore[arg-type]
+
+    # 1-char typo in unspaced title rescues exact note to rank 1
+    res_typo = engine.search("전기차충천기설치공사", top_k=5)
+    assert res_typo[0]["file_path"] == "2_Notes/전기차충전기설치공사.md"
+
+    # Unspaced prefix substring (>=55% coverage) rescues note to rank 1
+    res_prefix = engine.search("지하주차장도색", top_k=5)
+    assert res_prefix[0]["file_path"] == "2_Notes/지하주차장도색계획.md"
+
+
 def test_title_channel_can_add_file_outside_body_vector(tmp_path: Path):
     cfg = config(tmp_path, vector_top_k=1, bm25_top_k=30, final_top_k=10)
     connection = init_db(cfg.db_path)
