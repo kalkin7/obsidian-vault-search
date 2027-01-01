@@ -5,7 +5,23 @@ import os
 import re
 from pathlib import Path, PurePosixPath
 
-_REGEX_PATTERN_RE = re.compile(r"^/(.+)/([a-zA-Z]*)$")
+_REGEX_PATTERN_RE = re.compile(r"^/(.+)/([gimsuy]*)$")
+_BROAD_MD_PATTERNS = frozenset({"**/*.md", "*.md", "**", "**/*"})
+
+
+def is_regex_pattern(pattern: str) -> bool:
+    """Return True iff `pattern` is an Obsidian `/regex/flags` ignore filter."""
+    return _REGEX_PATTERN_RE.match(pattern.strip()) is not None
+
+
+def normalize_scope_pattern(value: str) -> str:
+    """Normalize a scope glob while preserving Obsidian `/regex/flags` backslashes verbatim."""
+    stripped = str(value).strip()
+    if not stripped:
+        return ""
+    if is_regex_pattern(stripped):
+        return stripped
+    return stripped.replace("\\", "/")
 
 
 def normalize_relative(path: str) -> str:
@@ -69,7 +85,23 @@ def is_in_scope(
     if lower.endswith(".base"):
         if not index_bases:
             return False
-        return not any(glob_match(rel, pattern) for pattern in exclude_globs)
+        if any(glob_match(rel, pattern) for pattern in exclude_globs):
+            return False
+        if not include_globs:
+            return True
+        if any(p.replace("\\", "/").strip("/") in _BROAD_MD_PATTERNS for p in include_globs):
+            return True
+        for pattern in include_globs:
+            if glob_match(rel, pattern):
+                return True
+            norm_pat = pattern.replace("\\", "/").strip("/")
+            if norm_pat.lower().endswith(".md"):
+                base_pat = norm_pat[:-3] + ".base"
+                if glob_match(rel, base_pat) or (
+                    "/**/" in base_pat and glob_match(rel, base_pat.replace("/**/", "/"))
+                ):
+                    return True
+        return False
     if not lower.endswith(".md"):
         return False
     return bool(include_globs) and matches_scope_globs(rel, include_globs, exclude_globs)

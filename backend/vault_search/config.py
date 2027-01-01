@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from .scope import normalize_scope_pattern
+
 DEFAULT_INCLUDES = ["**/*.md"]
 DEFAULT_EXCLUDES = [".obsidian/**", "**/node_modules/**"]
 DEFAULT_WIKI_FOLDERS = ["5_Wiki/issues", "5_Wiki/entities", "5_Wiki/decisions"]
@@ -156,10 +158,14 @@ class SearchConfig:
 
 def _as_nonempty_lines(value: Any, default: list[str]) -> list[str]:
     if isinstance(value, list):
-        result = [str(x).strip().replace("\\", "/") for x in value if str(x).strip()]
+        result = [
+            norm for x in value if (norm := normalize_scope_pattern(str(x)))
+        ]
         return result or list(default)
     if isinstance(value, str):
-        result = [x.strip().replace("\\", "/") for x in value.splitlines() if x.strip()]
+        result = [
+            norm for x in value.splitlines() if (norm := normalize_scope_pattern(x))
+        ]
         return result or list(default)
     return list(default)
 

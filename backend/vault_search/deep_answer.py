@@ -27,7 +27,7 @@ from .agent_run import (
 )
 from .grounding import GroundingSource, _source_block
 from .llm import ProviderResponse
-from .scope import glob_match
+from .scope import glob_match, is_regex_pattern
 
 MAX_TURNS = 10
 MAX_TOOL_CALLS_PER_TURN = 6
@@ -176,6 +176,10 @@ def _has_nested_quantifier(pattern: str) -> bool:
 def _is_excluded_dir(dir_rel: str, exclude_globs: list[str]) -> bool:
     """Return True when every file under ``dir_rel`` is excluded."""
     for g in exclude_globs:
+        # Never strip `/` delimiters off Obsidian `/regex/flags` patterns for
+        # directory pruning; per-file `glob_match` evaluates regexes accurately.
+        if is_regex_pattern(g):
+            continue
         norm = g.replace("\\", "/").strip("/")
         if norm.endswith("/**"):
             root = norm[:-3].rstrip("/")

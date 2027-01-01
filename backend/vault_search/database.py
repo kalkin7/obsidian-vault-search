@@ -131,7 +131,7 @@ def ensure_lexical_schema(connection: sqlite3.Connection) -> None:
 def lexical_index_problems(connection: sqlite3.Connection) -> list[str]:
     required = {
         "chunks", "chunks_fts", "file_state", "file_fields",
-        "file_fields_fts", "chunk_headings_fts",
+        "file_fields_fts", "chunk_headings_fts", "file_nav_meta",
     }
     existing = {str(row[0]) for row in connection.execute(
         "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -144,6 +144,17 @@ def lexical_index_problems(connection: sqlite3.Connection) -> list[str]:
     field_count = int(connection.execute("SELECT COUNT(*) FROM file_fields").fetchone()[0])
     field_fts_count = int(connection.execute(
         "SELECT COUNT(*) FROM file_fields_fts").fetchone()[0])
+    nav_cols = {
+        str(row[1])
+        for row in connection.execute("PRAGMA table_info(file_nav_meta)").fetchall()
+    }
+    if not {"tags_json", "dates_json", "num_props_json"}.issubset(nav_cols):
+        problems.append("file_nav_meta missing extended columns")
+    nav_count = int(connection.execute("SELECT COUNT(*) FROM file_nav_meta").fetchone()[0])
+    if nav_count != file_count:
+        problems.append(
+            f"file_nav_meta row count mismatch: state={file_count}, nav={nav_count}"
+        )
     chunk_count = int(connection.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
     body_count = int(connection.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()[0])
     heading_count = int(connection.execute(
@@ -286,6 +297,8 @@ def upsert_file_nav_meta(
     dates: dict[str, str] | None = None,
     numeric_props: dict[str, list[float]] | None = None,
 ) -> None:
+    if not _has_table(connection, "file_nav_meta"):
+        ensure_lexical_schema(connection)
     nav_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(file_nav_meta)")}
     if "tags_json" in nav_columns and "dates_json" in nav_columns and "num_props_json" in nav_columns:
         connection.execute(

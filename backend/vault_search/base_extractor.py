@@ -29,23 +29,36 @@ _GENERIC_VIEW_NAMES = frozenset({
 _QUOTED_LITERAL_RE = re.compile(r'"([^"\r\n]{2,120})"|\'([^\'\r\n]{2,120})\'')
 
 
-def _collect_filter_literals(node: Any, out: list[str]) -> None:
+_MAX_YAML_DEPTH = 10
+
+
+def _collect_filter_literals(
+    node: Any,
+    out: list[str],
+    *,
+    seen: set[int] | None = None,
+    depth: int = 0,
+) -> None:
+    if depth > _MAX_YAML_DEPTH:
+        return
     if isinstance(node, str):
         for match in _QUOTED_LITERAL_RE.finditer(node):
             lit = (match.group(1) or match.group(2) or "").strip()
             if _is_useful_literal(lit):
                 out.append(lit)
         return
-    if isinstance(node, list):
-        for item in node:
-            _collect_filter_literals(item, out)
-        return
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if str(key).casefold() in {"and", "or", "not", "filters"}:
-                _collect_filter_literals(value, out)
-            else:
-                _collect_filter_literals(value, out)
+    if isinstance(node, (list, dict)):
+        tracker = seen if seen is not None else set()
+        node_id = id(node)
+        if node_id in tracker:
+            return
+        tracker.add(node_id)
+        if isinstance(node, list):
+            for item in node:
+                _collect_filter_literals(item, out, seen=tracker, depth=depth + 1)
+        else:
+            for value in node.values():
+                _collect_filter_literals(value, out, seen=tracker, depth=depth + 1)
 
 
 def _is_useful_literal(value: str) -> bool:

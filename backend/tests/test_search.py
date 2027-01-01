@@ -10,6 +10,7 @@ from vault_search.database import (
     init_db,
     insert_chunk,
     upsert_file_fields,
+    upsert_file_nav_meta,
     upsert_file_state,
     write_index_metadata,
 )
@@ -319,6 +320,8 @@ def test_bm25f_ranks_multi_term_match_above_partial_match(tmp_path: Path):
         upsert_file_fields(connection, "full.md", ["full"], [], [], [], [])
         upsert_file_state(connection, "partial.md", "h1", 1, 0, 0)
         upsert_file_state(connection, "full.md", "h2", 1, 0, 0)
+        upsert_file_nav_meta(connection, "partial.md", "partial", "", [], {})
+        upsert_file_nav_meta(connection, "full.md", "full", "", [], {})
         connection.commit()
     finally:
         connection.close()
@@ -427,6 +430,8 @@ def test_vector_zscore_noise_cutoff_filters_low_z_vector_only(tmp_path: Path):
         upsert_file_fields(connection, "noise.md", ["요리"], [], [], [], [])
         upsert_file_state(connection, "lex.md", "h1", 1, 0, 0)
         upsert_file_state(connection, "noise.md", "h2", 1, 0, 0)
+        upsert_file_nav_meta(connection, "lex.md", "lex", "", [], {})
+        upsert_file_nav_meta(connection, "noise.md", "noise", "", [], {})
         connection.commit()
     finally:
         connection.close()
@@ -470,6 +475,8 @@ def test_title_channel_can_add_file_outside_body_vector(tmp_path: Path):
         upsert_file_fields(connection, "title-only.md", ["타이틀검색어"], [], [], [], [])
         upsert_file_state(connection, "body.md", "hash", 1, 0, 0)
         upsert_file_state(connection, "title-only.md", "hash", 1, 0, 0)
+        upsert_file_nav_meta(connection, "body.md", "body", "", [], {})
+        upsert_file_nav_meta(connection, "title-only.md", "titleonly", "", [], {})
         connection.commit()
     finally:
         connection.close()

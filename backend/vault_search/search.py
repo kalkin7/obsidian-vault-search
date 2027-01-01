@@ -440,7 +440,17 @@ class SearchEngine:
                     return self._pure_filter_outcome(
                         connection, nav_rows_for_filter, allowed_files, requested
                     )
+                connection.execute(
+                    "CREATE TEMP TABLE IF NOT EXISTS _allowed_filter_files ("
+                    "file_path TEXT PRIMARY KEY)"
+                )
+                connection.execute("DELETE FROM _allowed_filter_files")
+                connection.executemany(
+                    "INSERT OR IGNORE INTO _allowed_filter_files(file_path) VALUES (?)",
+                    [(fp,) for fp in allowed_files],
+                )
 
+            filter_active = allowed_files is not None
             synonym_tokens: list[str] = []
             if (
                 self.config.synonym_expansion
@@ -453,13 +463,17 @@ class SearchEngine:
                 [*query_tokens, *synonym_tokens] if synonym_tokens else query_tokens
             )
 
-            bm25_results = self._bm25(connection, lexical_query_tokens, match_mode)
+            bm25_results = self._bm25(
+                connection, lexical_query_tokens, match_mode, filter_active=filter_active
+            )
             bm25_ids = [row[0] for row in bm25_results]
             effective_query_tokens = query_tokens
             if not bm25_ids and match_mode != "phrase":
                 rescued_tokens = self._fuzzy_expand_tokens(connection, query_tokens)
                 if rescued_tokens != query_tokens:
-                    rescued_results = self._bm25(connection, rescued_tokens, "any")
+                    rescued_results = self._bm25(
+                        connection, rescued_tokens, "any", filter_active=filter_active
+                    )
                     if rescued_results:
                         bm25_results = rescued_results
                         bm25_ids = [row[0] for row in bm25_results]
@@ -471,13 +485,17 @@ class SearchEngine:
                 if synonym_tokens and effective_query_tokens is query_tokens
                 else effective_query_tokens
             )
-            heading_results = self._heading_rows(connection, heading_tokens_query, match_mode)
+            heading_results = self._heading_rows(
+                connection, heading_tokens_query, match_mode, filter_active=filter_active
+            )
             heading_ids = [row[0] for row in heading_results]
             heading_rank = {
                 chunk_id: rank for rank, chunk_id in enumerate(heading_ids, 1)
             }
 
-            file_rows = self._file_rows(connection, heading_tokens_query, match_mode)
+            file_rows = self._file_rows(
+                connection, heading_tokens_query, match_mode, filter_active=filter_active
+            )
             file_ids = _file_candidate_ids(
                 connection, file_rows, [*bm25_ids, *heading_ids]
             )
@@ -490,20 +508,85 @@ class SearchEngine:
             assert (
                 vector_index is not None
             )  # restore failed -> IndexCompatibilityError above
-            matches = vector_index.search(vector, count=self.config.vector_top_k)
-            keys = matches.keys
-            if getattr(keys, "ndim", 1) > 1:
-                keys = keys[0]
-            distances = getattr(matches, "distances", None)
-            if distances is not None and getattr(distances, "ndim", 1) > 1:
-                distances = distances[0]
-            vector_ids = [int(key) for key in keys]
-            vector_cos_by_id: dict[int, float] = {}
-            if distances is not None:
-                for raw_key, raw_dist in zip(keys, distances):
-                    cos = 1.0 - float(raw_dist)
-                    if math.isfinite(cos):
-                        vector_cos_by_id[int(raw_key)] = cos
+            if allowed_files is not None:
+                index_len = max(len(vector_index), 1)
+                search_k = min(max(self.config.vector_top_k * 4, 400), index_len)
+                matches = vector_index.search(vector, count=search_k)
+                keys = matches.keys
+                if getattr(keys, "ndim", 1) > 1:
+                    keys = keys[0]
+                distances = getattr(matches, "distances", None)
+                if distances is not None and getattr(distances, "ndim", 1) > 1:
+                    distances = distances[0]
+                raw_key_list = [int(k) for k in keys]
+                key_to_file: dict[int, str] = {}
+                for start in range(0, len(raw_key_list), 400):
+                    batch = raw_key_list[start : start + 400]
+                    ph_k = ",".join("?" for _ in batch)
+                    for r_cid, r_fp in connection.execute(
+                        f"SELECT id, file_path FROM chunks WHERE id IN ({ph_k})", batch
+                    ).fetchall():
+                        key_to_file[int(r_cid)] = str(r_fp)
+                vector_ids: list[int] = []
+                vector_cos_by_id: dict[int, float] = {}
+                for idx_k, raw_k in enumerate(raw_key_list):
+                    if key_to_file.get(raw_k) not in allowed_files:
+                        continue
+                    vector_ids.append(raw_k)
+                    if distances is not None:
+                        cos = 1.0 - float(distances[idx_k])
+                        if math.isfinite(cos):
+                            vector_cos_by_id[raw_k] = cos
+                    if len(vector_ids) >= self.config.vector_top_k:
+                        break
+                # Selective-filter fallback: score allowed chunks directly if over-fetch came up short
+                if len(vector_ids) < requested and len(allowed_files) <= 250:
+                    allowed_cids = [
+                        int(r[0])
+                        for r in connection.execute(
+                            "SELECT c.id FROM chunks c "
+                            "JOIN _allowed_filter_files af ON af.file_path = c.file_path "
+                            "WHERE c.lexical_only = 0 LIMIT 1000"
+                        ).fetchall()
+                    ]
+                    if allowed_cids:
+                        scored_allowed: list[tuple[int, float]] = []
+                        q_vec = np.asarray(vector, dtype=np.float32)
+                        q_norm = float(np.linalg.norm(q_vec))
+                        for cid_a in allowed_cids:
+                            try:
+                                doc_vec = vector_index.get(cid_a)
+                            except Exception:
+                                continue
+                            if doc_vec is None:
+                                continue
+                            dv = np.asarray(doc_vec, dtype=np.float32)
+                            d_norm = float(np.linalg.norm(dv))
+                            if q_norm > 0.0 and d_norm > 0.0:
+                                cos = float(np.dot(q_vec, dv) / (q_norm * d_norm))
+                                if math.isfinite(cos):
+                                    scored_allowed.append((cid_a, cos))
+                        if scored_allowed:
+                            scored_allowed.sort(key=lambda item: (-item[1], item[0]))
+                            top_allowed = scored_allowed[: self.config.vector_top_k]
+                            vector_ids = [cid_a for cid_a, _c in top_allowed]
+                            vector_cos_by_id = {cid_a: c for cid_a, c in top_allowed}
+                keys = vector_ids
+            else:
+                matches = vector_index.search(vector, count=self.config.vector_top_k)
+                keys = matches.keys
+                if getattr(keys, "ndim", 1) > 1:
+                    keys = keys[0]
+                distances = getattr(matches, "distances", None)
+                if distances is not None and getattr(distances, "ndim", 1) > 1:
+                    distances = distances[0]
+                vector_ids = [int(key) for key in keys]
+                vector_cos_by_id = {}
+                if distances is not None:
+                    for raw_key, raw_dist in zip(keys, distances):
+                        cos = 1.0 - float(raw_dist)
+                        if math.isfinite(cos):
+                            vector_cos_by_id[int(raw_key)] = cos
             bg_stats = self._get_vector_bg_stats(connection, vector_index)
 
             if self.config.title_rrf_weight > 0:
@@ -550,6 +633,8 @@ class SearchEngine:
 
             # Exact navigation match channel (title / stem / alias / Korean key:value property)
             nav_hits = self._nav_match_files(connection, effective_query)
+            if allowed_files is not None:
+                nav_hits = [h for h in nav_hits if h[0] in allowed_files]
             nav_ids = _file_candidate_ids(
                 connection,
                 [(fp, score) for fp, score, _kind in nav_hits],
@@ -590,22 +675,42 @@ class SearchEngine:
                     boosted.append((cid, score))
                 ranked = sorted(boosted, key=lambda item: (-item[1], item[0]))
 
+            candidate_ids = [chunk_id for chunk_id, _score in ranked]
+            rows: dict[int, tuple[str, str, Any, int]] = {}
+            for start in range(0, len(candidate_ids), 400):
+                batch = candidate_ids[start : start + 400]
+                placeholders = ",".join("?" for _ in batch)
+                for row in connection.execute(
+                    f"SELECT id, file_path, content, heading_path, start_line "
+                    f"FROM chunks WHERE id IN ({placeholders})",
+                    batch,
+                ).fetchall():
+                    rows[int(row[0])] = (
+                        str(row[1]),
+                        str(row[2]),
+                        json.loads(str(row[3])),
+                        int(row[4]),
+                    )
+
+            # Enforce allowed_files BEFORE paragraph rerank and z-score noise cutoff
+            if allowed_files is not None:
+                ranked = [
+                    (cid, score)
+                    for cid, score in ranked
+                    if cid in rows and rows[cid][0] in allowed_files
+                ]
+                if not ranked:
+                    return SearchOutcome([], 0, requested, 0)
+
             # Gentle paragraph-level co-occurrence boost among top RRF candidates
             if len(set(effective_query_tokens)) >= _PARA_COOCCUR_MIN_TOKENS and ranked:
-                top_cids = [cid for cid, _s in ranked[:_PARA_RERANK_TOP_N]]
-                ph_p = ",".join("?" for _ in top_cids)
-                content_map = {
-                    int(r[0]): str(r[1])
-                    for r in connection.execute(
-                        f"SELECT id, content FROM chunks WHERE id IN ({ph_p})", top_cids
-                    ).fetchall()
-                }
                 reranked: list[tuple[int, float]] = []
                 changed = False
                 for idx, (cid, score) in enumerate(ranked):
                     if idx < _PARA_RERANK_TOP_N and cid not in nav_kind_by_chunk:
+                        row_tuple = rows.get(cid)
                         cov = _best_paragraph_coverage(
-                            content_map.get(cid, ""), effective_query_tokens
+                            row_tuple[1] if row_tuple else "", effective_query_tokens
                         )
                         if cov >= _PARA_COOCCUR_MIN_RATIO:
                             score += _PARA_COOCCUR_MAX_BONUS * cov
@@ -613,22 +718,6 @@ class SearchEngine:
                     reranked.append((cid, score))
                 if changed:
                     ranked = sorted(reranked, key=lambda item: (-item[1], item[0]))
-
-            candidate_ids = [chunk_id for chunk_id, _score in ranked]
-            placeholders = ",".join("?" for _ in candidate_ids)
-            rows = {
-                int(row[0]): (
-                    str(row[1]),
-                    str(row[2]),
-                    json.loads(str(row[3])),
-                    int(row[4]),
-                )
-                for row in connection.execute(
-                    f"SELECT id, file_path, content, heading_path, start_line "
-                    f"FROM chunks WHERE id IN ({placeholders})",
-                    candidate_ids,
-                ).fetchall()
-            }
 
             # Corpus z-score noise cutoff: filter pure vector-only tail hits below threshold
             if vector_z_by_id and ranked:
@@ -649,14 +738,7 @@ class SearchEngine:
                 if filtered_ranked:
                     ranked = filtered_ranked
 
-            if allowed_files is not None:
-                ranked = [
-                    (cid, score)
-                    for cid, score in ranked
-                    if cid in rows and rows[cid][0] in allowed_files
-                ]
-                if not ranked:
-                    return SearchOutcome([], 0, requested, 0)
+            candidate_pool_size = len(ranked)
 
             recency_cfg = _RECENCY_PARAMS.get(self.config.recency_mode)
             if recency_cfg is not None and ranked:
@@ -791,7 +873,7 @@ class SearchEngine:
                     query_tokens,
                     match_mode,
                 )
-            return SearchOutcome(results, len(candidate_ids), requested, len(results))
+            return SearchOutcome(results, candidate_pool_size, requested, len(results))
         finally:
             connection.close()
 
@@ -800,6 +882,7 @@ class SearchEngine:
         connection: sqlite3.Connection,
         query_tokens: list[str],
         match_mode: str = "any",
+        filter_active: bool = False,
     ) -> list[tuple[int, float]]:
         if not query_tokens:
             return []
@@ -807,25 +890,40 @@ class SearchEngine:
             connection,
             _fts_expression(query_tokens, match_mode),
             self.config.bm25_top_k,
+            filter_active=filter_active,
         )
         if not rows and self.config.prefix_fallback and match_mode != "phrase":
             rows = self._query_chunk_fts(
                 connection,
                 _fts_expression(query_tokens, match_mode, prefix_last=True),
                 self.config.bm25_top_k,
+                filter_active=filter_active,
             )
         return rows
 
     @staticmethod
     def _query_chunk_fts(
-        connection: sqlite3.Connection, expression: str, limit: int
+        connection: sqlite3.Connection,
+        expression: str,
+        limit: int,
+        filter_active: bool = False,
     ) -> list[tuple[int, float]]:
         try:
-            rows = connection.execute(
-                "SELECT rowid, -bm25(chunks_fts) AS score FROM chunks_fts "
-                "WHERE tokens MATCH ? ORDER BY score DESC LIMIT ?",
-                (expression, limit),
-            ).fetchall()
+            if filter_active:
+                rows = connection.execute(
+                    "SELECT chunks_fts.rowid, -bm25(chunks_fts) AS score "
+                    "FROM chunks_fts "
+                    "JOIN chunks c ON c.id = chunks_fts.rowid "
+                    "JOIN _allowed_filter_files af ON af.file_path = c.file_path "
+                    "WHERE chunks_fts.tokens MATCH ? ORDER BY score DESC LIMIT ?",
+                    (expression, limit),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT rowid, -bm25(chunks_fts) AS score FROM chunks_fts "
+                    "WHERE tokens MATCH ? ORDER BY score DESC LIMIT ?",
+                    (expression, limit),
+                ).fetchall()
             return [(int(row[0]), float(row[1])) for row in rows]
         except sqlite3.Error:
             return []
@@ -835,6 +933,7 @@ class SearchEngine:
         connection: sqlite3.Connection,
         query_tokens: list[str],
         match_mode: str = "any",
+        filter_active: bool = False,
     ) -> list[tuple[int, float]]:
         if not query_tokens:
             return []
@@ -842,26 +941,41 @@ class SearchEngine:
             connection,
             _fts_expression(query_tokens, match_mode),
             self.config.bm25_top_k,
+            filter_active=filter_active,
         )
         if not rows and self.config.prefix_fallback and match_mode != "phrase":
             rows = self._query_heading_fts(
                 connection,
                 _fts_expression(query_tokens, match_mode, prefix_last=True),
                 self.config.bm25_top_k,
+                filter_active=filter_active,
             )
         return rows
 
     @staticmethod
     def _query_heading_fts(
-        connection: sqlite3.Connection, expression: str, limit: int
+        connection: sqlite3.Connection,
+        expression: str,
+        limit: int,
+        filter_active: bool = False,
     ) -> list[tuple[int, float]]:
         try:
-            rows = connection.execute(
-                "SELECT rowid, -bm25(chunk_headings_fts) AS score "
-                "FROM chunk_headings_fts WHERE heading_tokens MATCH ? "
-                "ORDER BY score DESC LIMIT ?",
-                (expression, limit),
-            ).fetchall()
+            if filter_active:
+                rows = connection.execute(
+                    "SELECT chunk_headings_fts.rowid, -bm25(chunk_headings_fts) AS score "
+                    "FROM chunk_headings_fts "
+                    "JOIN chunks c ON c.id = chunk_headings_fts.rowid "
+                    "JOIN _allowed_filter_files af ON af.file_path = c.file_path "
+                    "WHERE chunk_headings_fts.heading_tokens MATCH ? ORDER BY score DESC LIMIT ?",
+                    (expression, limit),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT rowid, -bm25(chunk_headings_fts) AS score "
+                    "FROM chunk_headings_fts WHERE heading_tokens MATCH ? "
+                    "ORDER BY score DESC LIMIT ?",
+                    (expression, limit),
+                ).fetchall()
             return [(int(row[0]), float(row[1])) for row in rows]
         except sqlite3.Error:
             return []
@@ -871,6 +985,7 @@ class SearchEngine:
         connection: sqlite3.Connection,
         query_tokens: list[str],
         match_mode: str = "any",
+        filter_active: bool = False,
     ) -> list[tuple[str, float]]:
         if not query_tokens:
             return []
@@ -878,26 +993,41 @@ class SearchEngine:
             connection,
             _fts_expression(query_tokens, match_mode),
             self.config.bm25_top_k,
+            filter_active=filter_active,
         )
         if not rows and self.config.prefix_fallback and match_mode != "phrase":
             rows = self._query_file_fts(
                 connection,
                 _fts_expression(query_tokens, match_mode, prefix_last=True),
                 self.config.bm25_top_k,
+                filter_active=filter_active,
             )
         return rows
 
     @staticmethod
     def _query_file_fts(
-        connection: sqlite3.Connection, expression: str, limit: int
+        connection: sqlite3.Connection,
+        expression: str,
+        limit: int,
+        filter_active: bool = False,
     ) -> list[tuple[str, float]]:
         try:
-            rows = connection.execute(
-                "SELECT file_fields.file_path, -bm25(file_fields_fts, ?, ?, ?, ?, ?) AS score "
-                "FROM file_fields_fts JOIN file_fields ON file_fields.rowid=file_fields_fts.rowid "
-                "WHERE file_fields_fts MATCH ? ORDER BY score DESC LIMIT ?",
-                (*FILE_FIELD_WEIGHTS, expression, limit),
-            ).fetchall()
+            if filter_active:
+                rows = connection.execute(
+                    "SELECT file_fields.file_path, -bm25(file_fields_fts, ?, ?, ?, ?, ?) AS score "
+                    "FROM file_fields_fts "
+                    "JOIN file_fields ON file_fields.rowid=file_fields_fts.rowid "
+                    "JOIN _allowed_filter_files af ON af.file_path = file_fields.file_path "
+                    "WHERE file_fields_fts MATCH ? ORDER BY score DESC LIMIT ?",
+                    (*FILE_FIELD_WEIGHTS, expression, limit),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT file_fields.file_path, -bm25(file_fields_fts, ?, ?, ?, ?, ?) AS score "
+                    "FROM file_fields_fts JOIN file_fields ON file_fields.rowid=file_fields_fts.rowid "
+                    "WHERE file_fields_fts MATCH ? ORDER BY score DESC LIMIT ?",
+                    (*FILE_FIELD_WEIGHTS, expression, limit),
+                ).fetchall()
             return [(str(row[0]), float(row[1])) for row in rows]
         except sqlite3.Error:
             return []
@@ -925,7 +1055,7 @@ class SearchEngine:
         allowed_files: set[str],
         negated_terms: tuple[str, ...],
     ) -> set[str]:
-        """Exclude any note whose path or chunk text contains any negated term."""
+        """Exclude any note whose path or chunk text contains any negated term using SQLite pushdown."""
         low_terms = [t.casefold() for t in negated_terms if t]
         if not low_terms:
             return allowed_files
@@ -937,19 +1067,19 @@ class SearchEngine:
             return set()
         fp_list = list(remaining)
         excluded: set[str] = set()
+        pred_sql = " OR ".join(
+            "INSTR(LOWER(content), ?) > 0" if term.isascii() else "INSTR(content, ?) > 0"
+            for term in low_terms
+        )
         for start in range(0, len(fp_list), 400):
             batch = fp_list[start : start + 400]
             ph = ",".join("?" for _ in batch)
-            for fp, content in connection.execute(
-                f"SELECT file_path, content FROM chunks WHERE file_path IN ({ph})",
-                batch,
+            params: list[Any] = [*batch, *low_terms]
+            for (fp,) in connection.execute(
+                f"SELECT DISTINCT file_path FROM chunks WHERE file_path IN ({ph}) AND ({pred_sql})",
+                params,
             ).fetchall():
-                fp_s = str(fp)
-                if fp_s in excluded:
-                    continue
-                low_body = str(content).casefold()
-                if any(term in low_body for term in low_terms):
-                    excluded.add(fp_s)
+                excluded.add(str(fp))
         return remaining - excluded
 
     def _pure_filter_outcome(
@@ -966,21 +1096,23 @@ class SearchEngine:
         if not top_rows:
             return SearchOutcome([], 0, requested, 0)
         fps = [r.file_path for r in top_rows]
-        ph = ",".join("?" for _ in fps)
         first_chunk_by_file: dict[str, tuple[str, list[str], int]] = {}
-        for fp, content, heading_json, start_line in connection.execute(
-            f"SELECT file_path, content, heading_path, start_line "
-            f"FROM chunks WHERE file_path IN ({ph}) ORDER BY file_path, chunk_index",
-            fps,
-        ).fetchall():
-            fp_s = str(fp)
-            if fp_s not in first_chunk_by_file:
-                try:
-                    hp = json.loads(str(heading_json))
-                    headings = [str(h) for h in hp] if isinstance(hp, list) else []
-                except ValueError:
-                    headings = []
-                first_chunk_by_file[fp_s] = (str(content), headings, int(start_line))
+        for start in range(0, len(fps), 400):
+            batch = fps[start : start + 400]
+            ph = ",".join("?" for _ in batch)
+            for fp, content, heading_json, start_line in connection.execute(
+                f"SELECT file_path, content, heading_path, start_line "
+                f"FROM chunks WHERE file_path IN ({ph}) ORDER BY file_path, chunk_index",
+                batch,
+            ).fetchall():
+                fp_s = str(fp)
+                if fp_s not in first_chunk_by_file:
+                    try:
+                        hp = json.loads(str(heading_json))
+                        headings = [str(h) for h in hp] if isinstance(hp, list) else []
+                    except ValueError:
+                        headings = []
+                    first_chunk_by_file[fp_s] = (str(content), headings, int(start_line))
         results: list[dict[str, Any]] = []
         for idx, row in enumerate(top_rows, 1):
             content, headings, start_line = first_chunk_by_file.get(row.file_path, ("", [], 1))
@@ -1034,18 +1166,34 @@ class SearchEngine:
                     if toks:
                         fallback_tags[str(fp)] = toks
 
+            base_table = "file_fields"
+            if _has_sqlite_table(connection, "file_state"):
+                fs_count = int(connection.execute("SELECT COUNT(*) FROM file_state").fetchone()[0])
+                ff_count = (
+                    int(connection.execute("SELECT COUNT(*) FROM file_fields").fetchone()[0])
+                    if _has_sqlite_table(connection, "file_fields")
+                    else 0
+                )
+                if fs_count >= ff_count:
+                    base_table = "file_state"
             sql = (
-                "SELECT file_path, stem_norm, title_norm, aliases_json, props_json, "
-                "tags_json, dates_json, num_props_json FROM file_nav_meta"
+                f"SELECT b.file_path, nm.stem_norm, nm.title_norm, nm.aliases_json, nm.props_json, "
+                f"nm.tags_json, nm.dates_json, nm.num_props_json "
+                f"FROM {base_table} b LEFT JOIN file_nav_meta nm ON nm.file_path = b.file_path"
                 if has_ext
-                else "SELECT file_path, stem_norm, title_norm, aliases_json, props_json FROM file_nav_meta"
+                else f"SELECT b.file_path, nm.stem_norm, nm.title_norm, nm.aliases_json, nm.props_json "
+                f"FROM {base_table} b LEFT JOIN file_nav_meta nm ON nm.file_path = b.file_path"
             )
             for db_row in connection.execute(sql).fetchall():
                 fp_s = str(db_row[0])
-                stem_norm = str(db_row[1])
-                title_norm = str(db_row[2])
-                aliases_json = db_row[3]
-                props_json = db_row[4]
+                stem_norm = (
+                    str(db_row[1])
+                    if db_row[1] is not None
+                    else normalize_nav_key(PurePosixPath(fp_s).stem)
+                )
+                title_norm = str(db_row[2]) if db_row[2] is not None else ""
+                aliases_json = db_row[3] if db_row[3] is not None else "[]"
+                props_json = db_row[4] if db_row[4] is not None else "{}"
                 try:
                     raw_aliases = json.loads(str(aliases_json))
                     aliases = tuple(str(a) for a in raw_aliases) if isinstance(raw_aliases, list) else ()
@@ -1069,7 +1217,7 @@ class SearchEngine:
                 num_props: dict[str, tuple[float, ...]] = {}
                 if has_ext:
                     try:
-                        raw_tags = json.loads(str(db_row[5]))
+                        raw_tags = json.loads(str(db_row[5] if db_row[5] is not None else "[]"))
                         tags = (
                             tuple(str(t).casefold() for t in raw_tags if t)
                             if isinstance(raw_tags, list)
@@ -1078,7 +1226,7 @@ class SearchEngine:
                     except ValueError:
                         tags = ()
                     try:
-                        raw_dates = json.loads(str(db_row[6]))
+                        raw_dates = json.loads(str(db_row[6] if db_row[6] is not None else "{}"))
                         dates = (
                             {str(k).casefold(): str(v) for k, v in raw_dates.items()}
                             if isinstance(raw_dates, dict)
@@ -1087,7 +1235,7 @@ class SearchEngine:
                     except ValueError:
                         dates = {}
                     try:
-                        raw_nums = json.loads(str(db_row[7]))
+                        raw_nums = json.loads(str(db_row[7] if db_row[7] is not None else "{}"))
                         num_props = (
                             {
                                 str(k): tuple(float(x) for x in v)
@@ -1355,6 +1503,22 @@ class SearchEngine:
                             present.add(t)
                 for t in present:
                     df_counts[t] = df_counts.get(t, 0) + 1
+        # Bound DF by body frequency as well so aliases common in body prose are suppressed
+        if candidate_terms and _has_sqlite_table(connection, "chunks_fts"):
+            for term in candidate_terms:
+                esc = term.replace('"', '""')
+                try:
+                    body_df = int(
+                        connection.execute(
+                            "SELECT COUNT(DISTINCT c.file_path) FROM chunks_fts f "
+                            "JOIN chunks c ON c.id = f.rowid WHERE f.tokens MATCH ?",
+                            (f'"{esc}"',),
+                        ).fetchone()[0]
+                    )
+                    if body_df > df_counts.get(term, 0):
+                        df_counts[term] = body_df
+                except sqlite3.Error:
+                    continue
 
         syn_map = build_synonym_map(equiv_classes, df_counts, len(nav_rows))
         if cache_key is not None:

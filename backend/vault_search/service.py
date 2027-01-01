@@ -67,7 +67,7 @@ from .protocol import (
     validate_llm_secrets_params,
     validate_mcp_secrets_params,
 )
-from .scope import glob_match, resolve_inside_vault
+from .scope import glob_match, is_in_scope, normalize_scope_pattern, resolve_inside_vault
 from .search import IndexCompatibilityError, SearchEngine
 from .skills import SkillRegistry
 
@@ -913,11 +913,15 @@ class SearchService:
         if allowed_paths is not None and resolved_rel not in allowed_paths:
             raise ValueError(f"file is outside selected scope: {rel_path}")
         # Respect the configured search scope on the RESOLVED relative path so
-        # `./` prefixes and intra-vault symlinks cannot bypass exclude_globs.
+        # `./` prefixes and intra-vault symlinks cannot bypass exclude_globs,
+        # while allowing `.base` files when index_bases=True.
         if any(glob_match(resolved_rel, g) for g in self.config.exclude_globs):
             raise ValueError(f"file is excluded from the vault scope: {rel_path}")
-        if self.config.include_globs and not any(
-            glob_match(resolved_rel, g) for g in self.config.include_globs
+        if not is_in_scope(
+            resolved_rel,
+            self.config.include_globs,
+            self.config.exclude_globs,
+            index_bases=self.config.index_bases,
         ):
             raise ValueError(f"file is outside the vault scope: {rel_path}")
         if path.stat().st_size > 2 * 1024 * 1024:
@@ -2282,9 +2286,15 @@ class SearchService:
         if "indexBases" in params:
             self.config.index_bases = bool(params["indexBases"])
         if "includeGlobs" in params:
-            self.config.include_globs = [str(value) for value in params["includeGlobs"]]
+            self.config.include_globs = [
+                norm for value in params["includeGlobs"]
+                if (norm := normalize_scope_pattern(str(value)))
+            ]
         if "excludeGlobs" in params:
-            self.config.exclude_globs = [str(value) for value in params["excludeGlobs"]]
+            self.config.exclude_globs = [
+                norm for value in params["excludeGlobs"]
+                if (norm := normalize_scope_pattern(str(value)))
+            ]
         if "wikiFolders" in params:
             self.config.wiki_folders = [
                 str(value).strip().rstrip("/").replace("\\", "/")
